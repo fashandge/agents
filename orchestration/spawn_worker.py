@@ -279,9 +279,9 @@ def spawn(
         raise handoff.HandoffError(
             f"agent must be one of: {', '.join(AGENT_DEFAULTS)}", 2,
         )
-    default_model, default_effort = AGENT_DEFAULTS[agent]
-    model = default_model if model is None else model
-    effort = default_effort if effort is None else effort
+    model, effort = handoff_launcher._resolve_model_effort(  # noqa: SLF001
+        agent, model, effort, defaults=AGENT_DEFAULTS,
+    )
     dsh_patch = None
     if agent == "dsh":
         if pmode != "bypassPermissions":
@@ -536,7 +536,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--effort", default=None,
-        help=handoff_launcher._agent_default_help("reasoning effort", 1) + f"; dsh={AGENT_DEFAULTS['dsh'][1]}, choices: {', '.join(DSH_EFFORTS)}; muse={AGENT_DEFAULTS['muse'][1]}, choices: {', '.join(MUSE_EFFORTS)}",  # noqa: SLF001
+        help=(
+            handoff_launcher._agent_default_help("reasoning effort", 1)  # noqa: SLF001
+            + f" (gemini-4-neon choices: {', '.join(handoff_launcher.GEMINI_NEON_EFFORTS)}); "
+            + f"dsh={AGENT_DEFAULTS['dsh'][1]}, choices: {', '.join(DSH_EFFORTS)}; "
+            + f"muse={AGENT_DEFAULTS['muse'][1]}, choices: {', '.join(MUSE_EFFORTS)}"
+        ),
     )
     parser.add_argument(
         "--pmode", default="bypassPermissions",

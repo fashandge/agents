@@ -157,7 +157,7 @@ Assertions on each JSON line — the command's whole output contract:
   has that backend's shape.
 - `model` / `effort` equal `AGENT_DEFAULTS` for that agent: claude `opus`/`medium`,
   codex `gpt-5.6-terra`/`xhigh`, kimi `kimi-code/k3`/`max`, pi
-  `deepseek/deepseek-v4-flash`/`max`, gemini `gemini-3.7-flash`/`high`. A drift
+  `deepseek/deepseek-v4-flash`/`max`, gemini `gemini-4-neon`/`high`. A drift
   here means the lightweight path has grown its own copy of the table.
 - `prompt_sent: true` for all five.
 - claude, codex, and gemini additionally report `folder_trust_rescued` (either

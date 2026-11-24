@@ -82,15 +82,60 @@ REMOTE_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,254}$")
 AGENT_DEFAULTS = {
     "claude": ("opus", "medium"),
     "codex": ("gpt-5.6-terra", "xhigh"),
-    "gemini": ("gemini-3.7-flash", "high"),
+    "gemini": ("gemini-4-neon", "high"),
     "kimi": ("kimi-code/k3", "max"),
     "pi": ("deepseek/deepseek-v4-flash", "max"),
 }
+GEMINI_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+GEMINI_NEON_EFFORTS = ("low", "medium", "high", "xhigh")
+# Longer suffixes first so "-xhigh" is matched before "-high".
+_GEMINI_EFFORT_SUFFIXES = tuple(sorted(GEMINI_EFFORTS, key=len, reverse=True))
 # Agents whose CLI binary is not named after the agent.  Everything that
 # resolves or matches a worker process — argv construction and the process
 # probes — must go through this map, or a gemini worker (process ``agy``)
 # looks permanently absent.
 AGENT_BINARIES = {"gemini": "agy"}
+
+
+def _gemini_model_effort_suffix(model: str) -> str | None:
+    for suffix in _GEMINI_EFFORT_SUFFIXES:
+        if model.endswith(f"-{suffix}"):
+            return suffix
+    return None
+
+
+def _resolve_model_effort(
+    agent: str,
+    model: str | None,
+    effort: str | None,
+    defaults: dict[str, tuple[str, str]] = AGENT_DEFAULTS,
+) -> tuple[str, str]:
+    default_model, default_effort = defaults[agent]
+    resolved_model = default_model if model is None else model
+    if agent == "gemini":
+        if not resolved_model:
+            raise handoff.HandoffError("gemini model must be a non-empty agy model ID", 2)
+        suffix = _gemini_model_effort_suffix(resolved_model)
+        if effort is None:
+            resolved_effort = suffix if suffix is not None else default_effort
+        else:
+            if effort not in GEMINI_EFFORTS:
+                raise handoff.HandoffError(
+                    f"gemini effort must be one of: {', '.join(GEMINI_EFFORTS)}", 2,
+                )
+            if suffix is not None and effort != suffix:
+                raise handoff.HandoffError(
+                    f"gemini model {resolved_model!r} already specifies effort {suffix!r} "
+                    f"and conflicts with --effort {effort!r}", 2,
+                )
+            resolved_effort = effort
+        if resolved_model == "gemini-4-neon" and resolved_effort not in GEMINI_NEON_EFFORTS:
+            raise handoff.HandoffError(
+                f"gemini-4-neon effort must be one of: {', '.join(GEMINI_NEON_EFFORTS)}", 2,
+            )
+        return resolved_model, resolved_effort
+    resolved_effort = default_effort if effort is None else effort
+    return resolved_model, resolved_effort
 
 
 def _agent_binary(agent: str) -> str:
@@ -985,9 +1030,11 @@ def _agent_argv(config: dict[str, Any], process_env: dict[str, str]) -> list[str
     if agent == "gemini":
         prompt = Path(config["kickoff"]).read_text(encoding="utf-8")
         argv = [executable, "--model", config["model"]]
-        if config["effort"]:
-            # agy validates model and effort together: the base flash model
-            # name is rejected without an --effort (low|medium|high).
+        if config["effort"] and not config["model"].endswith(f"-{config['effort']}"):
+            # Base agy model IDs (e.g. gemini-4-neon, gemini-3.8-flash) take
+            # --effort separately; suffixed IDs from `agy models` (e.g.
+            # gemini-4-neon-xhigh) already encode their effort and reject a
+            # conflicting --effort.
             argv.extend(["--effort", config["effort"]])
         if config["pmode"] == "bypassPermissions":
             argv.append("--dangerously-skip-permissions")
@@ -1193,9 +1240,7 @@ def launch(
     orchestrator_id = _validate_orchestrator_id(orchestrator_id)
     if agent not in AGENT_DEFAULTS:
         raise handoff.HandoffError(f"agent must be one of: {_agent_choices()}", 2)
-    default_model, default_effort = AGENT_DEFAULTS[agent]
-    model = default_model if model is None else model
-    effort = default_effort if effort is None else effort
+    model, effort = _resolve_model_effort(agent, model, effort)
     recorded_model = model or "configured-default"
     backend = _select_backend(backend, cmux_binary, herdr_binary)
     protocol_transport = recorded_transport or backend

@@ -154,7 +154,7 @@ def test_gemini_argv_resolves_agy_binary_and_pins_model_effort(tmp_path, monkeyp
     argv = handoff_launcher._agent_argv(
         {
             "agent": "gemini",
-            "model": "gemini-3.7-flash",
+            "model": "gemini-4-neon",
             "effort": "high",
             "pmode": "bypassPermissions",
             "kickoff": str(kickoff),
@@ -166,10 +166,29 @@ def test_gemini_argv_resolves_agy_binary_and_pins_model_effort(tmp_path, monkeyp
     # (or the wrong tool) on a host that has both installed.
     assert which_calls == ["agy"]
     assert argv == [
-        "/bin/agy", "--model", "gemini-3.7-flash", "--effort", "high",
+        "/bin/agy", "--model", "gemini-4-neon", "--effort", "high",
         "--dangerously-skip-permissions", "-i", payload,
     ]
     assert not (tmp_path / "SHOULD_NOT_EXIST").exists()
+
+
+def test_gemini_argv_omits_redundant_effort_for_suffixed_model(tmp_path, monkeypatch):
+    kickoff = tmp_path / "kickoff"
+    kickoff.write_text("task")
+    monkeypatch.setattr(handoff_launcher.shutil, "which", lambda *args, **kwargs: "/bin/agy")
+
+    argv = handoff_launcher._agent_argv(
+        {
+            "agent": "gemini", "model": "gemini-4-neon-xhigh", "effort": "xhigh",
+            "pmode": "bypassPermissions", "kickoff": str(kickoff),
+        },
+        {"PATH": "/bin"},
+    )
+
+    assert argv == [
+        "/bin/agy", "--model", "gemini-4-neon-xhigh",
+        "--dangerously-skip-permissions", "-i", "task",
+    ]
 
 
 def test_gemini_argv_outside_bypass_mode_keeps_permission_prompts(tmp_path, monkeypatch):
@@ -179,7 +198,7 @@ def test_gemini_argv_outside_bypass_mode_keeps_permission_prompts(tmp_path, monk
 
     argv = handoff_launcher._agent_argv(
         {
-            "agent": "gemini", "model": "gemini-3.7-flash", "effort": "high",
+            "agent": "gemini", "model": "gemini-4-neon", "effort": "high",
             "pmode": "auto", "kickoff": str(kickoff),
         },
         {"PATH": "/bin"},
@@ -190,7 +209,7 @@ def test_gemini_argv_outside_bypass_mode_keeps_permission_prompts(tmp_path, monk
 
 
 def test_gemini_probe_matches_agy_process_not_agent_name():
-    inventory = "w1:p2\tagy\t/Users/w/.local/bin/agy --model gemini-3.7-flash\n"
+    inventory = "w1:p2\tagy\t/Users/w/.local/bin/agy --model gemini-4-neon\n"
     assert handoff_launcher._agent_token_present(inventory, "gemini")
     # "agy" must still be matched as a whole token, not a fragment.
     assert not handoff_launcher._agent_token_present("w1:p2\tzsh\t/bin/magyar\n", "gemini")
@@ -515,10 +534,25 @@ def test_agent_defaults_match_handoff_policy():
     assert handoff_launcher.AGENT_DEFAULTS == {
         "claude": ("opus", "medium"),
         "codex": ("gpt-5.6-terra", "xhigh"),
-        "gemini": ("gemini-3.7-flash", "high"),
+        "gemini": ("gemini-4-neon", "high"),
         "kimi": ("kimi-code/k3", "max"),
         "pi": ("deepseek/deepseek-v4-flash", "max"),
     }
+
+
+def test_resolve_model_effort_handles_gemini_neon_and_suffixed_models():
+    assert handoff_launcher._resolve_model_effort("gemini", None, None) == ("gemini-4-neon", "high")
+    assert handoff_launcher._resolve_model_effort("gemini", None, "xhigh") == ("gemini-4-neon", "xhigh")
+    assert handoff_launcher._resolve_model_effort("gemini", "gemini-4-neon-xhigh", None) == (
+        "gemini-4-neon-xhigh", "xhigh",
+    )
+    assert handoff_launcher._resolve_model_effort("gemini", "gemini-4-neon-medium", "medium") == (
+        "gemini-4-neon-medium", "medium",
+    )
+    with pytest.raises(handoff.HandoffError, match="conflicts with --effort"):
+        handoff_launcher._resolve_model_effort("gemini", "gemini-4-neon-xhigh", "low")
+    with pytest.raises(handoff.HandoffError, match="gemini-4-neon effort must be one of"):
+        handoff_launcher._resolve_model_effort("gemini", "gemini-4-neon", "max")
 
 
 def test_kimi_bootstrap_sends_resolved_kickoff_path_after_process_probe(tmp_path, monkeypatch):

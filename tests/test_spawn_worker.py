@@ -78,7 +78,7 @@ def no_trust_gate(monkeypatch):
     grace, so leaving them in place costs seconds of wall clock per test
     against a fake adapter that will never show a dialog.
     """
-    for agent in ("codex", "claude", "kimi"):
+    for agent in ("codex", "claude", "kimi", "gemini"):
         monkeypatch.setattr(
             spawn_worker.handoff_launcher, f"_rescue_local_{agent}_folder_trust",
             lambda result, **kwargs: result.setdefault("folder_trust_rescued", False),
@@ -130,7 +130,7 @@ def test_spawn_writes_no_handoff_protocol_state(tmp_path, adapter, isolate_spawn
     [
         ("claude", "opus", "medium"),
         ("codex", "gpt-5.6-terra", "xhigh"),
-        ("gemini", "gemini-3.7-flash", "high"),
+        ("gemini", "gemini-4-neon", "high"),
         ("kimi", "kimi-code/k3", "max"),
         ("pi", "deepseek/deepseek-v4-flash", "max"),
     ],
@@ -175,6 +175,49 @@ def test_spawn_rejects_an_unknown_agent(tmp_path, adapter):
 
     # An error that enumerates the valid set, per the agent-native CLI rules.
     assert "claude" in str(excinfo.value) and "pi" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(("overrides", "expected_model", "expected_effort", "expected_argv_prefix"), [
+    ({}, "gemini-4-neon", "high", ["/bin/agy", "--model", "gemini-4-neon", "--effort", "high"]),
+    ({"effort": "xhigh"}, "gemini-4-neon", "xhigh", ["/bin/agy", "--model", "gemini-4-neon", "--effort", "xhigh"]),
+    ({"model": "gemini-4-neon-xhigh"}, "gemini-4-neon-xhigh", "xhigh", ["/bin/agy", "--model", "gemini-4-neon-xhigh"]),
+])
+def test_gemini_spawn_supports_neon_and_suffixed_models(
+    tmp_path, adapter, monkeypatch, no_trust_gate,
+    overrides, expected_model, expected_effort, expected_argv_prefix,
+):
+    result = spawn_worker.spawn(
+        label="neon", prompt=write_prompt(tmp_path, "do work"), cwd=tmp_path,
+        agent="gemini", backend="tmux", **overrides,
+    )
+    assert result["model"] == expected_model
+    assert result["effort"] == expected_effort
+    command = adapter.launched[0][2]
+    captured = {}
+    monkeypatch.setattr(spawn_worker.env, "build_env", lambda: {"PATH": "/bin"})
+    monkeypatch.setattr(handoff_launcher.shutil, "which", lambda *args, **kwargs: "/bin/agy")
+    monkeypatch.setattr(spawn_worker.os, "chdir", lambda value: captured.update(cwd=value))
+    monkeypatch.setattr(
+        spawn_worker.os, "execvpe",
+        lambda executable, argv, env: captured.update(argv=argv),
+    )
+    spawn_worker.exec_from_config(shlex.split(command)[2])
+    assert captured["argv"] == [*expected_argv_prefix, "--dangerously-skip-permissions", "-i", "do work"]
+
+
+@pytest.mark.parametrize(("overrides", "message"), [
+    ({"model": ""}, "gemini model must be"),
+    ({"effort": "max"}, "gemini-4-neon effort must be one of: low, medium, high, xhigh"),
+    ({"effort": "extreme"}, "gemini effort must be one of:"),
+    ({"model": "gemini-4-neon-xhigh", "effort": "low"}, "conflicts with --effort"),
+])
+def test_gemini_rejects_unsupported_overrides_before_launch(tmp_path, adapter, overrides, message):
+    with pytest.raises(handoff.HandoffError, match=message):
+        spawn_worker.spawn(
+            label="bad-gemini", prompt=write_prompt(tmp_path), cwd=tmp_path,
+            agent="gemini", backend="tmux", **overrides,
+        )
+    assert adapter.launched == []
 
 
 @pytest.mark.parametrize("backend", ["herdr", "cmux", "tmux"])
