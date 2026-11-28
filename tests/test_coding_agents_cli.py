@@ -111,9 +111,11 @@ def test_build_gemini_command_passes_prompt_as_print_arg(monkeypatch):
     monkeypatch.setattr(coding_agents_cli, "find_gemini_bin", lambda: "/tmp/agy")
 
     assert coding_agents_cli.build_gemini_command(
-        auto_approve=True, prompt="route these notes"
+        auto_approve=True, prompt="route these notes", model="gemini-4-hydrogen-high"
     ) == [
         "/tmp/agy",
+        "--model",
+        "gemini-4-hydrogen-high",
         "--dangerously-skip-permissions",
         "--print",
         "route these notes",
@@ -128,6 +130,11 @@ def test_build_gemini_command_without_prompt_keeps_legacy_stdin_form(monkeypatch
         "--print",
         "-",
     ]
+
+
+def test_default_gemini_model_is_hydrogen_high():
+    config = coding_agents_cli.AgentConfig(agent=coding_agents_cli.AgentType.GEMINI)
+    assert config.model == "gemini-4-hydrogen-high"
 
 
 def test_run_codex_internal_uses_built_environment(monkeypatch):
@@ -189,13 +196,14 @@ def test_run_gemini_internal_uses_temp_file_for_prompt(monkeypatch, tmp_path):
     monkeypatch.setattr(coding_agents_cli.subprocess, "run", fake_run)
 
     result = coding_agents_cli._run_gemini_internal(
-        "the prompt", model="gemini-3.5-flash", auto_approve=True
+        "the prompt", model="gemini-4-hydrogen-high", auto_approve=True
     )
 
-    # Command runs via sh -c with shell substitution.
+    # Command runs via sh -c with --model and shell substitution.
     assert captured["command"][0] == "sh"
     assert captured["command"][1] == "-c"
     shell_cmd = captured["command"][2]
+    assert "--model gemini-4-hydrogen-high" in shell_cmd
     assert "--print" in shell_cmd
     assert "$(cat" in shell_cmd
     assert "--dangerously-skip-permissions" in shell_cmd

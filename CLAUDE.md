@@ -34,7 +34,7 @@ This file provides guidance to AI coding agents (Claude Code, Codex, OpenClaw, H
 
 - Claude runs — blocking and streaming — default to **direct `claude -p`** (`claude_use_pty_wrapper=False`): the pty-wrapper leaks/hangs on plugin MCP servers in headless runs (wrapper teardown bug — see docs/architecture.md). Keep `-p` the default for unattended callers; `claude_disable_mcp=True` / `--no-mcp` suppresses MCP entirely.
 - Streaming `claude -p` lives in `claude_print_streaming` (`--output-format stream-json --verbose`); `claude_pty_wrapper_streaming` stays wrapper-only as the `claude_use_pty_wrapper=True` opt-in — do not switch that module to `claude -p`, and share flags through `coding_agents_cli.build_claude_flag_args`.
-- Gemini dispatches to the `agy` CLI (not `gemini`), prompt via stdin `--print -` (avoids `ARG_MAX`, no `shell=True`).
+- Gemini dispatches to the `agy` CLI (not `gemini`, default `gemini-4-hydrogen-high`), passing `--model <id>` explicitly (`agy` ignores `ANTIGRAVITY_MODEL`) and passing the prompt via a temp file (`--print "$(cat ...)"`) to avoid `ARG_MAX` limits.
 - New runners or wrappers must call `agents.env.build_env()` for their subprocess env — never construct one ad hoc — so cron/LaunchAgent execution keeps working.
 - Add new agent options to `AgentConfig` with the agent-name prefix and resolve defaults in `__post_init__`; do not introduce parallel kwargs on `run_with_config`.
 - Free-model list lives in `data/openrouter_free_models.txt` (one model id per line); `openrouter.py` reads it relative to its own file.

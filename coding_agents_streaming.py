@@ -54,6 +54,7 @@ def build_gemini_command(config: coding_agents_cli.AgentConfig) -> list[str]:
     """Build the agy (Gemini) command for streaming (prompt via stdin)."""
     return coding_agents_cli.build_gemini_command(
         auto_approve=config.auto_approve,
+        model=config.model,
     )
 
 
@@ -307,9 +308,11 @@ def _stream_gemini(
         prompt_file_path = prompt_file.name
 
     try:
+        model_flag = f"--model {shlex.quote(str(config.model))} " if config.model else ""
         skip_perms = "--dangerously-skip-permissions " if config.auto_approve else ""
         shell_cmd = (
             f"{shlex.quote(gemini_bin)} "
+            f"{model_flag}"
             f"{skip_perms}"
             f'--print "$(cat {shlex.quote(prompt_file_path)})"'
         )

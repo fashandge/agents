@@ -238,17 +238,19 @@ def test_stream_claude_prefixes_native_review_command(monkeypatch):
 def test_build_gemini_command_and_env(monkeypatch):
     monkeypatch.setattr(streaming.coding_agents_cli, "find_gemini_bin", lambda: "/tmp/agy")
     monkeypatch.setattr(streaming.coding_agents_cli.env, "build_env", lambda: {"PATH": "/usr/bin"})
-    config = _config("gemini", model="gemini-3.1-pro")
+    config = _config("gemini", model="gemini-4-hydrogen-high")
 
     assert streaming.build_gemini_command(config) == [
         "/tmp/agy",
+        "--model",
+        "gemini-4-hydrogen-high",
         "--dangerously-skip-permissions",
         "--print",
         "-",
     ]
     assert streaming.build_gemini_env(config) == {
         "PATH": "/usr/bin",
-        "ANTIGRAVITY_MODEL": "gemini-3.1-pro",
+        "ANTIGRAVITY_MODEL": "gemini-4-hydrogen-high",
     }
 
 
@@ -256,7 +258,7 @@ def test_stream_gemini_forwards_heartbeat_status(monkeypatch):
     """Streaming Gemini uses temp file for prompt and write_stdin=False."""
     monkeypatch.setattr(streaming.coding_agents_cli, "find_gemini_bin", lambda: "/tmp/agy")
     monkeypatch.setattr(streaming.coding_agents_cli.env, "build_env", lambda: {"PATH": "/usr/bin"})
-    monkeypatch.setattr(streaming, "build_gemini_env", lambda config: {"ANTIGRAVITY_MODEL": "gemini-3.1-pro"})
+    monkeypatch.setattr(streaming, "build_gemini_env", lambda config: {"ANTIGRAVITY_MODEL": "gemini-4-hydrogen-high"})
 
     captured = {}
 
@@ -266,7 +268,7 @@ def test_stream_gemini_forwards_heartbeat_status(monkeypatch):
         captured["kwargs"] = kwargs
         assert kwargs.get("write_stdin", True) is False, "streaming gemini must not write stdin"
         assert kwargs["heartbeat_interval"] == streaming.DEFAULT_GEMINI_HEARTBEAT_INTERVAL_SECONDS
-        assert kwargs["env"] == {"ANTIGRAVITY_MODEL": "gemini-3.1-pro"}
+        assert kwargs["env"] == {"ANTIGRAVITY_MODEL": "gemini-4-hydrogen-high"}
         yield streaming.AgentStreamEvent(
             kind="status",
             payload={"message": "gemini working... 5s elapsed, idle 5s"},
@@ -278,14 +280,15 @@ def test_stream_gemini_forwards_heartbeat_status(monkeypatch):
 
     monkeypatch.setattr(streaming, "_stream_subprocess_with_pty", fake_pty)
 
-    events = list(streaming.stream_with_config("hello", _config("gemini", model="gemini-3.1-pro", auto_approve=True)))
+    events = list(streaming.stream_with_config("hello", _config("gemini", model="gemini-4-hydrogen-high", auto_approve=True)))
 
     assert [event.kind for event in events] == ["status", "status", "log", "done"]
     assert "gemini working" in str(events[1].payload["message"])
     assert events[-1].payload["result"].output == "gemini answer"
-    # Command is sh -c with temp file substitution
+    # Command is sh -c with --model and temp file substitution
     assert captured["command"][0] == "sh"
     assert captured["command"][1] == "-c"
+    assert "--model gemini-4-hydrogen-high" in captured["command"][2]
     assert "--print" in captured["command"][2]
     assert "$(cat" in captured["command"][2]
     assert "--dangerously-skip-permissions" in captured["command"][2]

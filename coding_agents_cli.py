@@ -68,7 +68,7 @@ class AgentType(str, Enum):
 DEFAULT_MODELS: dict[AgentType, str] = {
     AgentType.CODEX: "gpt-5.6-luna",
     AgentType.CLAUDE: "sonnet",
-    AgentType.GEMINI: "gemini-3.6-flash",
+    AgentType.GEMINI: "gemini-4-hydrogen-high",
 }
 
 
@@ -1250,15 +1250,23 @@ def build_gemini_env(model: str) -> dict[str, str]:
     return proc_env
 
 
-def build_gemini_command(*, auto_approve: bool, prompt: str | None = None) -> list[str]:
+def build_gemini_command(
+    *,
+    auto_approve: bool,
+    prompt: str | None = None,
+    model: str | None = None,
+) -> list[str]:
     """Build an agy command that runs a single prompt non-interactively.
 
-    agy no longer reads the prompt from stdin: passing ``--print -`` makes it
-    treat ``-`` as the literal prompt and reply with a generic greeting. The
-    prompt must be passed as the ``--print`` argument instead. When ``prompt``
-    is None the legacy ``--print -`` form is emitted (streaming path, which
-    supplies the prompt separately via a pty)."""
+    agy ignores ``ANTIGRAVITY_MODEL`` and requires ``--model <id>`` to select a
+    non-default model. It also no longer reads the prompt from stdin: passing
+    ``--print -`` makes it treat ``-`` as the literal prompt and reply with a
+    generic greeting. The prompt must be passed as the ``--print`` argument
+    instead. When ``prompt`` is None the legacy ``--print -`` form is emitted
+    (streaming path, which supplies the prompt separately via a pty)."""
     command = [find_gemini_bin()]
+    if model:
+        command.extend(["--model", model])
     if auto_approve:
         command.append("--dangerously-skip-permissions")
     if prompt is None:
@@ -1290,9 +1298,10 @@ def _run_gemini_internal(
 
     try:
         gemini_bin = shlex.quote(find_gemini_bin())
+        model_flag = f"--model {shlex.quote(model)} " if model else ""
         skip_perms = "--dangerously-skip-permissions " if auto_approve else ""
         cat_path = shlex.quote(prompt_file_path)
-        shell_cmd = f'{gemini_bin} {skip_perms}--print "$(cat {cat_path})"'
+        shell_cmd = f'{gemini_bin} {model_flag}{skip_perms}--print "$(cat {cat_path})"'
         command = ["sh", "-c", shell_cmd]
 
         logger.debug("Running agy command via temp file: %s", prompt_file_path)
