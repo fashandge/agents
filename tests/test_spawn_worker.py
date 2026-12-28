@@ -484,6 +484,18 @@ def test_claude_startup_clears_its_folder_trust_dialog(tmp_path, adapter, monkey
     assert result["prompt_sent"] is True
 
 
+def test_a_worker_stopped_at_a_dialog_gets_a_rescue_command(tmp_path, adapter, monkeypatch):
+    monkeypatch.setattr(
+        spawn_worker.handoff_launcher, "_rescue_local_claude_folder_trust",
+        lambda result, **kwargs: result.update(folder_trust_rescued=False, startup_unconfirmed=True),
+    )
+    result = spawn_worker.spawn(
+        label="claude-run", prompt=write_prompt(tmp_path), cwd=tmp_path, agent="claude", backend="tmux",
+    )
+    assert result["startup_unconfirmed"] is True
+    assert result["rescue_command"] == "read w1:pA"
+
+
 def test_kimi_trust_dialog_is_cleared_before_the_bootstrap_wait(tmp_path, adapter, monkeypatch):
     # Kimi's gate blocks the input widget its prompt is typed into, so a rescue
     # that ran after (or not at all) would burn the whole bootstrap budget and

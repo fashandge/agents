@@ -1531,6 +1531,153 @@ def test_local_claude_trust_rescue_returns_promptly_when_already_trusted(tmp_pat
     assert "startup_unconfirmed" not in result
 
 
+def _current_claude_trust_screen(cwd, *, selected="no", width=None):
+    """Claude Code 2.1.358's dialog, as captured live; ``width`` wraps it like a narrow pane."""
+    def wrap(text, indent):
+        size = width or 1000
+        return "".join(f"{indent}{text[i:i + size]}\n" for i in range(0, len(text), size))
+
+    no, yes = ("❯", " ") if selected == "no" else (" ", "❯") if selected == "yes" else (" ", " ")
+    return (
+        "────────\n Trust this folder?\n"
+        + wrap(str(cwd), " │ ")
+        + (" Files here can run code\n without asking.\n Learn more\n" if width
+           else " Files here can run code without asking. Learn more\n")
+        + f" {no} No, exit\n"
+        + (f" {yes} Yes, I trust this\n   folder\n enter to confirm · esc\n to cancel\n" if width
+           else f" {yes} Yes, I trust this folder\n enter to confirm · esc to cancel\n")
+    )
+
+
+class FakeClaudeDialog:
+    """A pane whose dialog moves its selection on Down and closes on Enter."""
+
+    def __init__(self, cwd, *, selected="no", width=None, lost_downs=0, lost_enters=0):
+        self.cwd, self.selected, self.width = cwd, selected, width
+        self.lost_downs, self.lost_enters = lost_downs, lost_enters
+        self.keys, self.open = [], True
+
+    def capture(self, handle):
+        if not self.open:
+            return "❯ \n bypass permissions on\n"
+        return _current_claude_trust_screen(self.cwd, selected=self.selected, width=self.width)
+
+    def probe(self, handle, agent):
+        return True
+
+    def press_down(self, handle):
+        self.keys.append("down")
+        self.lost_downs -= 1
+        if self.lost_downs < 0:
+            self.selected = "yes" if self.selected == "no" else "no"
+
+    def press_enter(self, handle):
+        self.keys.append("enter")
+        assert self.selected == "yes"
+        self.lost_enters -= 1
+        self.open = self.lost_enters >= 0
+
+
+@pytest.mark.parametrize("width", [None, 22])
+@pytest.mark.parametrize("selected, keys", [("no", ["down", "enter"]), ("yes", ["enter"])])
+def test_current_claude_trust_dialog_is_confirmed_with_yes(tmp_path, monkeypatch, width, selected, keys):
+    monkeypatch.setattr(handoff_launcher.time, "sleep", lambda v: None)
+    adapter = FakeClaudeDialog(tmp_path, selected=selected, width=width)
+    result = {}
+    handoff_launcher._rescue_local_claude_folder_trust(result, adapter=adapter, handle="h", cwd=tmp_path)
+    assert adapter.keys == keys
+    assert result == {"folder_trust_rescued": True}
+
+
+def test_keys_lost_before_the_dialog_takes_input_are_repeated(tmp_path, monkeypatch):
+    monkeypatch.setattr(handoff_launcher.time, "sleep", lambda v: None)
+    adapter = FakeClaudeDialog(tmp_path, lost_downs=2, lost_enters=1)
+    result = {}
+    handoff_launcher._rescue_local_claude_folder_trust(result, adapter=adapter, handle="h", cwd=tmp_path)
+    assert adapter.keys == ["down", "down", "down", "enter", "enter"]
+    assert result == {"folder_trust_rescued": True}
+
+
+@pytest.mark.parametrize("options, keys", [
+    ({"lost_downs": 99}, ["down"] * 8),  # the selection does not move: Enter would end the worker
+    ({"selected": "unknown"}, []),
+])
+def test_claude_trust_dialog_is_left_alone_unless_yes_is_selected(tmp_path, monkeypatch, options, keys):
+    monkeypatch.setattr(handoff_launcher.time, "sleep", lambda v: None)
+    adapter = FakeClaudeDialog(tmp_path, **options)
+    result = {}
+    handoff_launcher._rescue_local_claude_folder_trust(result, adapter=adapter, handle="h", cwd=tmp_path)
+    assert adapter.keys == keys
+    assert result == {"folder_trust_rescued": False, "startup_unconfirmed": True}
+
+
+@pytest.mark.parametrize("shown", ["parent", "child"])
+def test_current_claude_trust_dialog_must_name_exactly_our_folder(tmp_path, monkeypatch, shown):
+    monkeypatch.setattr(handoff_launcher.time, "sleep", lambda v: None)
+    adapter = FakeClaudeDialog(tmp_path.parent if shown == "parent" else tmp_path / "child")
+    result = {}
+    handoff_launcher._rescue_local_claude_folder_trust(result, adapter=adapter, handle="h", cwd=tmp_path)
+    assert adapter.keys == []
+    assert result["startup_unconfirmed"] is True
+
+
+def fake_clock(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(handoff_launcher.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(handoff_launcher.time, "sleep", lambda v: now.__setitem__(0, now[0] + v))
+    return now
+
+
+@pytest.mark.parametrize("early_status", ["unknown", "blocked"])
+def test_a_dialog_that_renders_after_the_grace_is_still_confirmed(tmp_path, monkeypatch, early_status):
+    # Seen live with five agents starting at once: herdr saw the dialog just after the last look at the screen.
+    now = fake_clock(monkeypatch)
+    adapter = FakeClaudeDialog(tmp_path)
+    adapter.agent_status = lambda handle: early_status
+    draw = adapter.capture
+    adapter.capture = lambda handle: draw(handle) if now[0] >= 6.0 else "starting"
+    result = {}
+    handoff_launcher._rescue_local_claude_folder_trust(result, adapter=adapter, handle="h", cwd=tmp_path)
+    assert adapter.keys == ["down", "enter"]
+    assert result == {"folder_trust_rescued": True}
+
+
+@pytest.mark.parametrize("agent", ["codex", "claude", "gemini"])
+@pytest.mark.parametrize("blocked", [True, False])
+def test_an_unknown_dialog_is_reported(tmp_path, monkeypatch, agent, blocked):
+    fake_clock(monkeypatch)
+    adapter = FakeTrustAdapter(["A dialog in new words\n"], agent=agent)
+    adapter.agent_status = lambda handle: "blocked" if blocked else "working"
+    result = {}
+    rescue = getattr(handoff_launcher, f"_rescue_local_{agent}_folder_trust")
+    rescue(result, adapter=adapter, handle="h", cwd=tmp_path, render_grace=0.0)
+    assert adapter.enters == 0
+    assert result.get("startup_unconfirmed", False) is blocked
+
+
+@pytest.mark.parametrize("backend, down, enter", [
+    ("herdr", ["herdr", "pane", "send-keys", "h", "down"], ["herdr", "pane", "send-keys", "h", "enter"]),
+    ("tmux", ["tmux", "send-keys", "-t", "h", "Down"], ["tmux", "send-keys", "-t", "h", "C-m"]),
+])
+def test_remote_claude_trust_dialog_is_confirmed_with_yes(tmp_path, monkeypatch, backend, down, enter):
+    monkeypatch.setattr(handoff_launcher.time, "sleep", lambda v: None)
+    dialog, sent = FakeClaudeDialog(tmp_path), []
+
+    def run_ssh(host, argv, **kwargs):
+        sent.append(argv)
+        (dialog.press_down if argv[-1].casefold() == "down" else dialog.press_enter)("h")
+
+    monkeypatch.setattr(handoff_launcher, "_run_ssh", run_ssh)
+    monkeypatch.setattr(handoff_launcher, "_remote_pane_command", lambda *a, **k: "claude")
+    monkeypatch.setattr(handoff_launcher, "_remote_capture", lambda *a, **k: dialog.capture("h"))
+    result = {"worker_ready": False}
+    handoff_launcher._rescue_remote_claude_folder_trust(
+        result, host="box", handle="h", remote_cwd=tmp_path, backend=backend,
+    )
+    assert sent == [down, enter]
+    assert result["folder_trust_rescued"] is True
+
+
 def _kimi_trust_screen(cwd, *, shown=None):
     """Render Kimi's folder-trust dialog verbatim as captured from a live pane;
     ``shown`` overrides the path line (canonicalized or width-truncated)."""

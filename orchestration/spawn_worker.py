@@ -390,6 +390,7 @@ def _deliver(
         result["folder_trust_rescued"] = bool(startup.get("folder_trust_rescued"))
         if startup.get("startup_unconfirmed"):
             result["startup_unconfirmed"] = True
+            result["rescue_command"] = adapter.rescue_command(handle)
     if agent != "kimi":
         result["prompt_sent"] = True
         return
@@ -651,7 +652,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         if result.get("rescue_command"):
             print(
-                f"prompt delivery unconfirmed; inspect with: {result['rescue_command']}",
+                "the worker may be stopped at a dialog or without its prompt; "
+                f"inspect with: {result['rescue_command']}",
                 file=sys.stderr,
             )
         return 0

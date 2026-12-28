@@ -63,6 +63,10 @@ CODEX_TRUST_RENDER_GRACE = 3.0
 # first launch into an untrusted directory. Like Codex it is cleared in the
 # launched surface (local and, via receive_remote_request, on the SSH host).
 LOCAL_CLAUDE_TRUST_TIMEOUT = 30.0
+# How long herdr must report a dialog that no matcher knows before it is reported.
+UNKNOWN_DIALOG_SECONDS = 5.0
+# A dialog can be drawn before it takes input, and a key pressed then is lost.
+TRUST_KEY_ATTEMPTS = 8
 CLAUDE_TRUST_RENDER_GRACE = 3.0
 # Kimi Code gates project MCP servers behind its own "Trust this folder?"
 # dialog, which `--yolo` does not cover, and which blocks the input widget its
@@ -517,6 +521,9 @@ class TmuxAdapter:
     def press_enter(self, handle: str) -> None:
         _run([self.binary, "send-keys", "-t", handle, "Enter"])
 
+    def press_down(self, handle: str) -> None:
+        _run([self.binary, "send-keys", "-t", handle, "Down"])
+
     def send_literal(self, handle: str, text: str) -> bool:
         previous_count = _kimi_instruction_count(self.capture(handle), text)
         _run([self.binary, "send-keys", "-t", handle, "-l", text])
@@ -694,11 +701,17 @@ class CmuxAdapter:
         )
 
     def press_enter(self, handle: str) -> None:
+        self._press_key(handle, "enter")
+
+    def press_down(self, handle: str) -> None:
+        self._press_key(handle, "down")
+
+    def _press_key(self, handle: str, key: str) -> None:
         if not self.workspace:
             raise AdapterError("cmux workspace was not resolved before sending a key")
         _run([
             self.binary, "send-key", "--workspace", self.workspace,
-            "--surface", handle, "enter",
+            "--surface", handle, key,
         ])
 
     def notify(self, handle: str | None, *, title: str, body: str) -> None:
@@ -959,6 +972,13 @@ class HerdrAdapter:
 
     def press_enter(self, handle: str) -> None:
         _run([self.binary, "pane", "send-keys", handle, "enter"])
+
+    def press_down(self, handle: str) -> None:
+        _run([self.binary, "pane", "send-keys", handle, "down"])
+
+    def agent_status(self, handle: str) -> str:
+        """Return herdr's state for this pane's agent; ``unknown`` while it is still starting."""
+        return (self._agent(handle) or {}).get("agent_status") or "unknown"
 
     def notify(self, handle: str | None, *, title: str, body: str) -> None:
         """Raise a herdr notification. The handle is accepted for symmetry."""
@@ -1616,10 +1636,14 @@ def _remote_capture(
 
 
 def _remote_press_enter(host: str, handle: str, backend: str) -> None:
+    _remote_press_key(host, handle, backend, herdr_key="enter", tmux_key="C-m")
+
+
+def _remote_press_key(host: str, handle: str, backend: str, *, herdr_key: str, tmux_key: str) -> None:
     remote_argv = (
-        [HERDR_DEFAULT, "pane", "send-keys", handle, "enter"]
+        [HERDR_DEFAULT, "pane", "send-keys", handle, herdr_key]
         if backend == "herdr"
-        else ["tmux", "send-keys", "-t", handle, "C-m"]
+        else ["tmux", "send-keys", "-t", handle, tmux_key]
     )
     _run_ssh(host, remote_argv, stdin="", timeout=15.0)
 
@@ -1734,7 +1758,13 @@ def _rescue_remote_claude_folder_trust(
         return
 
     try:
-        _remote_press_enter(host, handle, backend)
+        if not _confirm_claude_trust(
+            lambda: _remote_capture(host, handle, backend),
+            lambda: _remote_press_key(host, handle, backend, herdr_key="down", tmux_key="Down"),
+            lambda: _remote_press_enter(host, handle, backend),
+        ):
+            result["startup_unconfirmed"] = True
+            return
         time.sleep(TUI_SUBMIT_SETTLE_SECONDS)
         pane_command = _remote_pane_command(host, handle, backend)
         screen = _remote_capture(host, handle, backend)
@@ -1783,18 +1813,71 @@ def _codex_trust_cwd_matches(screen: str, cwd: Path) -> bool:
     return bool(shown) and target.startswith(shown) and len(shown) >= min(len(target), 12)
 
 
+def _without_wrapping(screen: str) -> str:
+    """Drop whitespace and the ``│`` of a wrapped path, so a narrow pane reads like a wide one."""
+    return re.sub(r"[\s│]+", "", screen)
+
+
+def _claude_current_trust_dialog(screen: str) -> str | None:
+    """Return the last current-style Claude trust dialog, unwrapped, or None.
+
+    Since late 2026 the dialog is headed "Trust this folder?", has no numbers, and
+    preselects "No, exit".  Older hosts still show the numbered one.
+    """
+    flat = _without_wrapping(screen)
+    start = flat.rfind("Trustthisfolder?")
+    if start < 0:
+        return None
+    dialog = flat[start:]
+    found = all(
+        text in dialog
+        for text in ("Filesherecanruncode", "No,exit", "Yes,Itrustthisfolder", "entertoconfirm")
+    )
+    return dialog if found else None
+
+
 def _claude_folder_trust_dialog_present(screen: str) -> bool:
-    """True when Claude Code's exact folder-trust dialog is on screen.
+    """True when Claude Code's folder-trust dialog, current or numbered, is on screen.
 
     Matches the fixed menu literals only; the directory is verified separately
     by :func:`_claude_trust_cwd_matches`, because the shown path can be wrapped
     or symlink-canonicalized independently of the menu text.
     """
-    return (
+    return _claude_current_trust_dialog(screen) is not None or (
         "1. Yes, I trust this folder" in screen
         and "2. No, exit" in screen
         and "Enter to confirm" in screen
     )
+
+
+def _claude_trust_selection(screen: str) -> str:
+    """Return the selected answer of Claude's trust dialog: ``yes``, ``no`` or ``unknown``."""
+    dialog = _claude_current_trust_dialog(screen)
+    if dialog is None:
+        return "yes"  # The numbered dialog preselects yes.
+    if "❯Yes,Itrustthisfolder" in dialog:
+        return "yes"
+    return "no" if "❯No,exit" in dialog else "unknown"
+
+
+def _confirm_claude_trust(
+    capture: Callable[[], str], press_down: Callable[[], None], press_enter: Callable[[], None],
+) -> bool:
+    """Select yes and confirm it.  Never press Enter on "No, exit": that ends the worker.
+
+    Yes has to be seen twice, so that a late Down cannot move the selection back before the Enter.
+    """
+    yes_seen = 0
+    for _ in range(TRUST_KEY_ATTEMPTS):
+        selection = _claude_trust_selection(capture())
+        yes_seen = yes_seen + 1 if selection == "yes" else 0
+        if yes_seen == 2:
+            press_enter()
+            return True
+        if selection == "no":
+            press_down()
+        time.sleep(TUI_SUBMIT_SETTLE_SECONDS)
+    return False
 
 
 def _claude_trust_cwd_matches(screen: str, cwd: Path) -> bool:
@@ -1806,8 +1889,13 @@ def _claude_trust_cwd_matches(screen: str, cwd: Path) -> bool:
     and a narrow surface truncates or wraps the path so the visible token is
     only a *prefix* of the real path.  Requiring the shown token to be a
     non-trivial prefix of either the raw or resolved cwd both tolerates those
-    and rejects a dialog for some other directory.
+    and rejects a dialog for some other directory.  The current dialog wraps the
+    path in full instead, so there it has to be equal.
     """
+    dialog = _claude_current_trust_dialog(screen)
+    if dialog is not None:
+        shown = dialog[len("Trustthisfolder?"):dialog.index("Filesherecanruncode")]
+        return shown in {_without_wrapping(str(path)) for path in (cwd, cwd.resolve())}
     marker = "Accessing workspace:"
     index = screen.find(marker)
     if index < 0:
@@ -1905,16 +1993,20 @@ def _rescue_local_folder_trust(
     cwd_matches: Callable[[str, Path], bool],
     timeout: float,
     render_grace: float,
+    confirm: Callable[[], bool] | None = None,
 ) -> None:
-    """Advance one verified local folder-trust dialog at most once.
+    """Advance one verified local folder-trust dialog, repeating a key that was lost.
 
     The launcher started ``agent`` in this exact surface at ``cwd``, so a trust
     dialog here for that directory is the authorized one.  A dialog naming any
     other directory is left untouched and flagged for manual handling.  When the
     agent reaches its input loop without ever showing a dialog the directory was
     already trusted, so the rescue returns promptly after a short grace rather
-    than blocking for the whole timeout.  Shared by the Codex and Claude
-    wrappers below, which supply the agent-specific dialog/cwd matchers.
+    than blocking for the whole timeout.  Shared by the wrappers below, which
+    supply the agent-specific dialog/cwd matchers.  ``confirm`` replaces the
+    plain Enter where yes is not preselected; it returns False if it could not
+    select yes.  A dialog that no matcher knows, such as one whose wording has
+    changed, is still reported where herdr recognizes it.
     """
     result["folder_trust_rescued"] = False
     deadline = time.monotonic() + timeout
@@ -1930,7 +2022,14 @@ def _rescue_local_folder_trust(
             now = time.monotonic()
             process_since = process_since if process_since is not None else now
             if now - process_since >= render_grace:
-                return  # Agent is up with no dialog: the directory was trusted.
+                status = adapter.agent_status(handle) if hasattr(adapter, "agent_status") else None
+                if status == "blocked" and now - process_since >= render_grace + UNKNOWN_DIALOG_SECONDS:
+                    result["startup_unconfirmed"] = True
+                    return
+                # On a busy computer the dialog can take longer than the grace, so where
+                # herdr can tell, go on looking until the agent is really in its input loop.
+                if status not in ("blocked", "unknown"):
+                    return  # Agent is up with no dialog: the directory was trusted.
         time.sleep(0.25)
     else:
         # Never saw a dialog and the agent never came up within the window.
@@ -1938,12 +2037,16 @@ def _rescue_local_folder_trust(
             result["startup_unconfirmed"] = True
         return
 
-    adapter.press_enter(handle)
-    time.sleep(TUI_SUBMIT_SETTLE_SECONDS)
-    if dialog_present(adapter.capture(handle)):
-        result["startup_unconfirmed"] = True
-        return
-    result["folder_trust_rescued"] = True
+    for _ in range(3):
+        if confirm is None:
+            adapter.press_enter(handle)
+        elif not confirm():
+            break
+        time.sleep(TUI_SUBMIT_SETTLE_SECONDS)
+        if not dialog_present(adapter.capture(handle)):
+            result["folder_trust_rescued"] = True
+            return
+    result["startup_unconfirmed"] = True
 
 
 def _rescue_local_codex_folder_trust(
@@ -1979,6 +2082,11 @@ def _rescue_local_claude_folder_trust(
         dialog_present=_claude_folder_trust_dialog_present,
         cwd_matches=_claude_trust_cwd_matches,
         timeout=timeout, render_grace=render_grace,
+        confirm=lambda: _confirm_claude_trust(
+            lambda: adapter.capture(handle),
+            lambda: adapter.press_down(handle),
+            lambda: adapter.press_enter(handle),
+        ),
     )
 
 
