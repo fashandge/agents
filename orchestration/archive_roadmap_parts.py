@@ -97,21 +97,21 @@ def shown(line: str) -> str:
     return line if len(line) <= SHOWN else line[:SHOWN] + "…"
 
 
-def split_lines(text: str, what: str) -> tuple[list[str], str, bool]:
+def split_lines(text: str, what: str, nothing: str = "nothing was moved") -> tuple[list[str], str, bool]:
     """Return a text's lines, its line ending, and whether its last line is ended.
 
     Joining the lines with the ending, and adding it once more if the last line was
-    ended, gives the text back byte for byte.
+    ended, gives the text back byte for byte.  ``nothing`` begins the message of a refusal.
     """
     with_return, all_ends = text.count("\r\n"), text.count("\n")
     if text.count("\r") > with_return:
         raise handoff.HandoffError(
-            f"nothing was moved: the {what} has carriage returns that are not part of a CRLF line end "
+            f"{nothing}: the {what} has carriage returns that are not part of a CRLF line end "
             f"({text.count(chr(13)) - with_return}): its lines cannot be told apart. Give all its lines one ending first", 2,
         )
     if 0 < with_return < all_ends:
         raise handoff.HandoffError(
-            f"nothing was moved: the {what} has mixed line endings, {with_return} lines end with CRLF and "
+            f"{nothing}: the {what} has mixed line endings, {with_return} lines end with CRLF and "
             f"{all_ends - with_return} with LF. Give all its lines one ending first", 2,
         )
     newline = "\r\n" if with_return else "\n"
@@ -120,21 +120,30 @@ def split_lines(text: str, what: str) -> tuple[list[str], str, bool]:
     return (body.split(newline) if body else []), newline, ended
 
 
-def headings(lines: list[str]) -> dict[int, tuple[int, str]]:
-    """Map the index of each heading line to its level and text, leaving out fenced code blocks."""
-    found: dict[int, tuple[int, str]] = {}
-    fence: tuple[str, int] | None = None
+def fenced_blocks(lines: list[str]) -> list[tuple[int, int]]:
+    """Return the half-open range of each fenced code block, its fences included. One that is never closed runs to the end."""
+    blocks: list[tuple[int, int]] = []
+    fence: tuple[str, int, int] | None = None  # the fence's sign, its length, and the index of its line
     for index, line in enumerate(lines):
         mark = FENCE.match(line)
         if fence is not None:
             # A block is closed by a fence of its own sign, at least as long, with nothing after it.
             if mark and mark.group(1)[0] == fence[0] and len(mark.group(1)) >= fence[1] and not mark.group(2).strip():
+                blocks.append((fence[2], index + 1))
                 fence = None
-            continue
-        if mark and not (mark.group(1)[0] == "`" and "`" in mark.group(2)):
-            fence = (mark.group(1)[0], len(mark.group(1)))
-            continue
-        match = HEADING.match(line)
+        elif mark and not (mark.group(1)[0] == "`" and "`" in mark.group(2)):
+            fence = (mark.group(1)[0], len(mark.group(1)), index)
+    if fence is not None:
+        blocks.append((fence[2], len(lines)))
+    return blocks
+
+
+def headings(lines: list[str]) -> dict[int, tuple[int, str]]:
+    """Map the index of each heading line to its level and text, leaving out fenced code blocks."""
+    code = {index for start, end in fenced_blocks(lines) for index in range(start, end)}
+    found: dict[int, tuple[int, str]] = {}
+    for index, line in enumerate(lines):
+        match = None if index in code else HEADING.match(line)
         if match:
             found[index] = (len(match.group(1)), match.group(2).strip())
     return found
@@ -361,11 +370,31 @@ def archive_head(roadmap_name: str) -> list[str]:
     return [
         f"# Archive of {roadmap_name}",
         "",
-        f"History of closed items, moved out of [{roadmap_name}]({roadmap_name}) word for word. Nothing here is open "
-        "or due: that stands in the roadmap. Each entry was added at the end by `archive_roadmap_parts.sh` and is not "
-        "changed afterwards. The lines that begin with `> **` are the mover's: when an entry was moved, where a part "
-        "stood, and a note of whoever moved it. A table's two head lines are repeated above a row that left its table.",
+        f"History of closed items, and wording that an edit replaced, moved out of [{roadmap_name}]({roadmap_name}) "
+        "word for word. Nothing here is open or due: that stands in the roadmap. Each entry was added at the end by "
+        "`archive_roadmap_parts.sh` or `edit_roadmap_lines.sh` and is not changed afterwards. The lines that begin "
+        "with `> **` are the mover's: when an entry was moved, where a part stood, and a note of whoever moved it. A "
+        "table's two head lines are repeated above a row that left its table.",
     ]
+
+
+def part_lines(place: str, note: str, head: list[str], block: list[str]) -> list[str]:
+    """Return one part as the archive holds it: where it stood, a note, and its lines."""
+    return ["", " ".join(filter(None, [f"> **{place}**", note])), "", *head, *block]
+
+
+def entry_lines(title: str, roadmap_name: str, when: str, note: str, body: list[str]) -> list[str]:
+    """Return one entry as the archive holds it: its heading, when it was moved, and its parts."""
+    return [f"# {title}", "", " ".join(filter(None, [f"{MOVED_MARK}{roadmap_name} on {when}.**", note])), *body]
+
+
+def archive_with(archive_text: str | None, added: list[str], roadmap_name: str, newline: str) -> str:
+    """Return the archive with ``added`` at its end, and with its head if it is new."""
+    if archive_text is None or not archive_text.strip():
+        base = (archive_text or "") + newline.join(archive_head(roadmap_name)) + newline
+    else:
+        base = archive_text if archive_text.endswith(newline) else archive_text + newline
+    return base + newline.join(added) + newline
 
 
 def plan(roadmap_text: str, archive_text: str | None, spec: Any, roadmap_name: str, when: str) -> dict[str, Any]:
@@ -382,9 +411,9 @@ def plan(roadmap_text: str, archive_text: str | None, spec: Any, roadmap_name: s
         body: list[str] = []
         for part in entry["parts"]:
             block = without_blank_ends(lines[part["start"]:part["end"]])
-            body += ["", " ".join(filter(None, [f"> **{part['place']}**", part["note"]])), "", *part["head"], *block]
+            body += part_lines(part["place"], part["note"], part["head"], block)
             says_open += [{"part": part["what"], "line": shown(line)} for line in block if OPEN_WORD.search(line)]
-        whole = [f"# {entry['title']}", "", " ".join(filter(None, [f"{MOVED_MARK}{roadmap_name} on {when}.**", entry["note"]])), *body]
+        whole = entry_lines(entry["title"], roadmap_name, when, entry["note"], body)
         if entry["archived"] is None:
             added += ["", *whole]
             continue
@@ -419,14 +448,7 @@ def plan(roadmap_text: str, archive_text: str | None, spec: Any, roadmap_name: s
             kept.pop()  # the file ends with its last line, not with the blank line above the part
     new_roadmap = newline.join(kept) + (newline if ended and kept else "")
 
-    if not added:
-        new_archive = archive_text
-    else:
-        if archive_text is None or not archive_text.strip():
-            base = (archive_text or "") + archive_newline.join(archive_head(roadmap_name)) + archive_newline
-        else:
-            base = archive_text if archive_text.endswith(archive_newline) else archive_text + archive_newline
-        new_archive = base + archive_newline.join(added) + archive_newline
+    new_archive = archive_with(archive_text, added, roadmap_name, archive_newline) if added else archive_text
 
     need = Counter(line.rstrip() for line in lines if line.strip())
     have = Counter(line.rstrip() for line in [*kept, *added, *there] if line.strip())
@@ -503,7 +525,8 @@ def locked(paths: list[Path]) -> list[Any]:
     return locks
 
 
-def archive_parts(roadmap: Path, archive: Path, spec: Any, *, dry_run: bool = False) -> dict[str, Any]:
+def both_files(roadmap: Path, archive: Path) -> tuple[Path, Path]:
+    """Return the two paths with links followed, or say why they cannot be a roadmap and its archive."""
     roadmap, archive = roadmap.resolve(), archive.resolve()  # a link is followed, not replaced by a file
     if not roadmap.is_file():
         raise handoff.HandoffError(f"the roadmap {roadmap} is not a file", 2)
@@ -513,6 +536,51 @@ def archive_parts(roadmap: Path, archive: Path, spec: Any, *, dry_run: bool = Fa
         raise handoff.HandoffError(f"the archive {archive} must be a file, and another one than the roadmap", 2)
     if not archive.parent.is_dir():
         raise handoff.HandoffError(f"the archive's folder {archive.parent} does not exist", 2)
+    return roadmap, archive
+
+
+def replace_both(
+    roadmap: Path, archive: Path, roadmap_text: str, archive_text: str | None,
+    new_roadmap: str, new_archive: str | None, nothing: str, half_done: str,
+) -> None:
+    """Write the new archive, then the new roadmap, each only while both files are what was read.
+
+    The archive comes first: the roadmap's lines may leave only while the archive holds them.
+    ``nothing`` and ``half_done`` are the messages for a run that wrote neither file, and for
+    one that wrote the archive and not the roadmap; each has a ``{why}``.
+    """
+    mode = roadmap.stat().st_mode & 0o7777
+
+    def now_archive() -> str | None:
+        return read_whole(archive) if archive.exists() else None
+
+    def unchanged() -> bool:  # asked before the archive is replaced: the file that is replaced is read last
+        return read_whole(roadmap) == roadmap_text and now_archive() == archive_text
+
+    archive_written = new_archive != archive_text
+    if archive_written:
+        try:
+            write_whole(archive, new_archive, archive.stat().st_mode & 0o7777 if archive.exists() else mode, unchanged)
+        except Changed as exc:
+            raise handoff.HandoffError(nothing.format(why="the roadmap or the archive changed while this ran"), 1) from exc
+        except OSError as exc:
+            raise handoff.HandoffError(nothing.format(why=f"the archive could not be written ({exc})"), 1) from exc
+    try:
+        # Look at both once more: the archive first and the roadmap last, so that the least time passes
+        # before it is replaced.
+        write_whole(roadmap, new_roadmap, mode, lambda: now_archive() == new_archive and read_whole(roadmap) == roadmap_text)
+    except Changed as exc:
+        if not archive_written:
+            raise handoff.HandoffError(nothing.format(why="the roadmap or the archive changed while this ran"), 1) from exc
+        raise handoff.HandoffError(half_done.format(why="or the archive changed while this ran, and the roadmap was left as it is"), 1) from exc
+    except OSError as exc:
+        if not archive_written:
+            raise handoff.HandoffError(nothing.format(why=f"the roadmap could not be written ({exc})"), 1) from exc
+        raise handoff.HandoffError(half_done.format(why=f"could not be written ({exc})"), 1) from exc
+
+
+def archive_parts(roadmap: Path, archive: Path, spec: Any, *, dry_run: bool = False) -> dict[str, Any]:
+    roadmap, archive = both_files(roadmap, archive)
     locks = locked([roadmap, archive])
     try:
         try:
@@ -524,40 +592,15 @@ def archive_parts(roadmap: Path, archive: Path, spec: Any, *, dry_run: bool = Fa
         result = {"roadmap": str(roadmap), "archive": str(archive), "dry_run": dry_run, **planned["result"]}
         if dry_run:
             return result
-        mode = roadmap.stat().st_mode & 0o7777
-
-        def unchanged() -> bool:  # asked before the archive is replaced: the file that is replaced is read last
-            return read_whole(roadmap) == roadmap_text and (read_whole(archive) if archive.exists() else None) == archive_text
-
-        nothing = "nothing was moved: {why}; run it again"
-        half_done = (
-            "the move is half done: the archive has the entries, but the roadmap {why}, so the moved text is in both "
-            "files and none is lost. Run the same call again, with the same spec: it finds the entries in the archive "
-            "and takes the text out of the roadmap"
+        replace_both(
+            roadmap, archive, roadmap_text, archive_text, planned["roadmap"], planned["archive"],
+            nothing="nothing was moved: {why}; run it again",
+            half_done=(
+                "the move is half done: the archive has the entries, but the roadmap {why}, so the moved text is in both "
+                "files and none is lost. Run the same call again, with the same spec: it finds the entries in the archive "
+                "and takes the text out of the roadmap"
+            ),
         )
-        archive_written = planned["archive"] != archive_text
-        if archive_written:
-            try:
-                write_whole(archive, planned["archive"], archive.stat().st_mode & 0o7777 if archive.exists() else mode, unchanged)
-            except Changed as exc:
-                raise handoff.HandoffError(nothing.format(why="the roadmap or the archive changed while this ran"), 1) from exc
-            except OSError as exc:
-                raise handoff.HandoffError(nothing.format(why=f"the archive could not be written ({exc})"), 1) from exc
-        try:
-            # The roadmap's lines may leave only while the archive holds them: look at both once more.
-            write_whole(
-                roadmap, planned["roadmap"], mode,
-                # ... the archive first and the roadmap last, so that the least time passes before it is replaced.
-                lambda: archive.exists() and read_whole(archive) == planned["archive"] and read_whole(roadmap) == roadmap_text,
-            )
-        except Changed as exc:
-            if not archive_written:
-                raise handoff.HandoffError(nothing.format(why="the roadmap or the archive changed while this ran"), 1) from exc
-            raise handoff.HandoffError(half_done.format(why="or the archive changed while this ran, and the roadmap was left as it is"), 1) from exc
-        except OSError as exc:
-            if not archive_written:
-                raise handoff.HandoffError(nothing.format(why=f"the roadmap could not be written ({exc})"), 1) from exc
-            raise handoff.HandoffError(half_done.format(why=f"could not be written ({exc})"), 1) from exc
         return result
     finally:
         for lock in locks:

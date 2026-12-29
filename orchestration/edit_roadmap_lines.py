@@ -1,0 +1,769 @@
+"""Make the routine edits of a roadmap file from the new text alone, and print one line.
+
+An orchestrator that follows a roadmap for days edits it at every event: a decision, a
+question, a timer, an item's state.  An edit that names the old text makes it write that
+text once more, and a state of a thousand characters fills the screen of whoever watches
+the session.  Here an entry is named by how its first line starts, a cell by its row and
+its column, and a place by its heading, so that only the new text is written.
+
+An entry is a row of a table, a list item with the indented lines below it, or else one
+line.  Every start must fit exactly one line, or nothing is written.  Lines of fenced
+code are examples, not entries: no start fits one, and nothing is put among them.  A
+fenced block that a list item takes along goes with it whole.
+
+The roadmap is often committed nowhere, so nothing else has the text:
+
+- What an edit takes out of the roadmap, the wording that it replaces or drops, is added
+  at the end of the archive beside it, word for word, in the form of
+  ``archive_roadmap_parts``.  A wrong start therefore loses nothing.
+- Before it writes, the command checks that every line of the roadmap as it was is in the
+  new roadmap or in the archive, as often as before.
+- The archive is written first, and both files are read once more right before they are
+  replaced, under the lock of ``archive_roadmap_parts``: an editor that saved meanwhile
+  stops the run.
+
+The times of the block "At a glance" come from the clock, not from the caller.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from agents.orchestration import archive_roadmap_parts
+from agents.orchestration import handoff
+
+
+NOTHING = "nothing was changed"
+LONG_ENTRY = 600
+NOW_MARK = "{now}"
+GLANCE_HEADING = "At a glance"
+GLANCE_LISTS = {"finished": "Finished", "in-flight": "In flight", "next": "Next"}
+GLANCE_TIMES = "As of 2026-12-29 08:24. Last shown: 2026-12-29 08:24."
+TIME = r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}"
+# Only the two times change in this line, so it may hold nothing else: what stood behind them would be lost.
+STAMP = re.compile(rf"^(\s*As of )({TIME})(\. Last shown: )({TIME})(\.\s*)$")
+STAMP_LIKE = re.compile(r"^\s*As of .*Last shown:")
+LIST_ITEM = re.compile(r"^([ \t]*)(?:[-*+]|\d+[.)])[ \t]+\S")
+UNESCAPED_PIPE = re.compile(r"(?<!\\)\|")
+TITLE_START = 60
+BELOW_SHOWN = 60
+TITLE_WHEN = re.compile(r" on \d{4}-\d{2}-\d{2} at \d{2}:\d{2}:")
+VERBS = {"replace": "Replaced", "set-cell": "Replaced", "drop": "Dropped", "glance": "Replaced"}
+
+
+def clock_text() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+def refuse(faults: list[str] | str) -> handoff.HandoffError:
+    if isinstance(faults, str):
+        return handoff.HandoffError(f"{NOTHING}: {faults}", 2)
+    return handoff.HandoffError(f"{NOTHING}:\n- " + "\n- ".join(faults), 2)
+
+
+def quoted(text: str) -> str:
+    return json.dumps(text, ensure_ascii=False)
+
+
+def indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" \t"))
+
+
+def given_lines(text: str | None) -> list[str]:
+    """Return the caller's text as lines, without blank lines at its ends, the mark for the time still in it."""
+    if text is None or not text.strip():
+        raise refuse("this action needs the new text on standard input, and got none")
+    lines = text.replace("\r\n", "\n").split("\n")
+    if any("\r" in line for line in lines):
+        raise refuse("the new text has a carriage return that is not part of a CRLF line end")
+    return [line.rstrip() for line in archive_roadmap_parts.without_blank_ends(lines)]
+
+
+def with_time(given: list[str], clock: str) -> list[str]:
+    return [line.replace(NOW_MARK, clock) for line in given]
+
+
+def says_the_same(given: list[str], have: list[str]) -> bool:
+    """Tell whether lines of the roadmap are the caller's text, with any time where the text has the mark.
+
+    The same call a minute later is then still the same call: a second try changes nothing.
+    """
+    if len(given) != len(have):
+        return False
+    return all(
+        re.fullmatch(re.escape(line).replace(re.escape(NOW_MARK), TIME), other) for line, other in zip(given, have)
+    )
+
+
+def heading_above(heads: dict[int, tuple[int, str]], index: int) -> str:
+    above = [at for at in heads if at <= index]
+    return heads[max(above)][1] if above else ""
+
+
+def place_of(heads: dict[int, tuple[int, str]], index: int) -> str:
+    above = heading_above(heads, index)
+    return f'From "{above}".' if above else "From the top of the file."
+
+
+def section(lines: list[str], heads: dict[int, tuple[int, str]], heading: str) -> tuple[int, int]:
+    """Return the half-open range of the section with this heading line, up to the next heading of its level or above."""
+    have = "; ".join(lines[index].strip() for index in sorted(heads))
+    if not heading.strip():  # an empty shell variable must not turn "in this section" into "anywhere"
+        raise refuse(f"--under must not be empty: it is a heading line, whole; the roadmap's headings: {have}")
+    found = [index for index in heads if lines[index].strip() == heading.strip()]
+    if len(found) != 1:
+        raise refuse(f"{len(found)} headings are exactly {quoted(heading)}; the roadmap's headings: {have}")
+    return section_at(lines, heads, found[0])
+
+
+def section_at(lines: list[str], heads: dict[int, tuple[int, str]], start: int) -> tuple[int, int]:
+    level = heads[start][0]
+    return start, next((index for index in sorted(heads) if index > start and heads[index][0] <= level), len(lines))
+
+
+def scope_of(lines: list[str], heads: dict[int, tuple[int, str]], under: str | None) -> tuple[int, int]:
+    return (0, len(lines)) if under is None else section(lines, heads, under)
+
+
+def code_ends(lines: list[str]) -> dict[int, int]:
+    """Map the index of each line of fenced code to the end of its block."""
+    return {index: end for start, end in archive_roadmap_parts.fenced_blocks(lines) for index in range(start, end)}
+
+
+def one_start(lines: list[str], code: dict[int, int], start: str, scope: tuple[int, int], under: str | None, option: str) -> int:
+    """Return the index of the one line in the scope, outside fenced code, that starts with ``start``."""
+    if not start.strip():
+        raise refuse(f"{option} must not be empty: it is how the line starts")
+    found = [index for index in range(*scope) if index not in code and lines[index].startswith(start)]
+    if len(found) == 1:
+        return found[0]
+    where = "in the roadmap" if under is None else f"under {quoted(under)}"
+    if not found:
+        in_code = sum(1 for index in range(*scope) if index in code and lines[index].startswith(start))
+        raise refuse(
+            f"{option}: no line {where} starts with {quoted(start)}"
+            + (f", outside fenced code ({in_code} inside, which are examples)" if in_code else "")
+            + ". A start is the line's first characters, as they are in the file"
+            + ("; `show` prints the headings, `show --under` a section" if under is None else "")
+        )
+    listed = "; ".join(f"line {index + 1}: {archive_roadmap_parts.shown(lines[index])}" for index in found[:5])
+    narrow = ", or name its section with --under" if under is None else ""
+    raise refuse(f"{option}: {len(found)} lines {where} start with {quoted(start)}; make it longer{narrow} ({listed})")
+
+
+def entry_end(lines: list[str], heads: dict[int, tuple[int, str]], code: dict[int, int], start: int) -> int:
+    """Return where the entry that begins at ``start`` ends: a list item takes the deeper lines below it along.
+
+    It ends before the next heading at the latest, also one that is indented: sections end there too.  A fenced
+    block whose first line belongs to the item goes with it whole, however its other lines are indented.
+    """
+    item = LIST_ITEM.match(lines[start])
+    if not item:
+        return start + 1
+    depth = len(item.group(1))
+    end = index = start + 1
+    while index < len(lines):
+        if not lines[index].strip():
+            index += 1
+        elif index in heads or indent(lines[index]) <= depth:
+            break
+        else:
+            end = index = code.get(index, index + 1)
+    return end
+
+
+def cells(line: str) -> list[str] | None:
+    """Return the raw cells of a table row, or None if the line is not one. A pipe inside a cell is written ``\\|``."""
+    pieces = UNESCAPED_PIPE.split(line)
+    if len(pieces) < 3 or pieces[0].strip() or pieces[-1].strip():
+        return None
+    return pieces[1:-1]
+
+
+def columns(lines: list[str], row: int) -> list[str] | None:
+    """Return the column names of the table that a row stands in, or None if it has no head above it."""
+    head = archive_roadmap_parts.table_head(lines, row)
+    found = cells(head[0]) if head else None
+    return None if found is None else [cell.strip() for cell in found]
+
+
+def row_faults(rows: list[str], names: list[str] | None) -> list[str]:
+    """Say what keeps new lines from being rows of a table with these columns."""
+    faults = []
+    for row in rows:
+        found = cells(row)
+        if found is None:
+            faults.append(f"the new line is not a row of a table, which begins and ends with |: {archive_roadmap_parts.shown(row)}")
+        elif names is not None and len(found) != len(names):
+            faults.append(
+                f"the new row has {len(found)} cells and the table has {len(names)} columns ({' | '.join(names)}); "
+                f"a | inside a cell is written \\|: {archive_roadmap_parts.shown(row)}"
+            )
+    return faults
+
+
+def place_for_new(
+    lines: list[str], heads: dict[int, tuple[int, str]], code: dict[int, int], under: str | None, after: str | None, text: list[str],
+) -> tuple[int, list[str], int | None]:
+    """Return where new lines go, the lines with the blank lines that the place needs, and the entry that they follow."""
+    scope = scope_of(lines, heads, under)
+    is_rows = all(line.startswith("|") for line in text) and not any(archive_roadmap_parts.TABLE_RULE.match(line) for line in text)
+    if after is not None:
+        anchor = one_start(lines, code, after, scope, under, "--after")
+        if lines[anchor].startswith("|"):
+            names = columns(lines, anchor)
+            if names is None:  # below a head line the new row would stand between the table's two head lines
+                raise refuse(
+                    f"--after: line {anchor + 1} is not a row below a table's two head lines "
+                    f"({archive_roadmap_parts.shown(lines[anchor])}). Name a row, or give --under alone: the new row "
+                    "then goes below the last row of the section's first table"
+                )
+            faults = row_faults(text, names)
+            if faults:
+                raise refuse(faults)
+            return anchor + 1, text, anchor
+        if LIST_ITEM.match(lines[anchor]):
+            return entry_end(lines, heads, code, anchor), text, anchor
+        return anchor + 1, ["", *text], anchor
+    if under is None:
+        raise refuse("add needs --under with a heading line, --after with the start of a line, or both")
+    top = scope[0]
+    body_end = next((index for index in sorted(heads) if index > top), len(lines))  # its own text, before a heading below it
+    if is_rows:
+        first = next(
+            (index for index in range(top + 1, body_end - 1)
+             if index not in code and lines[index].startswith("|") and archive_roadmap_parts.TABLE_RULE.match(lines[index + 1])), None,
+        )
+        if first is None:
+            raise refuse(
+                f"the new text is a row of a table, and {quoted(under)} has no table before its next heading, "
+                "outside fenced code. "
+                "Name the row that it follows with --after, or give the table's two head lines with the row"
+            )
+        last = first + 1
+        while last + 1 < body_end and lines[last + 1].startswith("|"):
+            last += 1
+        head = cells(lines[first])
+        faults = row_faults(text, None if head is None else [cell.strip() for cell in head])
+        if faults:
+            raise refuse(faults)
+        return last + 1, text, None
+    if LIST_ITEM.match(text[0]) and indent(text[0]) == 0:
+        first = next(
+            (index for index in range(top + 1, body_end)
+             if index not in code and LIST_ITEM.match(lines[index]) and indent(lines[index]) == 0), None,
+        )
+        if first is not None:
+            last, index = first, first + 1
+            while index < body_end:
+                if not lines[index].strip():
+                    index += 1
+                elif index in code and lines[index][0] in " \t":  # code of an item: the list goes on behind the whole block
+                    index = code[index]
+                    last = index - 1
+                elif index not in code and (LIST_ITEM.match(lines[index]) or lines[index][0] in " \t"):
+                    last, index = index, index + 1
+                else:
+                    break
+            return last + 1, text, None
+    last = max(index for index in range(top, body_end) if lines[index].strip())
+    below = last + 1 < len(lines) and bool(lines[last + 1].strip())
+    return last + 1, ["", *text, *([""] if below else [])], None
+
+
+def already_there(
+    lines: list[str], code: dict[int, int], given: list[str], scope: tuple[int, int], at: int, blank_above: bool, anchor: int | None,
+) -> int | None:
+    """Return where the same call put these lines before, or None: a second try adds nothing.
+
+    Only the places where that call would have put them count, inside the scope and outside fenced
+    examples. Below an entry that is right behind it, or as the entry's last lines, which lines that are
+    indented more than a list item became; with a blank line between if the entry is a paragraph. Under a
+    heading alone it is the section's own text above the place, where later lines may stand between.
+    """
+    size = len(given)
+    if anchor is None:
+        places = list(range(scope[0] + 1, at - size + 1))
+    elif blank_above:
+        places = [at + 1] if at < len(lines) and not lines[at].strip() else []
+    else:
+        places = [at, at - size] if at - size > anchor else [at]
+    for place in places:
+        inside_an_example = place in code and place - 1 in code and code[place - 1] == code[place]
+        if scope[0] <= place and place + size <= scope[1] and not inside_an_example and says_the_same(given, lines[place:place + size]):
+            return place
+    return None
+
+
+def glance(lines: list[str], heads: dict[int, tuple[int, str]]) -> tuple[tuple[int, int], int]:
+    """Return the range of the section "At a glance" and the index of its line with the two times."""
+    found = [index for index, (_, title) in heads.items() if title.casefold() == GLANCE_HEADING.casefold()]
+    if len(found) != 1:
+        have = "; ".join(lines[index].strip() for index in sorted(heads))
+        raise refuse(f'{len(found)} headings are "{GLANCE_HEADING}"; the roadmap\'s headings: {have}')
+    scope = section_at(lines, heads, found[0])
+    code = code_ends(lines)
+    stamps = [index for index in range(*scope) if index not in code and STAMP.match(lines[index])]
+    if not stamps:
+        near = [index for index in range(*scope) if index not in code and STAMP_LIKE.match(lines[index])]
+        if near:
+            raise refuse(
+                f"line {near[0] + 1} has the two times but is not exactly like \"{GLANCE_TIMES}\" "
+                f"({archive_roadmap_parts.shown(lines[near[0]])}). Only the times of that line are kept: give each "
+                "the form 2026-12-29 08:24, and move what else stands in the line to a line of its own"
+            )
+        raise refuse(f'under "{GLANCE_HEADING}" no line reads like "{GLANCE_TIMES}"; add that line first, with any two times')
+    return scope, stamps[0]
+
+
+def glance_block(lines: list[str], heads: dict[int, tuple[int, str]], scope: tuple[int, int], stamp: int) -> list[str]:
+    """Return the block as it is shown: the line with the times and the three lists."""
+    code = code_ends(lines)
+    end = stamp + 1
+    for label in GLANCE_LISTS.values():
+        found = [index for index in range(*scope) if index not in code and lines[index].startswith(f"- **{label}:**")]
+        if found:
+            end = max(end, entry_end(lines, heads, code, found[0]))
+    return lines[stamp:end]
+
+
+def unique_title(title: str, taken: dict[str, tuple[int, int]]) -> str:
+    found, number = title, 1
+    while found in taken:
+        number += 1
+        found = f"{title} ({number})"
+    return found
+
+
+def plan(roadmap_text: str, archive_text: str | None, action: dict[str, Any], roadmap_name: str, when: str, clock: str) -> dict[str, Any]:
+    """Return both files as they will be, with what the edit amounts to. Writes nothing."""
+    lines, newline, ended = archive_roadmap_parts.split_lines(roadmap_text, "roadmap", NOTHING)
+    archive_lines, archive_newline, _ = (
+        archive_roadmap_parts.split_lines(archive_text, "archive", NOTHING) if archive_text else ([], newline, True)
+    )
+    heads = archive_roadmap_parts.headings(lines)
+    code = code_ends(lines)
+    do, under = action["do"], action.get("under")
+    result: dict[str, Any] = {"action": do, "changed": True}
+    # Each change is a half-open range of lines and what takes its place; `taken` is what leaves, for the archive.
+    changes: list[tuple[int, int, list[str]]] = []
+    taken: list[dict[str, Any]] = []
+    restamped: list[str] = []
+
+    def take(start: int, end: int, note: str) -> None:
+        taken.append({
+            "place": place_of(heads, start), "note": note,
+            "head": archive_roadmap_parts.table_head(lines, start), "block": lines[start:end], "first": lines[start],
+        })
+
+    def lines_text(start: int, count: int) -> str:
+        return str(start + 1) if count <= 1 else f"{start + 1}-{start + count}"
+
+    if do == "add":
+        given = given_lines(action.get("text"))
+        text = with_time(given, clock)
+        at, placed, anchor = place_for_new(lines, heads, code, under, action.get("after"), text)
+        first = at + (1 if placed[0] == "" else 0)
+        there = already_there(lines, code, given, scope_of(lines, heads, under), at, placed[0] == "", anchor)
+        if there is not None:
+            result.update(changed=False, lines=lines_text(there, len(text)), under=heading_above(heads, there))
+        else:
+            changes.append((at, at, placed))
+            result.update(
+                lines=lines_text(first, len(text)), under=heading_above(heads, at - 1),
+                after=archive_roadmap_parts.shown(lines[at - 1]) if at else "", chars=sum(map(len, text)),
+            )
+    elif do in ("replace", "drop"):
+        start = one_start(lines, code, action["entry"], scope_of(lines, heads, under), under, "--entry")
+        end = entry_end(lines, heads, code, start)
+        result.update(lines=lines_text(start, end - start), under=heading_above(heads, start), chars_before=sum(map(len, lines[start:end])))
+        if do == "drop":
+            take(start, end, "Dropped by `edit_roadmap_lines.sh`.")
+            # One blank line where the entry stood, not two.
+            both_blank = end < len(lines) and not lines[end].strip() and (start == 0 or not lines[start - 1].strip())
+            changes.append((start, end + (1 if both_blank else 0), []))
+        else:
+            given = given_lines(action.get("text"))
+            text = with_time(given, clock)
+            if lines[start].startswith("|"):
+                faults = row_faults(text, columns(lines, start))
+                if faults:
+                    raise refuse(faults)
+            result["chars"] = sum(map(len, text))
+            if says_the_same(given, lines[start:end]):
+                result["changed"] = False
+            else:
+                take(start, end, "The wording before `edit_roadmap_lines.sh` replaced it.")
+                changes.append((start, end, text))
+    elif do == "set-cell":
+        start = one_start(lines, code, action["row"], scope_of(lines, heads, under), under, "--row")
+        names, found = columns(lines, start), cells(lines[start])
+        given = given_lines(action.get("text"))
+        text = with_time(given, clock)
+        faults = []
+        if found is None or names is None:
+            faults.append(f"line {start + 1} is not a row of a table with two head lines above it: {archive_roadmap_parts.shown(lines[start])}")
+        elif len(found) != len(names):
+            faults.append(
+                f"the row at line {start + 1} has {len(found)} cells and its table has {len(names)} columns "
+                f"({' | '.join(names)}): a cell of it may hold a | that is not written \\|. Replace the whole row with `replace`"
+            )
+        if len(text) != 1:
+            faults.append(f"a cell is one line of text, and the new text has {len(text)}")
+        elif UNESCAPED_PIPE.search(text[0]):
+            faults.append("the new text has a | that would start another cell: write it \\|")
+        column = action["column"]
+        at = None
+        if names is not None:
+            fits = [index for index, name in enumerate(names) if name.casefold() == column.strip().casefold()]
+            if len(fits) == 1:
+                at = fits[0]
+            elif column.strip().isdigit() and 1 <= int(column) <= len(names):
+                at = int(column) - 1
+            else:
+                faults.append(f"--column: {len(fits)} columns are named {quoted(column)}; the table's columns, which a number from 1 names too: {' | '.join(names)}")
+        if faults:
+            raise refuse(faults)
+        old = found[at]
+        stripped = old.strip()
+        lead = old[:len(old) - len(old.lstrip())] if stripped else " "
+        trail = old[len(old.rstrip()):] if stripped else " "
+        pieces = UNESCAPED_PIPE.split(lines[start])  # what stands before the first | and after the last stays too
+        pieces[at + 1] = lead + text[0] + trail
+        row = "|".join(pieces)
+        again = cells(row)
+        if again is None or len(again) != len(names) or again[at].strip() != text[0]:
+            raise refuse(
+                f"with the new text the row would no longer have its {len(names)} cells: a \\ at the end of the text "
+                "takes the | behind it into the cell. End the text otherwise"
+            )
+        result.update(lines=lines_text(start, 1), under=heading_above(heads, start), column=names[at], chars_before=len(stripped), chars=len(text[0]))
+        if says_the_same(given, [stripped]):
+            result["changed"] = False
+        else:
+            take(start, start + 1, f'The row before `edit_roadmap_lines.sh` set its cell "{names[at]}".')
+            changes.append((start, start + 1, [row]))
+    elif do == "glance":
+        scope, stamp = glance(lines, heads)
+        parts = STAMP.match(lines[stamp])
+        as_of, last_shown = parts.group(2), parts.group(4)
+        which = action.get("set")
+        if which is not None:
+            label = GLANCE_LISTS[which]
+            text = with_time(given_lines(action.get("text")), clock)
+            start = one_start(lines, code, f"- **{label}:**", scope, lines[scope[0]].strip(), f"--set {which}")
+            end = entry_end(lines, heads, code, start)
+            new = [f"- **{label}:** {text[0].lstrip()}", *(line if line[:1] in " \t" else "  " + line for line in text[1:])]
+            result.update(set=label, lines=lines_text(start, end - start), chars_before=sum(map(len, lines[start:end])), chars=sum(map(len, new)))
+            if new != lines[start:end]:
+                take(start, end, f'The list "{label}" before `edit_roadmap_lines.sh` replaced it.')
+                changes.append((start, end, new))
+        if which is not None or action.get("as_of"):
+            as_of = clock
+        if action.get("shown"):
+            last_shown = clock
+        stamped = f"{parts.group(1)}{as_of}{parts.group(3)}{last_shown}{parts.group(5)}"
+        if stamped != lines[stamp]:
+            restamped.append(lines[stamp])
+            changes.append((stamp, stamp + 1, [stamped]))
+        result.update(under=heading_above(heads, stamp), as_of=as_of, last_shown=last_shown, changed=bool(changes))
+    else:  # a fault of the caller of this function, not of the command line
+        raise ValueError(f"unknown action {do!r}")
+
+    kept = list(lines)
+    for start, end, new in sorted(changes, reverse=True):
+        kept[start:end] = new
+    new_roadmap = newline.join(kept) + (newline if ended and kept else "")
+
+    added: list[str] = []
+    if taken:
+        first = taken[0]["first"].strip()
+        start_of_it = first if len(first) <= TITLE_START else first[:TITLE_START] + "…"
+        entries = archive_roadmap_parts.archive_entries(archive_lines)
+        body = [line for part in taken for line in archive_roadmap_parts.part_lines(part["place"], part["note"], part["head"], part["block"])]
+        # A run that wrote the archive and then could not write the roadmap left this wording as the archive's last
+        # entry. A second try finds it there and does not add it again; the text is in the archive either way.
+        last = max(entries.items(), key=lambda entry: entry[1][0], default=None)
+        has = [] if last is None else archive_roadmap_parts.without_blank_ends(archive_lines[last[1][0]:last[1][1]])
+        # ... if it is what this call would write but for the time: this roadmap, this action, these lines.
+        would = archive_roadmap_parts.entry_lines(f"{VERBS[do]} on WHEN: {start_of_it}", roadmap_name, "WHEN", "", body)
+        if len(has) > 2 and [TITLE_WHEN.sub(" on WHEN:", has[0], count=1), has[1], archive_roadmap_parts.MOVED_WHEN.sub(" on WHEN.**", has[2], count=1), *has[3:]] == would:
+            result["archived"] = last[0]
+        else:
+            title = unique_title(f"{VERBS[do]} on {when}: {start_of_it}", entries)
+            added = ["", *archive_roadmap_parts.entry_lines(title, roadmap_name, when, "", body)]
+            result["archived"] = title
+    new_archive = archive_roadmap_parts.archive_with(archive_text, added, roadmap_name, archive_newline) if added else archive_text
+
+    need = Counter(line.rstrip() for line in lines if line.strip())
+    need.subtract(line.rstrip() for line in restamped)  # the two times are the clock's, and are not kept
+    in_archive = [line for part in taken for line in part["block"]]  # added now, or there from a run that stopped
+    have = Counter(line.rstrip() for line in [*kept, *in_archive] if line.strip())
+    lost = [line for line, count in need.items() if have[line] < count]
+    if lost:  # a fault of this module, not of the caller: say so and stop before anything is written
+        listed = "\n- ".join(archive_roadmap_parts.shown(line) for line in lost[:10])
+        raise handoff.HandoffError(f"{NOTHING}: {len(lost)} lines of the roadmap would be in neither file:\n- {listed}", 1)
+    if archive_text and not (new_archive or "").startswith(archive_text):
+        raise handoff.HandoffError(f"{NOTHING}: the archive would lose text that it has", 1)
+
+    if do == "glance" and action.get("shown"):
+        new_heads = archive_roadmap_parts.headings(kept)
+        result["block"] = "\n".join(glance_block(kept, new_heads, *glance(kept, new_heads)))
+    if result.get("chars", 0) > LONG_ENTRY and result["changed"]:
+        result["long"] = f"{result['chars']:,} characters in one entry"
+    result.update(roadmap_bytes_before=len(roadmap_text.encode()), roadmap_bytes=len(new_roadmap.encode()))
+    return {"roadmap": new_roadmap, "archive": new_archive, "result": result}
+
+
+def edit(roadmap: Path, archive: Path, action: dict[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
+    roadmap, archive = archive_roadmap_parts.both_files(roadmap, archive)
+    locks = archive_roadmap_parts.locked([roadmap, archive])
+    try:
+        try:
+            roadmap_text = archive_roadmap_parts.read_whole(roadmap)
+            archive_text = archive_roadmap_parts.read_whole(archive) if archive.exists() else None
+        except (OSError, UnicodeDecodeError) as exc:
+            raise handoff.HandoffError(f"cannot read the roadmap or the archive as UTF-8 text: {exc}", 2) from exc
+        planned = plan(roadmap_text, archive_text, action, roadmap.name, archive_roadmap_parts.now_text(), clock_text())
+        result = {"roadmap": str(roadmap), "archive": str(archive), "dry_run": dry_run, **planned["result"]}
+        if dry_run or not result["changed"]:
+            return result
+        archive_roadmap_parts.replace_both(
+            roadmap, archive, roadmap_text, archive_text, planned["roadmap"], planned["archive"],
+            nothing=NOTHING + ": {why}; run it again",
+            half_done=(
+                "the roadmap was not changed: it {why}. The archive got an entry with the wording that the edit would "
+                "have taken out; that wording is still in the roadmap too, so none is lost. Run the command again"
+            ),
+        )
+        return result
+    finally:
+        for lock in locks:
+            lock.close()
+
+
+def show(roadmap: Path, under: str | None, entry: str | None) -> dict[str, Any]:
+    """Return a section, an entry, or with neither the roadmap's headings with the size of each section."""
+    roadmap = roadmap.resolve()
+    if not roadmap.is_file():
+        raise handoff.HandoffError(f"the roadmap {roadmap} is not a file", 2)
+    try:
+        text = archive_roadmap_parts.read_whole(roadmap)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise handoff.HandoffError(f"cannot read the roadmap as UTF-8 text: {exc}", 2) from exc
+    lines, _, _ = archive_roadmap_parts.split_lines(text, "roadmap", "nothing is shown")
+    heads = archive_roadmap_parts.headings(lines)
+    code = code_ends(lines)
+    result: dict[str, Any] = {"action": "show", "roadmap": str(roadmap)}
+    if entry is not None:
+        start = one_start(lines, code, entry, scope_of(lines, heads, under), under, "--entry")
+        end = entry_end(lines, heads, code, start)
+    elif under is not None:
+        start, end = section(lines, heads, under)
+    else:
+        outline = []
+        for index in sorted(heads):
+            _, end = section_at(lines, heads, index)
+            body = lines[index:end]
+            outline.append({
+                "line": index + 1, "heading": lines[index].strip(), "chars": sum(map(len, body)),
+                "longest_line": max(map(len, body)),
+            })
+        result.update(chars=len(text), headings=outline)
+        return result
+    result.update(lines=f"{start + 1}-{end}", text="\n".join(lines[start:end]))
+    return result
+
+
+def as_text(result: dict[str, Any]) -> str:
+    do = result["action"]
+    if do == "show":
+        if "text" in result:
+            return result["text"]
+        rows = [f"{row['line']:>5}  {row['chars']:>7,}  {row['longest_line']:>7,}  {row['heading']}" for row in result["headings"]]
+        return "\n".join([f"{result['chars']:,} characters. Each heading with its line, its section's characters and its longest line:", *rows])
+    where = f"line{'s' if '-' in str(result.get('lines', '')) else ''} {result.get('lines')} under \"{result.get('under', '')}\""
+    # The entry's title is in the JSON; a line for a reader says only where the old wording went.
+    before = f"; old wording: {Path(result['archive']).name}" if result.get("archived") else ""
+    sizes = f"{result.get('chars_before', 0):,} -> {result.get('chars', 0):,} characters"
+    if do == "glance":
+        told = [f"As of {result['as_of']}, Last shown {result['last_shown']}"]
+        if result.get("set"):
+            told.append(f"list \"{result['set']}\" {sizes}{before}")
+        line = "glance: " + "; ".join(told) if result["changed"] else "unchanged: the block has these times already"
+    elif not result["changed"]:
+        line = f"unchanged: the roadmap already has this, {where}"
+    elif do == "add":
+        above = result["after"] if len(result["after"]) <= BELOW_SHOWN else result["after"][:BELOW_SHOWN] + "…"
+        line = f"added: {where}, {result['chars']:,} characters, below: {above}"
+    elif do == "replace":
+        line = f"replaced: {where}, {sizes}{before}"
+    elif do == "set-cell":
+        line = f"set: cell \"{result['column']}\" of {where}, {sizes}{before}"
+    else:
+        line = f"dropped: {where}, {result['chars_before']:,} characters{before}"
+    if result.get("long"):
+        line += f"; long: {result['long']}"
+    if result["dry_run"] and result["changed"]:
+        line += " (dry run: nothing written)"
+    return line + ("\n" + result["block"] if result.get("block") else "")
+
+
+ENTRY_HELP = (
+    "An entry is a row of a table, a list item with the indented lines below it, or else one line. It is named by\n"
+    "how its first line starts: the first characters, as they are in the file. A start must fit exactly one line;\n"
+    "--under HEADING looks only in that section, and takes the heading line whole (\"## Decisions\"). Lines of\n"
+    "fenced code are examples: no start fits one, and nothing is added among them."
+)
+NEW_TEXT_HELP = (
+    f"The new text comes on standard input. {NOW_MARK} in it becomes the clock's time, as 2026-12-29 08:24.\n"
+    f"A result says `long` when the new text of one entry has more than {LONG_ENTRY} characters."
+)
+KEPT_HELP = (
+    "The wording that an edit takes out of the roadmap is added at the end of the archive beside it, word for\n"
+    "word, so nothing is lost; the result names the archive's entry as `archived`."
+)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="edit_roadmap_lines.sh",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Make one routine edit of a roadmap file from the new text alone, and print one JSON object, or one\n"
+            "line with --text. The old text is never written out: an entry is named by how it starts.\n\n"
+            + ENTRY_HELP + "\n" + NEW_TEXT_HELP + "\n" + KEPT_HELP
+        ),
+        epilog=(
+            f"fields: action, changed (false if the roadmap already says it, with any time for {NOW_MARK}: a second try\n"
+            "changes nothing), dry_run, lines,\n"
+            "under (the heading above), chars_before, chars, archived, long, roadmap, archive, roadmap_bytes_before,\n"
+            "roadmap_bytes; add: after (the line above the new one); set-cell: column; glance: as_of, last_shown, set,\n"
+            "block (with --shown); show: text, or chars and headings (line, heading, chars, longest_line).\n"
+            "\nexit status: 0 changed, or nothing to change; 2 for a call that does not fit the file, with every fault\n"
+            "listed and nothing written; 1 if a file changed during the run or could not be written: run it again.\n"
+            "\nexamples:\n"
+            "  edit_roadmap_lines.sh docs/roadmap.md add --under '## Decisions' --text <<'EOF'\n"
+            "  | {now} | The user: \"Q4: yes\". Item 9 is merged and goes live. |\n"
+            "  EOF\n"
+            "  edit_roadmap_lines.sh docs/roadmap.md set-cell --under '## Workers' --row '| 9 |' --column 'Waits for' --text <<'EOF'\n"
+            "  {now}: merged (`e0f3b98`); waits for the check of the evening job. Rest: its log.\n"
+            "  EOF\n"
+            "  edit_roadmap_lines.sh docs/roadmap.md drop --entry '- **Q4**' --text\n"
+            "  edit_roadmap_lines.sh docs/roadmap.md glance --shown --text\n"
+        ),
+    )
+    parser.add_argument("roadmap", type=Path, help="the roadmap file")
+    shared = argparse.ArgumentParser(add_help=False)
+    shared.add_argument("--text", action="store_true", help="print one plain line instead of JSON")
+    writes = argparse.ArgumentParser(add_help=False)
+    writes.add_argument("--archive", type=Path, default=None, help=f"the archive file; default: {archive_roadmap_parts.ARCHIVE_NAME} beside the roadmap")
+    writes.add_argument("--dry-run", action="store_true", help="check the call and print what would change; write nothing")
+    under = argparse.ArgumentParser(add_help=False)
+    under.add_argument("--under", metavar="HEADING", default=None, help="the heading line of the section, whole")
+    actions = parser.add_subparsers(dest="do", required=True, metavar="ACTION")
+
+    def action(name: str, summary: str, details: str, parents: list[argparse.ArgumentParser], example: str) -> argparse.ArgumentParser:
+        return actions.add_parser(
+            name, help=summary, description=summary + "\n\n" + details, parents=[*parents, shared],
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+            epilog="example:\n" + "\n".join("  " + line for line in example.split("\n")),
+        )
+
+    add = action(
+        "add", "Add new lines from standard input.",
+        "With --under alone the place follows from the text: a row goes below the last row of the section's first\n"
+        "table, a list item below the last item of its first list, anything else to the end of the section's own\n"
+        "text. With --after the lines go below that entry. The result names the line above the new one.\n"
+        f"If the same lines stand there already, with any time for {NOW_MARK}, nothing is added: below that entry\n"
+        "with --after, otherwise in the section's own text.\n\n" + ENTRY_HELP + "\n" + NEW_TEXT_HELP,
+        [under, writes],
+        "edit_roadmap_lines.sh docs/roadmap.md add --under '## Decisions' --text <<'EOF'\n"
+        '| {now} | The user: "Q4: yes". Item 9 is merged and goes live. |\n'
+        "EOF\n"
+        'added: line 198 under "Decisions", 62 characters, below: | 2026-12-29 08:04 | The user: "Q3: no" |',
+    )
+    add.add_argument("--after", metavar="START", default=None, help="how the entry starts that the new lines follow")
+    replace = action(
+        "replace", "Replace one entry with the lines from standard input.",
+        ENTRY_HELP + "\n" + NEW_TEXT_HELP + "\n" + KEPT_HELP, [under, writes],
+        "edit_roadmap_lines.sh docs/roadmap.md replace --entry '- **Q6**' --text <<'EOF'\n"
+        "- **Q6**, item 9 (asked 2026-12-29 08:04): I went on with the smaller scope. Say so if you want the larger one.\n"
+        "EOF\n"
+        'replaced: line 214 under "Open with the user", 271 -> 112 characters; old wording: archive.md',
+    )
+    replace.add_argument("--entry", metavar="START", required=True, help="how the entry's first line starts")
+    set_cell = action(
+        "set-cell", "Give one cell of a table's row the text from standard input, one line.",
+        "The other cells stay as they are. A | inside the new text is written \\|.\n\n" + ENTRY_HELP + "\n" + NEW_TEXT_HELP + "\n" + KEPT_HELP,
+        [under, writes],
+        "edit_roadmap_lines.sh docs/roadmap.md set-cell --under '## Workers' --row '| 9 |' --column 'Waits for' --text <<'EOF'\n"
+        "{now}: merged (`e0f3b98`); waits for the check of the evening job. Log: `docs/review.md`.\n"
+        "EOF\n"
+        'set: cell "Waits for" of line 104 under "Workers", 1,448 -> 96 characters; old wording: archive.md',
+    )
+    set_cell.add_argument("--row", metavar="START", required=True, help="how the row starts")
+    set_cell.add_argument("--column", required=True, help="the column's name in the table's head line, or its number from 1")
+    drop = action(
+        "drop", "Take one entry out of the roadmap.", ENTRY_HELP + "\n" + KEPT_HELP, [under, writes],
+        "edit_roadmap_lines.sh docs/roadmap.md drop --under '## Timers' --entry '| `8a4cf616`' --text\n"
+        'dropped: line 119 under "Timers", 705 characters; old wording: archive.md',
+    )
+    drop.add_argument("--entry", metavar="START", required=True, help="how the entry's first line starts")
+    at_a_glance = action(
+        "glance", f'Keep the block under "{GLANCE_HEADING}": its three lists and its two times, which come from the clock.',
+        f'The block is a line exactly like "{GLANCE_TIMES}", which holds\n'
+        'nothing but the two times, and the lists that begin "- **Finished:**", "- **In flight:**" and "- **Next:**".\n'
+        "At least one of --set, --as-of and --shown is needed.\n\n" + NEW_TEXT_HELP + "\n" + KEPT_HELP,
+        [writes],
+        "edit_roadmap_lines.sh docs/roadmap.md glance --set in-flight --text <<'EOF'\n"
+        "9 earnings dates: live, check 12-30 07:33 · 8 one price table: step 2 in review.\n"
+        "EOF\n"
+        'glance: As of 2026-12-29 08:42, Last shown 2026-12-29 07:35; list "In flight" 1,114 -> 97 characters; old wording: archive.md',
+    )
+    at_a_glance.add_argument("--set", choices=sorted(GLANCE_LISTS), default=None, help='replace this list with the text from standard input, without its label, and set "As of" to now')
+    at_a_glance.add_argument("--as-of", action="store_true", help='set "As of" to now: the block is true as it stands')
+    at_a_glance.add_argument("--shown", action="store_true", help='set "Last shown" to now and print the block, to show it word for word')
+    shows = action(
+        "show", "Print one section or one entry; with neither, the headings with the size of each section.",
+        "Writes nothing. To read a part of a roadmap instead of the whole file.\n\n" + ENTRY_HELP, [under],
+        "edit_roadmap_lines.sh docs/roadmap.md show --under '## Open with the user' --text",
+    )
+    shows.add_argument("--entry", metavar="START", default=None, help="how the entry's first line starts")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.do == "show":
+            result = show(args.roadmap, args.under, args.entry)
+        else:
+            if args.do == "glance" and not (args.set or args.as_of or args.shown):
+                raise refuse("glance needs at least one of --set finished|in-flight|next, --as-of, --shown")
+            needs_text = args.do in ("add", "replace", "set-cell") or (args.do == "glance" and args.set is not None)
+            if needs_text and sys.stdin.isatty():
+                raise refuse("this action needs the new text on standard input, such as a here-document")
+            action = {
+                "do": args.do, "text": sys.stdin.read() if needs_text else None,
+                **{key: getattr(args, key) for key in ("under", "after", "entry", "row", "column", "set", "as_of", "shown") if hasattr(args, key)},
+            }
+            archive = args.archive or args.roadmap.with_name(archive_roadmap_parts.ARCHIVE_NAME)
+            result = edit(args.roadmap, archive, action, dry_run=args.dry_run)
+    except handoff.HandoffError as exc:
+        print(f"edit_roadmap_lines: {exc}", file=sys.stderr)
+        return exc.exit_code
+    print(as_text(result) if args.text else json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
