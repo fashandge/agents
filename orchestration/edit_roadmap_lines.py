@@ -51,6 +51,7 @@ TIME = r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}"
 STAMP = re.compile(rf"^(\s*As of )({TIME})(\. Last shown: )({TIME})(\.\s*)$")
 STAMP_LIKE = re.compile(r"^\s*As of .*Last shown:")
 LIST_ITEM = re.compile(r"^([ \t]*)(?:[-*+]|\d+[.)])[ \t]+\S")
+BULLET = re.compile(r"^[ \t]*[-*+][ \t]+\S")
 UNESCAPED_PIPE = re.compile(r"(?<!\\)\|")
 TITLE_START = 60
 BELOW_SHOWN = 60
@@ -460,7 +461,11 @@ def plan(roadmap_text: str, archive_text: str | None, action: dict[str, Any], ro
             text = with_time(given_lines(action.get("text")), clock)
             start = one_start(lines, code, f"- **{label}:**", scope, lines[scope[0]].strip(), f"--set {which}")
             end = entry_end(lines, heads, code, start)
-            new = [f"- **{label}:** {text[0].lstrip()}", *(line if line[:1] in " \t" else "  " + line for line in text[1:])]
+            if BULLET.match(text[0]):  # one item on each line: the label stands alone, and the items below it
+                margin = min(indent(line) for line in text if line.strip())
+                new = [f"- **{label}:**", *("  " + line[margin:] if line.strip() else "" for line in text)]
+            else:
+                new = [f"- **{label}:** {text[0].lstrip()}", *(line if line[:1] in " \t" else "  " + line for line in text[1:])]
             result.update(set=label, lines=lines_text(start, end - start), chars_before=sum(map(len, lines[start:end])), chars=sum(map(len, new)))
             if new != lines[start:end]:
                 take(start, end, f'The list "{label}" before `edit_roadmap_lines.sh` replaced it.')
@@ -721,12 +726,15 @@ def build_parser() -> argparse.ArgumentParser:
         "glance", f'Keep the block under "{GLANCE_HEADING}": its three lists and its two times, which come from the clock.',
         f'The block is a line exactly like "{GLANCE_TIMES}", which holds\n'
         'nothing but the two times, and the lists that begin "- **Finished:**", "- **In flight:**" and "- **Next:**".\n'
+        'Text for --set whose lines begin with "- " becomes a list below the label, one item on each line; other\n'
+        "text stays in the label's line.\n"
         "At least one of --set, --as-of and --shown is needed.\n\n" + NEW_TEXT_HELP + "\n" + KEPT_HELP,
         [writes],
         "edit_roadmap_lines.sh docs/roadmap.md glance --set in-flight --text <<'EOF'\n"
-        "9 earnings dates: live, check 12-30 07:33 · 8 one price table: step 2 in review.\n"
+        "- 9 earnings dates: live, check 12-30 07:33\n"
+        "- 8 one price table: step 2 in review\n"
         "EOF\n"
-        'glance: As of 2026-12-29 08:42, Last shown 2026-12-29 07:35; list "In flight" 1,114 -> 97 characters; old wording: archive.md',
+        'glance: As of 2026-12-29 08:42, Last shown 2026-12-29 07:35; list "In flight" 1,114 -> 104 characters; old wording: archive.md',
     )
     at_a_glance.add_argument("--set", choices=sorted(GLANCE_LISTS), default=None, help='replace this list with the text from standard input, without its label, and set "As of" to now')
     at_a_glance.add_argument("--as-of", action="store_true", help='set "As of" to now: the block is true as it stands')

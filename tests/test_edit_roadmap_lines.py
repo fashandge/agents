@@ -269,6 +269,22 @@ def test_glance_set_replaces_one_list_with_its_second_line_and_stamps_as_of(file
     assert result["as_of"] == "2026-01-02 03:04" and result["set"] == "In flight" and "block" not in result
 
 
+def test_glance_set_puts_lines_that_are_list_items_below_the_label_one_item_on_each_line(files):
+    roadmap, archive = files
+    given = "  - 2 second item: approved,\n    waits for the merge\n  - 3 third item: planning"
+    result = edit(files, "glance", given, set="in-flight", shown=True)
+
+    below = "- **In flight:**\n  - 2 second item: approved,\n    waits for the merge\n  - 3 third item: planning\n- **Next:**"
+    assert below in roadmap.read_text() and below in result["block"]
+    assert "goes on in a second line" in archive.read_text()
+    assert result["chars"] == sum(map(len, below.split("\n")[:-1]))
+
+    again = edit(files, "glance", "- 2 second item: merged", set="in-flight")  # the list as a whole is one entry
+    assert "- **In flight:**\n  - 2 second item: merged\n- **Next:**" in roadmap.read_text()
+    assert "3 third item: planning" not in roadmap.read_text() and "3 third item: planning" in archive.read_text()
+    assert again["lines"] == "10-13"
+
+
 def test_glance_shown_stamps_last_shown_only_and_returns_the_block(files):
     roadmap, archive = files
     result = edit(files, "glance", shown=True)
