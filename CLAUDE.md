@@ -17,6 +17,7 @@ This file provides guidance to AI coding agents (Claude Code, Codex, OpenClaw, H
 - Spawn a worker in a new tab with no protocol, monitoring, or bookkeeping (the default way to delegate): `scripts/spawn_worker.sh --help`.
 - Wait until a herdr worker has really stopped, then print why and its `## Status` section; it can send the worker a message first: `scripts/wait_worker.sh --help`.
 - Print how many tokens a Claude Code session in a herdr pane has in its context, the caller's own by default: `scripts/context_size.sh --help`.
+- Have a Claude Code session in a herdr pane compact itself, the caller's own by default, and report whether it did: `scripts/compact_session.sh --help`.
 - Create/inspect a durable handoff run: `/opt/homebrew/Caskroom/miniconda/base/envs/ml/bin/python -m agents.orchestration.handoffctl --help`; launch one through local cmux/tmux or remote SSH+tmux with `scripts/handoff_agent.sh --help`.
 - Update a host checkout and migrate its handoff state together: `scripts/update_agents.sh`; use `--dry-run` to inspect migration work without pulling or writing state.
 

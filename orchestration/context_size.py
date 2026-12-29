@@ -97,6 +97,36 @@ def last_usage(transcript: Path) -> dict[str, Any] | None:
     return last
 
 
+def count_compactions(transcript: Path, offset: int = 0) -> tuple[int, int]:
+    """Count the compactions that a transcript records from a byte offset on.
+
+    Return the count and the offset after the last whole line, to go on from later:
+    a session's transcript only grows, and a large one need not be read twice.
+    """
+    count = 0
+    try:
+        with transcript.open("rb") as lines:
+            lines.seek(offset)
+            for line in lines:
+                if not line.endswith(b"\n"):
+                    break  # still being written
+                offset += len(line)
+                if b'"compact_boundary"' not in line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if (
+                    isinstance(entry, dict) and not entry.get("isSidechain")
+                    and entry.get("type") == "system" and entry.get("subtype") == "compact_boundary"
+                ):
+                    count += 1
+    except OSError as exc:
+        raise handoff.HandoffError(f"cannot read the transcript {transcript}: {exc}", 2) from exc
+    return count, offset
+
+
 def context_size(binary: str, handle: str) -> dict[str, Any]:
     agent = session_of(binary, handle)
     session = agent["agent_session"]["value"]
