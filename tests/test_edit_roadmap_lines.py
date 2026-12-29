@@ -775,3 +775,34 @@ def test_the_command_excludes_from_git_in_one_line_and_a_dry_run_writes_nothing(
     )
     code, out, _ = run_main(monkeypatch, capsys, (roadmap, archive), ["exclude-from-git"])
     assert code == 0 and json.loads(out)["changed"] is False
+
+
+def test_exclude_from_git_undo_takes_the_lines_of_the_files_and_of_the_folder_out_again(in_repo):
+    repo, roadmap, archive = in_repo
+    exclude = repo / ".git" / "info" / "exclude"
+    before = exclude.read_text() if exclude.exists() else ""
+    edit_roadmap_lines.exclude_from_git(roadmap, archive)
+    edit_roadmap_lines.exclude_from_git(roadmap, archive, folder=True)
+
+    seen = edit_roadmap_lines.exclude_from_git(roadmap, archive, undo=True, dry_run=True)
+    assert seen["removed"] == ["/docs/run/roadmap.md", "/docs/run/archive.md", "/docs/run/"] and "/docs/run/" in exclude.read_text()
+
+    result = edit_roadmap_lines.exclude_from_git(roadmap, archive, undo=True)
+    assert result["changed"] is True and result["removed"] == seen["removed"] and result["still_ignored"] == []
+    assert exclude.read_text() == before + edit_roadmap_lines.GIT_EXCLUDE_NOTE + "\n"
+    assert "?? docs/run/roadmap.md" in git_in(repo, "status", "--porcelain", "--untracked-files=all")
+    assert edit_roadmap_lines.as_text(result).startswith("included again: took /docs/run/roadmap.md, /docs/run/archive.md, /docs/run/ out of ")
+
+    again = edit_roadmap_lines.exclude_from_git(roadmap, archive, undo=True)
+    assert again["changed"] is False
+    assert edit_roadmap_lines.as_text(again) == "unchanged: the exclude list has no line of this roadmap"
+
+
+def test_exclude_from_git_undo_says_when_another_rule_still_ignores_a_file(in_repo, monkeypatch, capsys):
+    repo, roadmap, archive = in_repo
+    edit_roadmap_lines.exclude_from_git(roadmap, archive)
+    (repo / "docs" / ".gitignore").write_text("roadmap.md\n")
+
+    code, out, _ = run_main(monkeypatch, capsys, (roadmap, archive), ["exclude-from-git", "--undo", "--text"])
+    assert code == 0 and out.startswith("included again: took /docs/run/roadmap.md, /docs/run/archive.md out of ")
+    assert "; git still ignores docs/run/roadmap.md: another rule does" in out

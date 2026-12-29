@@ -612,19 +612,34 @@ def exclude_line(relative: Path, is_folder: bool) -> str:
     return "/" + escaped + ("/" if is_folder else "")
 
 
-def exclude_from_git(roadmap: Path, archive: Path, *, folder: bool = False, dry_run: bool = False) -> dict[str, Any]:
+def write_exclude_list(exclude_file: Path, whole: str) -> None:
+    try:
+        exclude_file.parent.mkdir(parents=True, exist_ok=True)
+        handle, partial = tempfile.mkstemp(dir=exclude_file.parent, prefix="exclude.", text=True)
+        with os.fdopen(handle, "w", encoding="utf-8") as out:
+            out.write(whole)
+        os.replace(partial, exclude_file)
+    except OSError as exc:
+        raise handoff.HandoffError(f"cannot write the exclude list {exclude_file}: {exc}", 1) from exc
+
+
+def exclude_from_git(
+    roadmap: Path, archive: Path, *, folder: bool = False, undo: bool = False, dry_run: bool = False,
+) -> dict[str, Any]:
     """Add the roadmap and its archive, or the roadmap's folder, to the local exclude list of their repository.
 
     The list is the repository's own ``info/exclude``: no tracked file changes for it, and a
     linked worktree shares it.  A file that git tracks cannot be left out this way; it is named
-    in the result and gets no line.
+    in the result and gets no line.  With ``undo`` the lines that this function writes for the
+    two files and for the folder are taken out again.
     """
     roadmap, archive = roadmap.resolve(), archive.resolve()
     if not roadmap.is_file():
         raise handoff.HandoffError(f"the roadmap {roadmap} is not a file", 2)
     result: dict[str, Any] = {
-        "action": "exclude-from-git", "roadmap": str(roadmap), "dry_run": dry_run, "changed": False, "repository": None,
-        "exclude_file": None, "added": [], "already_excluded": [], "tracked": [], "outside": [],
+        "action": "exclude-from-git", "roadmap": str(roadmap), "dry_run": dry_run, "undo": undo, "changed": False,
+        "repository": None, "exclude_file": None, "added": [], "already_excluded": [], "tracked": [], "outside": [],
+        "removed": [], "still_ignored": [],
     }
     found = git(roadmap.parent, "rev-parse", "--show-toplevel", "--git-path", "info/exclude")
     if found.returncode != 0 or len(found.stdout.splitlines()) < 2:
@@ -632,7 +647,11 @@ def exclude_from_git(roadmap: Path, archive: Path, *, folder: bool = False, dry_
     top_text, exclude_text = found.stdout.splitlines()[:2]
     top, exclude_file = Path(top_text).resolve(), (roadmap.parent / exclude_text).resolve()
     result.update(repository=str(top), exclude_file=str(exclude_file))
-    if folder and roadmap.parent == top:
+    try:
+        have = exclude_file.read_text(encoding="utf-8") if exclude_file.exists() else ""
+    except (OSError, UnicodeDecodeError) as exc:
+        raise handoff.HandoffError(f"cannot read the exclude list {exclude_file}: {exc}", 1) from exc
+    if folder and not undo and roadmap.parent == top:
         raise refuse(f"the roadmap is at the top of its repository ({top}), and --folder would exclude every file there; leave --folder out")
     targets = [(roadmap.parent, True)] if folder else [(roadmap, False)]
     if not (folder and archive.is_relative_to(roadmap.parent)):
@@ -643,6 +662,18 @@ def exclude_from_git(roadmap: Path, archive: Path, *, folder: bool = False, dry_
         if asked.returncode not in (0, 1):  # 0 ignored, 1 not ignored, anything else a fault of the call
             raise handoff.HandoffError(f"git could not say whether it ignores {name}: {asked.stderr.strip()}", 1)
         return asked.returncode == 0
+
+    if undo:  # whatever a call for this roadmap may have written: the two files and the folder
+        written = [(roadmap, False), (archive, False), *([(roadmap.parent, True)] if roadmap.parent != top else [])]
+        inside = [(path.relative_to(top), is_folder) for path, is_folder in written if path.is_relative_to(top)]
+        ours = {exclude_line(relative, is_folder) for relative, is_folder in inside}
+        result.update(removed=[line for line in have.split("\n") if line in ours])
+        result.update(changed=bool(result["removed"]))
+        if result["removed"] and not dry_run:
+            write_exclude_list(exclude_file, "\n".join(line for line in have.split("\n") if line not in ours))
+        if not dry_run:  # a rule elsewhere, such as a .gitignore, may hide the files as well
+            result.update(still_ignored=[relative.as_posix() for relative, is_folder in inside if not is_folder and ignored(relative.as_posix())])
+        return result
 
     new: list[tuple[str, str]] = []
     for path, is_folder in targets:
@@ -662,17 +693,8 @@ def exclude_from_git(roadmap: Path, archive: Path, *, folder: bool = False, dry_
     result.update(added=[line for _, line in new], changed=bool(new))
     if dry_run or not new:
         return result
-    try:
-        have = exclude_file.read_text(encoding="utf-8") if exclude_file.exists() else ""
-        note = [] if GIT_EXCLUDE_NOTE in have.splitlines() else [GIT_EXCLUDE_NOTE]
-        whole = have + ("" if not have or have.endswith("\n") else "\n") + "\n".join([*note, *result["added"]]) + "\n"
-        exclude_file.parent.mkdir(parents=True, exist_ok=True)
-        handle, partial = tempfile.mkstemp(dir=exclude_file.parent, prefix="exclude.", text=True)
-        with os.fdopen(handle, "w", encoding="utf-8") as out:
-            out.write(whole)
-        os.replace(partial, exclude_file)
-    except (OSError, UnicodeDecodeError) as exc:
-        raise handoff.HandoffError(f"cannot write the exclude list {exclude_file}: {exc}", 1) from exc
+    note = [] if GIT_EXCLUDE_NOTE in have.splitlines() else [GIT_EXCLUDE_NOTE]
+    write_exclude_list(exclude_file, have + ("" if not have or have.endswith("\n") else "\n") + "\n".join([*note, *result["added"]]) + "\n")
     still = [name for name, _ in new if not ignored(name)]
     if still:
         raise handoff.HandoffError(
@@ -688,6 +710,21 @@ def as_text(result: dict[str, Any]) -> str:
         if result["repository"] is None:
             return "unchanged: the roadmap is in no working tree of a git repository, so nothing shows its files as changed"
         told = []
+        if result["undo"]:
+            if result["removed"]:
+                told.append(
+                    f"included again: took {', '.join(result['removed'])} out of {result['exclude_file']}"
+                    + (" (dry run: nothing written)" if result["dry_run"] else "")
+                    + "; git status lists the files again, and Claude Code shows their changes from a session's next start"
+                )
+            else:
+                told.append("unchanged: the exclude list has no line of this roadmap")
+            if result["still_ignored"]:
+                told.append(
+                    f"git still ignores {', '.join(result['still_ignored'])}: another rule does, which "
+                    f"`git -C {result['repository']} check-ignore -v --no-index -- <path>` names"
+                )
+            return "; ".join(told)
         if result["added"]:
             told.append(
                 f"excluded: {', '.join(result['added'])} in {result['exclude_file']}"
@@ -767,7 +804,8 @@ def build_parser() -> argparse.ArgumentParser:
             "under (the heading above), chars_before, chars, archived, long, roadmap, archive, roadmap_bytes_before,\n"
             "roadmap_bytes; add: after (the line above the new one); set-cell: column; glance: as_of, last_shown, set,\n"
             "block (with --shown); show: text, or chars and headings (line, heading, chars, longest_line);\n"
-            "exclude-from-git: repository, exclude_file, added, already_excluded, tracked, outside.\n"
+            "exclude-from-git: repository, exclude_file, added, already_excluded, tracked, outside; with --undo: removed,\n"
+            "still_ignored.\n"
             "\nexit status: 0 changed, or nothing to change; 2 for a call that does not fit the file, with every fault\n"
             "listed and nothing written; 1 if a file changed during the run or could not be written: run it again.\n"
             "\nexamples:\n"
@@ -864,12 +902,15 @@ def build_parser() -> argparse.ArgumentParser:
         "`git status` does not list the files either. Run it once, when a roadmap is new; a session that is running\n"
         "leaves the files out after it has been started again (`claude --resume`).\n"
         "A file that git tracks cannot be left out this way: it gets no line and is named as `tracked`. A second\n"
-        "call adds nothing. Outside a git repository there is nothing to do, and the call says so.",
+        "call adds nothing. Outside a git repository there is nothing to do, and the call says so.\n"
+        "--undo takes the lines out again, those of the two files and that of the folder: `git status` lists the\n"
+        "files again, and Claude Code shows their changes from a session's next start.",
         [writes],
         "edit_roadmap_lines.sh docs/plans/run/roadmap.md exclude-from-git --text\n"
         "excluded: /docs/plans/run/roadmap.md, /docs/plans/run/archive.md in /repo/.git/info/exclude; git status and "
         "Claude Code leave their changes out, a Claude Code session from its next start",
     )
+    exclude.add_argument("--undo", action="store_true", help="take this roadmap's lines out of the exclude list again")
     exclude.add_argument("--folder", action="store_true", help="exclude the roadmap's whole folder instead of the two files: when the folder holds only this run's files")
     shows = action(
         "show", "Print one section or one entry; with neither, the headings with the size of each section.",
@@ -888,7 +929,7 @@ def main(argv: list[str] | None = None) -> int:
             result = show(args.roadmap, args.under, args.entry)
         elif args.do == "exclude-from-git":
             archive = args.archive or args.roadmap.with_name(archive_roadmap_parts.ARCHIVE_NAME)
-            result = exclude_from_git(args.roadmap, archive, folder=args.folder, dry_run=args.dry_run)
+            result = exclude_from_git(args.roadmap, archive, folder=args.folder, undo=args.undo, dry_run=args.dry_run)
         else:
             if args.do == "glance" and not (args.set or args.as_of or args.shown):
                 raise refuse("glance needs at least one of --set finished|in-flight|next, --as-of, --shown")
