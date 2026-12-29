@@ -1,5 +1,6 @@
 import io
 import json
+import subprocess
 from collections import Counter
 
 import pytest
@@ -663,3 +664,114 @@ def test_the_same_add_of_an_entry_with_a_fenced_block_adds_nothing(with_code):
     after_again = edit(with_code, "add", "```\nraw\n```", after="- Item 10")
     assert after["changed"] is True and after_again["changed"] is False and roadmap.read_text() == once
     assert once.count("check --other") == 1 and once.count("\nraw\n") == 1
+
+
+def git_in(folder, *arguments):
+    done = subprocess.run(
+        ["git", "-C", str(folder), "-c", "user.name=Test", "-c", "user.email=user@example.com", *arguments],
+        capture_output=True, text=True, check=True,
+    )
+    return done.stdout
+
+
+@pytest.fixture
+def in_repo(tmp_path):
+    """A roadmap and its archive in a folder of a git repository that tracks one other file."""
+    repo = tmp_path / "repo"
+    run = repo / "docs" / "run"
+    run.mkdir(parents=True)
+    git_in(repo, "init", "-q", "-b", "main")
+    (repo / "README.md").write_text("A project.\n")
+    git_in(repo, "add", "README.md")
+    git_in(repo, "commit", "-q", "-m", "start")
+    (run / "roadmap.md").write_text(ROADMAP)
+    (run / "archive.md").write_text("# Archive\n")
+    (run / "notes.md").write_text("Notes of the run.\n")
+    return repo, run / "roadmap.md", run / "archive.md"
+
+
+def test_exclude_from_git_adds_the_roadmap_and_its_archive_and_a_second_call_adds_nothing(in_repo):
+    repo, roadmap, archive = in_repo
+    exclude = repo / ".git" / "info" / "exclude"
+    before = exclude.read_text() if exclude.exists() else ""
+    assert "?? docs/" in git_in(repo, "status", "--porcelain")
+
+    result = edit_roadmap_lines.exclude_from_git(roadmap, archive)
+
+    assert result["changed"] is True and result["added"] == ["/docs/run/roadmap.md", "/docs/run/archive.md"]
+    assert result["exclude_file"] == str(exclude.resolve()) and result["repository"] == str(repo.resolve())
+    assert exclude.read_text() == before + edit_roadmap_lines.GIT_EXCLUDE_NOTE + "\n/docs/run/roadmap.md\n/docs/run/archive.md\n"
+    assert git_in(repo, "status", "--porcelain", "--untracked-files=all") == "?? docs/run/notes.md\n"
+
+    again = edit_roadmap_lines.exclude_from_git(roadmap, archive)
+    assert again["changed"] is False and again["added"] == []
+    assert again["already_excluded"] == ["docs/run/roadmap.md", "docs/run/archive.md"]
+    assert exclude.read_text().count("/docs/run/roadmap.md") == 1
+    assert edit_roadmap_lines.as_text(again) == "unchanged: git ignores docs/run/roadmap.md, docs/run/archive.md already"
+
+
+def test_exclude_from_git_takes_the_whole_folder_with_folder_and_keeps_the_note_once(in_repo):
+    repo, roadmap, archive = in_repo
+    edit_roadmap_lines.exclude_from_git(roadmap, archive)
+    result = edit_roadmap_lines.exclude_from_git(roadmap, archive, folder=True)
+
+    assert result["added"] == ["/docs/run/"]
+    assert git_in(repo, "status", "--porcelain", "--untracked-files=all") == ""
+    assert (repo / ".git" / "info" / "exclude").read_text().count(edit_roadmap_lines.GIT_EXCLUDE_NOTE) == 1
+
+
+def test_exclude_from_git_refuses_the_folder_at_the_top_of_the_repository(in_repo):
+    repo, _, _ = in_repo
+    (repo / "roadmap.md").write_text(ROADMAP)
+    with pytest.raises(handoff.HandoffError) as caught:
+        edit_roadmap_lines.exclude_from_git(repo / "roadmap.md", repo / "archive.md", folder=True)
+    assert caught.value.exit_code == 2 and "leave --folder out" in str(caught.value)
+    assert "roadmap.md" not in (repo / ".git" / "info" / "exclude").read_text()
+
+
+def test_exclude_from_git_names_a_tracked_roadmap_and_gives_it_no_line(in_repo):
+    repo, roadmap, archive = in_repo
+    git_in(repo, "add", "docs/run/roadmap.md")
+    result = edit_roadmap_lines.exclude_from_git(roadmap, archive)
+
+    assert result["tracked"] == ["docs/run/roadmap.md"] and result["added"] == ["/docs/run/archive.md"]
+    assert "tracked by git, so their changes are still shown: docs/run/roadmap.md" in edit_roadmap_lines.as_text(result)
+
+
+def test_exclude_from_git_has_nothing_to_do_outside_a_repository(files, monkeypatch):
+    roadmap, archive = files
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(roadmap.parent.parent))
+    result = edit_roadmap_lines.exclude_from_git(roadmap, archive)
+    assert result["changed"] is False and result["repository"] is None
+    assert edit_roadmap_lines.as_text(result).startswith("unchanged: the roadmap is in no working tree of a git repository")
+
+
+def test_exclude_from_git_in_a_linked_worktree_writes_the_list_that_the_repository_shares(in_repo, tmp_path):
+    repo, _, _ = in_repo
+    tree = tmp_path / "tree"
+    git_in(repo, "worktree", "add", "-q", str(tree), "-b", "other")
+    (tree / "plan").mkdir()
+    (tree / "plan" / "roadmap.md").write_text(ROADMAP)
+    result = edit_roadmap_lines.exclude_from_git(tree / "plan" / "roadmap.md", tree / "plan" / "archive.md")
+
+    assert result["exclude_file"] == str((repo / ".git" / "info" / "exclude").resolve())
+    assert result["added"] == ["/plan/roadmap.md", "/plan/archive.md"]
+    assert git_in(tree, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+def test_the_command_excludes_from_git_in_one_line_and_a_dry_run_writes_nothing(in_repo, monkeypatch, capsys):
+    repo, roadmap, archive = in_repo
+    exclude = repo / ".git" / "info" / "exclude"
+    before = exclude.read_text() if exclude.exists() else ""
+
+    code, out, _ = run_main(monkeypatch, capsys, (roadmap, archive), ["exclude-from-git", "--dry-run", "--text"])
+    assert code == 0 and "(dry run: nothing written)" in out and (exclude.read_text() if exclude.exists() else "") == before
+
+    code, out, _ = run_main(monkeypatch, capsys, (roadmap, archive), ["exclude-from-git", "--text"])
+    assert code == 0
+    assert out == (
+        f"excluded: /docs/run/roadmap.md, /docs/run/archive.md in {exclude.resolve()}; git status and Claude Code leave "
+        "their changes out, a Claude Code session from its next start\n"
+    )
+    code, out, _ = run_main(monkeypatch, capsys, (roadmap, archive), ["exclude-from-git"])
+    assert code == 0 and json.loads(out)["changed"] is False
