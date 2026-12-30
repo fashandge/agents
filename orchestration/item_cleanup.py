@@ -120,9 +120,13 @@ def as_text(action: str, result: dict[str, Any]) -> str:
     where = f" on {result['host']}" if result.get("host") else ""
     if action == "record":
         line = f"{'recorded' if result['changed'] else 'already recorded'}{where}: {result['kind']} {result['recorded']}"
+        if result.get("moved_from"):
+            line += f" (it was recorded as {result['moved_from']}, and has moved)"
         return line + (f"\nmisplaced: {result['misplaced']}" if result.get("misplaced") else "")
     if action == "keep":
         return f"{'kept no longer' if result.get('no_longer') else 'kept'}{where}: {result['kept']}" + (f" ({result['because']})" if result.get("because") else "")
+    if action == "forget":
+        return f"forgotten{where}: {result['forgotten']}"
     if action == "list":
         lines = []
         for item in result["items"]:
@@ -190,7 +194,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  item_cleanup.sh clean prices --remote-host oci-box --idle-session <ID> --text    (each checkout with its record's repo and branch)\n"
         ),
     )
-    actions = parser.add_subparsers(dest="action", required=True, metavar="{record,keep,list,clean}")
+    actions = parser.add_subparsers(dest="action", required=True, metavar="{record,keep,forget,list,clean}")
 
     def action(name: str, text: str, item: bool = True) -> argparse.ArgumentParser:
         sub = actions.add_parser(name, help=text, description=text, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -220,6 +224,13 @@ def build_parser() -> argparse.ArgumentParser:
     needed = keep.add_mutually_exclusive_group(required=True)
     needed.add_argument("--because", help="what still needs it, such as a future item with its number")
     needed.add_argument("--no-longer", action="store_true", help="take the mark back")
+    forgotten = action(
+        "forget",
+        "Take a backup's record out, when the user has deleted the backup or no longer wants it protected. A backup's\n"
+        "record never goes by itself, also not when its path is empty: the backup may have been moved, and the record\n"
+        "protects it wherever it lies.\nfields: forgotten, changed",
+    )
+    forgotten.add_argument("path", help="the backup's path as list shows it")
     listed = action("list", "Print what is recorded, for one item or for all.\nfields: items, each with item, paths (path, kind, state, ...), kept", item=False)
     listed.add_argument("item", nargs="?", help="one item; default: all")
     listed.add_argument("--sizes", action="store_true", help="also measure each path (bytes)")
@@ -257,6 +268,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.action == "keep":
             path = args.path if host else str(Path(args.path).expanduser())
             result = on_machine(host, "keep", item=args.item, path=path, because=args.because, no_longer=args.no_longer)
+        elif args.action == "forget":
+            path = args.path if host else str(Path(args.path).expanduser())
+            result = on_machine(host, "forget", item=args.item, path=path)
         elif args.action == "list":
             result = on_machine(host, "list", item=args.item, sizes=args.sizes)
         else:

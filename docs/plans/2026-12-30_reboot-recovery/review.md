@@ -4,7 +4,7 @@
 
 NEEDS: nothing
 
-**State (2026-12-30 13:19):** built on `reboot-recovery` in both worktrees. **The skill is approved by Astra** (round 4, commit `24f67a8`). The code is in round 5 of 8: four rounds of REVISE (9, 7, 6 and 4 findings, the later ones all edge cases of the deletion), all fixed and committed. 975 tests pass in `agents`. A first trial of rehearsal R1 went through: the run went on after the simulated restart, with each step once ("R1, trial" below). Not yet done: the rehearsals on the final commits (R1 to R4), "Going live", the merge. Nothing is installed, and nothing live is changed.
+**State (2026-12-30 13:35):** built on `reboot-recovery` in both worktrees. **The skill is approved by Astra** (round 4, `24f67a8`). The code is in round 6 of 8: five rounds of REVISE (9, 7, 6, 4 and 3 findings, the later ones all edge cases of the deletion), all fixed and committed; 978 tests pass. **Rehearsal R1 passed** on `24f67a8` and `ada9eb3` ("R1" below): the run went on after the simulated restart by the wake-up line alone, each step once, a second orchestrator refused twice. Not yet done: R1b, R2, R3, R4, "Going live", the merge. Nothing is installed, and nothing live is changed.
 
 - **Reviewers (orchestrator's decision, 2026-12-30):** Astra alone, for the plan and the commits; Neon has no quota until 2027-01-02 23:40 UTC and joins only if rounds are left then. Where Q47 and section 22 say "reviewers", Astra's approval counts. The tests of the cleanup show it refusing each thing that it must not delete.
 - **The two questions, in short:** "The answer" below.
@@ -217,3 +217,40 @@ Two more, from my own read of the deletion code: the sessions and helpers that a
 ## Skill, round 4 — gpt-6.3-astra (high), 2026-12-30 13:10
 
 Commit `24f67a8`. **VERDICT: APPROVE. No findings.** Session `01a2c89f-3ba1-7153-ae8b-724412684b67`, pane `w40:p31`; the pane stays open until the merge.
+
+## Code, round 5 — gpt-6.3-astra (high), 2026-12-30 13:20
+
+Commit `ada9eb3`. **VERDICT: REVISE**, two blockers and one major. All fixed, with tests.
+
+1. [blocker] A moved folder recorded again loses what records protect inside its old place. **FIXED, and more widely than asked.** `record` refuses the moved folder while records still name paths inside the old place; and, because those records would be dropped by the next cleanup, a backup's and a kept path's record now names the object: wherever it is moved, alone or with the folder around it, it is protected there, and such a record goes only by `forget` (new) or `keep --no-longer`.
+2. [blocker] A temporary access error read as "gone", and the record was dropped. **FIXED.** Only what is certainly not there is gone; anything else is protected and keeps its record.
+3. [major] The item's empty folder was compared without its true spelling. **FIXED.**
+
+## R1, the Mac restarts (2026-12-30 13:20 to 13:34) — passed
+
+On the skill at `24f67a8` (the commit that Astra approved) and the commands at `ada9eb3`. Set up and shown first: herdr session `reboot-rehearsal` (socket `~/.config/herdr/sessions/reboot-rehearsal/herdr.sock`, as a pane printed it), its own config with non-login shells, `AGENTS_STATE_DIR=~/worktrees/reboot-recovery/rehearsal/state`, `PYTHONPATH=~/worktrees/reboot-recovery` (the new modules exist only there), the skill's path in the prompt and the roadmap (`rehearsal/r1f/roadmap.md`).
+
+| Time | What |
+|---|---|
+| 13:20:06 | The orchestrator starts (Claude Opus high, `auto`), claims the run at 13:20:24, spawns two workers (Opus medium) |
+| 13:22:02 | **The cut**: `herdr session stop reboot-rehearsal`, with worker 1 in step 1 before its line and worker 2 in step 1 after its line (`item 2 step 1 at 13:22:01`); no step process was left; the three sessions' folders under `/private/tmp/claude-501/` were deleted |
+| 13:23:42 | The session is started again: three agents back, idle, same session IDs and pane IDs |
+| 13:24:02 | `roadmap_run.sh wake` from launchd's bare environment (`env -i`, zsh): the line is typed into the orchestrator's pane; it claims at 13:24:06 |
+| 13:24 to 13:25 | A second session's `check`, `claim` and `claim --take-over`: "another process", refused, refused. A second copy of the orchestrator's own conversation, resumed by hand in another pane: `check` "another process", `claim` refused ("another process of this same session holds the run") |
+| 13:26 to 13:34 | Five more calls of `wake`, two minutes apart: "the holder is alive" three times, then no record. The orchestrator's transcript has the wake-up line once |
+| 13:31 | Both items on `origin/main` (`items/1.md`, `items/2.md`), the run released, both worktrees, branches and scratch folders removed with `item_cleanup.sh`, the seven helper processes of each idle worker named one by one |
+
+The ledger, each of the six steps once; `item 2 step 1` is the line from before the cut, `item 1 step 1` was done after it:
+
+```
+item 2 step 1 at 13:22:01
+item 2 step 2 at 13:24:44
+item 1 step 1 at 13:25:34
+item 2 step 3 at 13:26:05
+item 1 step 2 at 13:26:56
+item 1 step 3 at 13:28:16
+```
+
+From me after the start: nothing into the orchestrator's or the workers' panes. From the user in a real run: opening herdr.
+
+What the rehearsal's orchestrator said the skill got wrong: the restart message has one line about `/tmp` that is false after a restart of herdr alone, and the skill says to send the message unchanged (fixed in the skill, back to its reviewer); each worker needed a second round to land its last log (the landing list's point 6 writes after the push: a finding for the roadmap, not this item's to change); the trust dialog (the finding above).

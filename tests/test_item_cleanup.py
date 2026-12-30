@@ -928,6 +928,70 @@ def test_the_items_empty_folder_stays_while_a_process_sits_in_it_or_another_item
     assert folder.exists() and f"item dates has {folder} on record" in again["item_folder"]["kept_because"]
 
 
+def test_a_backup_and_a_kept_file_stay_wherever_they_are_moved(mac):
+    """Their records name the object: moved with the folder around them, or alone into a folder that is emptied."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    inner = trial / "table.before.db"
+    inner.write_text("a backup inside the trial copy\n")
+    record("prices", inner, "backup")
+    (trial / "needed.db").write_text("F7 needs this\n")
+    call("keep", "prices", trial / "needed.db", "--because", "F7")
+    moved = mac.live / "prices_trial_moved"
+    trial.rename(moved)
+    backup.rename(scratch / "the-other-backup.db")  # and the item's other backup, alone, into the scratch folder
+
+    status, said = record("prices", moved, "trial-data")
+    assert status == 2 and "moved. These records name paths inside the old place" in said and str(inner) in said
+    first = clean()
+    assert (moved / "copy.db").exists() and str(moved) not in deleted(first)  # the moved folder has no record: nothing in it goes
+    assert (scratch / "the-other-backup.db").read_text() == "the table before\n" and not (scratch / "prompt.txt").exists()
+    assert "moved here: the user's to delete" in kept(first)[str(scratch / "the-other-backup.db")]
+
+    # Its old record is gone with the old place; recorded anew, the folder is emptied around what the records protect.
+    assert record("prices", moved, "trial-data")["changed"]
+    second = clean()
+    assert (moved / "table.before.db").read_text() == "a backup inside the trial copy\n"
+    assert (moved / "needed.db").read_text() == "F7 needs this\n" and not (moved / "copy.db").exists()
+    assert "the backup that item prices recorded as" in kept(second)[str(moved / "table.before.db")]
+    assert "kept by item prices" in kept(second)[str(moved / "needed.db")]
+
+    # A backup's record goes only when somebody takes it out.
+    states = {entry["path"]: entry["state"] for entry in call("list", "prices")["items"][0]["paths"]}
+    assert states[str(inner)] == "gone" and states[str(backup)] == "gone"
+    assert call("forget", "prices", inner)["changed"]
+    status, said = call("forget", "prices", moved)
+    assert status == 2 and "is not a backup on record" in said
+
+
+def test_a_path_that_cannot_be_looked_at_now_is_not_gone(mac, monkeypatch):
+    folder, worktree, scratch, trial, backup = mac.item()
+    real = os.lstat
+
+    def no_access(path, *arguments, **options):
+        if str(path) == str(backup):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path, *arguments, **options)
+
+    monkeypatch.setattr(host_part.os, "lstat", no_access)
+    result = clean()
+    assert "it is not to be looked at now" in kept(result)[str(backup)]
+    monkeypatch.setattr(host_part.os, "lstat", real)
+    assert [entry["kind"] for entry in call("list", "prices")["items"][0]["paths"]] == ["backup"]  # its record stayed
+    assert backup.exists() and kept(clean())[str(backup)] == "a backup: the user's to delete"
+
+
+def test_the_items_folder_in_another_spelling_is_the_same_folder(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    shouted = folder.parent / "PRICES"
+    if not shouted.exists():
+        pytest.skip("this file system tells the two spellings apart")
+    assert record("dates", shouted, "scratch")["recorded"] == str(folder)
+    result = clean()
+    # Everything of "prices" lies inside a folder that "dates" has on record, however it is spelled: nothing goes.
+    assert folder.exists() and scratch.exists() and worktree.exists()
+    assert f"it lies inside {folder}, which is protected (item dates has recorded it)" in kept(result)[str(scratch)]
+
+
 # ---- the command
 
 
