@@ -36,7 +36,8 @@ SSH_FAILED = 255
 SECONDS = 60
 TRANSFER_SECONDS = 600
 # Runs on the host with its own python3, so it uses nothing but the standard library.  argv: the action, the item, the
-# package, and for "delete" what "inspect" printed before.
+# package, and for "make" the branch, for "delete" what "inspect" printed before.  What it cannot see it does not take
+# for nothing: a git command that fails unexpectedly ends the action before anything is made or deleted.
 HOST_SCRIPT = r'''
 import json, os, shutil, subprocess, sys
 action, item, package = sys.argv[1:4]
@@ -45,9 +46,15 @@ home = os.path.realpath(os.path.expanduser("~"))
 folder = os.path.join(home, "worktrees", item)
 path = os.path.join(folder, package)
 
-def git(*arguments):
+class Unknown(Exception):
+    pass
+
+def git(*arguments, nothing=()):
+    """Return the output.  Only an exit status in "nothing" means that there is none; any other failure ends the look."""
     done = subprocess.run(["git", "-C", path, *arguments], capture_output=True, text=True)
-    return done.stdout if done.returncode == 0 else ""
+    if done.returncode and done.returncode not in nothing:
+        raise Unknown("git " + arguments[0] + " failed in " + path + ": " + done.stderr.strip())
+    return "" if done.returncode else done.stdout
 
 def size(name):
     total = 0
@@ -59,16 +66,18 @@ def size(name):
     return total
 
 def inspect():
+    if os.path.realpath(folder) != folder:
+        raise Unknown(folder + " is reached through a link, it is really " + os.path.realpath(folder))
     if not os.path.lexists(path):
         return {"path": path, "exists": False}
     seen = {"path": path, "exists": True, "real_path": os.path.realpath(path)}
-    top = git("rev-parse", "--show-toplevel").strip()
-    seen["repository"] = bool(top) and os.path.realpath(top) == seen["real_path"] and os.path.isdir(os.path.join(path, ".git"))
+    top = git("rev-parse", "--show-toplevel", nothing=(128,)).strip() if os.path.isdir(os.path.join(path, ".git")) else ""
+    seen["repository"] = bool(top) and os.path.realpath(top) == seen["real_path"]
     if not seen["repository"] or seen["real_path"] != path:
         return seen
-    seen["mark"] = {key: git("config", "--local", "remoteworktree." + key).strip() for key in ("item", "package", "branch")}
-    seen["head"] = git("rev-parse", "--verify", "--quiet", "HEAD").strip()
-    seen["head_branch"] = git("symbolic-ref", "--short", "--quiet", "HEAD").strip()
+    seen["mark"] = {key: git("config", "--local", "remoteworktree." + key, nothing=(1,)).strip() for key in ("item", "package", "branch")}
+    seen["head"] = git("rev-parse", "--verify", "--quiet", "HEAD", nothing=(1,)).strip()
+    seen["head_branch"] = git("symbolic-ref", "--short", "--quiet", "HEAD", nothing=(1,)).strip()
     refs = git("for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/tags").splitlines()
     seen["refs"] = {name: commit for commit, name in (line.split(" ", 1) for line in refs)}
     seen["stashes"] = len(git("stash", "list").splitlines())
@@ -80,16 +89,28 @@ def inspect():
     seen["ignored"] = [{"path": name, "bytes": size(name)} for name in kept]
     return seen
 
-seen = inspect()
+def make(branch):
+    """Make an empty repository with its mark.  The mark's last part comes last, so a whole mark is a whole repository."""
+    os.makedirs(folder, exist_ok=True)
+    os.mkdir(path)
+    git("init", "--quiet")
+    for key, value in (("item", item), ("package", package), ("branch", branch)):
+        git("config", "remoteworktree." + key, value)
+
+try:
+    seen = inspect()
+    if action == "make" and not seen["exists"]:
+        make(sys.argv[4])
+        seen = inspect()
+except (OSError, Unknown) as exc:
+    print(json.dumps({"unknown": str(exc)}))
+    sys.exit(0)
 if action == "delete":
     if seen != json.loads(sys.argv[4]):
         print(json.dumps({"deleted": False, "now": seen}))
         sys.exit(0)
     shutil.rmtree(path)
     left = sorted(os.listdir(folder))
-    if left == ["roadmap.md"] and not os.path.isdir(os.path.join(folder, "roadmap.md")):
-        os.unlink(os.path.join(folder, "roadmap.md"))
-        left = []
     if not left:
         os.rmdir(folder)
     print(json.dumps({"deleted": True, "left_in_item_folder": left}))
@@ -110,8 +131,8 @@ def _run(argv: list[str], *, timeout: float = SECONDS, stdin: str = "") -> subpr
         raise handoff_launcher.AdapterError(f"{argv[0]} failed: {exc}") from exc
 
 
-def _on_host(host: str, argv: list[str]) -> str:
-    done = _run([*SSH, host, shlex.join(argv)])
+def _on_host(host: str, argv: list[str], *, timeout: float = SECONDS) -> str:
+    done = _run([*SSH, host, shlex.join(argv)], timeout=timeout)
     if done.returncode == SSH_FAILED:
         raise handoff_launcher.AdapterError(f"{host} does not answer: {done.stderr.strip()} (is it running?)")
     if done.returncode != 0:
@@ -137,7 +158,11 @@ def _is_in(repo: Path, commit: str, branch: str) -> bool:
 
 
 def _host_script(host: str, *arguments: str) -> dict[str, Any]:
-    return json.loads(_on_host(host, ["python3", "-c", HOST_SCRIPT, *arguments]))
+    # Looking at a large checkout and deleting it can take minutes, and a deletion that is under way is not to be left.
+    seen = json.loads(_on_host(host, ["python3", "-c", HOST_SCRIPT, *arguments], timeout=TRANSFER_SECONDS))
+    if "unknown" in seen:
+        raise refuse(f"stopped on {host}, and nothing was deleted: {seen['unknown']}")
+    return seen
 
 
 def _own(seen: dict[str, Any], item: str, package: str, branch: str | None) -> dict[str, Any]:
@@ -181,12 +206,7 @@ def create(host: str, repo: Path, item: str, branch: str, source: str) -> dict[s
         if _own(seen, item, package, branch)["head"] or seen["uncommitted"]:
             raise refuse(f"{seen['path']} already exists on {host}")
     else:
-        # The last command writes the mark's last part, so a folder with a whole mark is a whole repository.
-        _on_host(host, ["sh", "-c", (
-            'mkdir -p "worktrees/$1" && mkdir "worktrees/$1/$2" && cd "worktrees/$1/$2" && git init --quiet '
-            '&& git config remoteworktree.item "$1" && git config remoteworktree.package "$2" '
-            '&& git config remoteworktree.branch "$3"'
-        ), "sh", item, package, branch])
+        _own(_host_script(host, "make", item, package, branch), item, package, branch)
     commit = _push(repo, _url(host, item, package), source)
     _on_host(host, ["git", "-C", f"worktrees/{item}/{package}", "checkout", "--quiet", "--no-track", "-b", branch, commit])
     return {"path": seen["path"], "branch": branch, "commit": commit, "from": f"mac/{source}"}
@@ -262,10 +282,10 @@ def build_parser() -> argparse.ArgumentParser:
             "exit status: 0 done; 2 refused, nothing was changed (the reason is on standard error); 6 SSH or git failed.\n"
             "A create that broke off can be run again with the same arguments.\n\n"
             "examples:\n"
-            "  remote_worktree.sh create prices --repo ~/projects/investment --branch roadmap/prices --remote-host oci-box\n"
-            "  remote_worktree.sh send prices --repo ~/projects/investment --remote-host oci-box\n"
-            "  remote_worktree.sh fetch prices --repo ~/projects/investment --branch roadmap/prices --remote-host oci-box\n"
-            "  remote_worktree.sh remove prices --repo ~/projects/investment --branch roadmap/prices --remote-host oci-box\n"
+            "  remote_worktree.sh create prices --repo ~/projects/shop --branch roadmap/prices --remote-host oci-box\n"
+            "  remote_worktree.sh send prices --repo ~/projects/shop --remote-host oci-box\n"
+            "  remote_worktree.sh fetch prices --repo ~/projects/shop --branch roadmap/prices --remote-host oci-box\n"
+            "  remote_worktree.sh remove prices --repo ~/projects/shop --branch roadmap/prices --remote-host oci-box\n"
         ),
     )
     actions = parser.add_subparsers(dest="action", required=True, metavar="ACTION")
@@ -278,8 +298,9 @@ def build_parser() -> argparse.ArgumentParser:
             "uncommitted_on_host and ignored_on_host (without Python's caches) list what stays on the host"
         ),
         "remove": (
-            "delete the checkout, the item's folder if only its roadmap.md is left, and this machine's branch. Refused if "
-            "the checkout has anything that this machine's main lacks, or ignored files"
+            "delete the checkout, the item's folder if nothing else is in it, and this machine's branch. Refused if the "
+            "checkout has anything that this machine's main lacks, or ignored files; what else is in the item's folder "
+            "stays and is listed as left_in_item_folder"
         ),
     }
     for name, text in helps.items():

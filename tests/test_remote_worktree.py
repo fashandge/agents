@@ -143,9 +143,9 @@ def test_fetch_lists_ignored_files_without_caches(checkout, repo, capsys):
     assert result["ready_to_merge"] is True
 
 
-def test_remove_deletes_the_checkout_its_roadmap_copy_and_the_branch(checkout, box, repo, capsys):
+def test_remove_deletes_the_checkout_and_the_branch(checkout, box, repo, capsys):
     merged(repo, checkout, capsys)
-    (checkout.parent / "roadmap.md").write_text("copy")
+    (checkout / ".git" / "roadmap.md").write_text("the copy of the roadmap, which nothing lists as a file")
     (box / "worktrees" / "neighbour").mkdir()
     status, result = run(capsys, "remove", repo)
     assert (status, result["branch_deleted"], result["left_in_item_folder"]) == (0, True, [])
@@ -153,12 +153,36 @@ def test_remove_deletes_the_checkout_its_roadmap_copy_and_the_branch(checkout, b
     assert git(repo, "branch", "--list", "roadmap/prices") == ""
 
 
-def test_remove_leaves_another_package_and_its_roadmap(checkout, repo, capsys):
+def test_remove_leaves_what_else_is_in_the_items_folder(checkout, repo, capsys):
     merged(repo, checkout, capsys)
     (checkout.parent / "roadmap.md").write_text("copy")
     (checkout.parent / "sibling").mkdir()
     assert run(capsys, "remove", repo)[1]["left_in_item_folder"] == ["roadmap.md", "sibling"]
     assert (checkout.parent / "roadmap.md").exists() and not checkout.exists()
+
+
+@pytest.mark.parametrize(("action", "command"), [
+    *(("remove", command) for command in ("status", "stash", "worktree", "for-each-ref", "config", "rev-parse", "symbolic-ref")),
+    ("fetch", "status"),
+])
+def test_a_git_that_fails_on_the_host_is_not_taken_for_an_empty_answer(checkout, box, repo, capsys, tmp_path, monkeypatch, action, command):
+    merged(repo, checkout, capsys)
+    (checkout / "new").write_text("not committed")
+    real = subprocess.run(["which", "git"], capture_output=True, text=True).stdout.strip()
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    # Only the host's own look calls git with -C and its checkout.
+    (broken / "git").write_text(
+        "#!/bin/sh\n"
+        f'if [ "$2" = "{checkout.resolve()}" ] && [ "$3" = {command} ]; then echo "fatal: broken" >&2; exit 129; fi\n'
+        f'exec {real} "$@"\n'
+    )
+    (broken / "git").chmod(0o755)
+    environment = {**handoff_launcher._process_env(), "PATH": f"{broken}:{os.environ['PATH']}"}
+    monkeypatch.setattr(handoff_launcher, "_process_env", lambda: environment)
+    status, message = run(capsys, action, repo)
+    assert status == 2 and "fatal: broken" in message
+    assert (checkout / "new").exists()
 
 
 def detached_commit(checkout, repo):
@@ -242,6 +266,15 @@ def test_remove_stops_if_something_changed_after_the_check(checkout, repo, capsy
 def test_a_host_that_does_not_answer(repo, capsys):
     status, message = run(capsys, "create", repo, host="other-box")
     assert status == 6 and "does not answer" in message
+
+
+def test_create_does_not_write_through_a_link(box, repo, capsys):
+    (box / "elsewhere").mkdir()
+    (box / "worktrees").mkdir()
+    (box / "worktrees" / "prices").symlink_to(box / "elsewhere")
+    status, message = run(capsys, "create", repo)
+    assert status == 2 and "link" in message
+    assert list((box / "elsewhere").iterdir()) == []
 
 
 @pytest.mark.parametrize("item", ["..", ".", "a/b", "-x", "", "a b"])

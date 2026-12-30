@@ -1,5 +1,6 @@
 import base64
 import json
+import tomllib
 import shlex
 from pathlib import Path
 
@@ -821,3 +822,17 @@ def test_spawn_split_rejects_non_herdr_backends(tmp_path, adapter, no_trust_gate
             label="worker", prompt=write_prompt(tmp_path), cwd=tmp_path, agent="pi",
             backend="tmux", split="right",
         )
+
+
+def test_codex_trusts_only_the_folder_of_the_launch_and_only_for_the_run(tmp_path, monkeypatch):
+    folder = tmp_path / 'v1.2 "x"'
+    folder.mkdir()
+    monkeypatch.setattr(handoff_launcher.shutil, "which", lambda name, path=None: f"/bin/{name}")
+    config = {
+        "agent": "codex", "model": "m", "effort": "high", "pmode": "bypassPermissions", "cwd": str(folder),
+        "kickoff": str(write_prompt(tmp_path, "the task")), "private_dir": str(tmp_path),
+    }
+    argv = spawn_worker._agent_argv(config, {"PATH": "/bin"})
+    override = argv[argv.index("-c") + 1]
+    assert tomllib.loads(override) == {"projects": {str(folder): {"trust_level": "trusted"}}}
+    assert argv[-1] == "the task" and "--dangerously-bypass-approvals-and-sandbox" in argv

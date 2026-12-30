@@ -700,6 +700,15 @@ def no_agent(handle: str, agents: list[dict[str, Any]]) -> handoff.HandoffError:
     return handoff.HandoffError(f"no agent in {handle}{host}; live agents: {live or 'none'}", 2)
 
 
+def check_same_session(before: dict[str, Any], now: dict[str, Any]) -> None:
+    """Refuse a terminal in which another session has started since it was looked up."""
+    old, new = ((record.get("agent_session") or {}).get("value") for record in (before, now))
+    if old and new and old != new:
+        raise handoff.HandoffError(
+            f"nothing was sent: session {old} in {now['pane_id']} has given way to {new} meanwhile", 2,
+        )
+
+
 def check_same_item(worker: dict[str, Any], status_file: HostFile) -> None:
     """Refuse a worker on a host whose folder is not in the item's folder that has the status file.
 
@@ -1105,7 +1114,7 @@ def main(argv: list[str] | None = None) -> int:
     worker = None
     sent: dict[str, Any] = {}
     try:
-        if machine.host:
+        if machine.host is not None:
             handoff_launcher._remote_host(machine.host)  # noqa: SLF001
         message = read_message(args.send_file) if args.send_file else None
         if message is not None and status_file is not None:
@@ -1138,6 +1147,9 @@ def main(argv: list[str] | None = None) -> int:
                 now = find_agent(list_agents(machine), args.handle, worker.get("terminal_id"))
                 if now is None:
                     return finish({**describe(worker, "gone"), "sent": False}, with_report=False)
+                check_same_session(worker, now)
+                if isinstance(status_file, HostFile):
+                    check_same_item(now, status_file)
                 error = send_message(machine, now["pane_id"], message)
                 if error:
                     return finish({**describe(now, "send_failed"), "sent": False, "send_error": error})

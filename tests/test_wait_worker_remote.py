@@ -171,6 +171,24 @@ def test_an_agent_of_another_item_gets_no_message(run, host, message):
     assert status == 2 and "worktrees/prices-2/package" in error and host.sent() == []
 
 
+@pytest.mark.parametrize("change", [{"cwd": "/home/opc/worktrees/other/package"}, {"agent_session": {"value": "session-2"}}])
+def test_an_agent_that_took_the_terminal_meanwhile_gets_no_message(run, host, message, monkeypatch, change):
+    take_lock = wait_worker.take_lock
+
+    def lock_late(*arguments, **options):
+        host.agents(record(**{"cwd": str(host.log.parent), **change}))
+        return take_lock(*arguments, **options)
+
+    monkeypatch.setattr(wait_worker, "take_lock", lock_late)
+    status, error = run("--send-file", str(message))
+    assert status == 2 and "othing was sent" in error and host.sent() == []
+
+
+def test_an_empty_host_is_refused_and_not_taken_for_this_machine(host, capsys):
+    assert wait_worker.main(["w1:p1", "--remote-host", ""]) == 2
+    assert "remote host" in capsys.readouterr().err
+
+
 def test_an_unquoted_home_is_named_as_the_cause(run, monkeypatch, tmp_path):
     monkeypatch.setattr(wait_worker.Path, "home", lambda: tmp_path / "mac")
     result = run(log=tmp_path / "mac/worktrees/prices/package/log.md")
