@@ -90,6 +90,12 @@ class AgentConfig:
             ``--approve-for-me`` (automatic approval review in the
             workspace-write sandbox). Takes precedence over ``auto_approve``.
             Ignored by Gemini.
+        web_only: The agent can search the web and open pages, and nothing else:
+            no files, no shell, no MCP, no account tools, whatever
+            ``auto_approve`` says. For a judgement in an unattended run that reads
+            text from strangers. ``AgentResult.events`` then has the run's event
+            log, so that the caller can see which tools and addresses it used.
+            Claude (``claude -p``) and Codex only.
 
     Claude-specific options (prefixed with claude_):
         claude_use_pty_wrapper: Use claude-pty-wrapper instead of ``claude -p``.
@@ -131,6 +137,10 @@ class AgentConfig:
             without a permission prompt. Direct ``claude -p`` path only;
             rejected with ``claude_use_pty_wrapper``.
 
+        claude_output_schema: JSON schema for structured output. ``output`` is then
+            the JSON text of the answer, and ``events`` the run's event log.
+            Direct ``claude -p`` path only.
+
     Codex-specific options (prefixed with codex_):
         codex_reasoning_effort: Reasoning effort level
             (low, medium, high, xhigh, max). Defaults to ``"high"`` for the
@@ -148,6 +158,7 @@ class AgentConfig:
     model: str | None = None
     auto_approve: bool = True
     auto_mode: bool = False
+    web_only: bool = False
 
     # Claude-specific
     claude_use_pty_wrapper: bool = False
@@ -161,6 +172,7 @@ class AgentConfig:
     claude_working_dir: Path | None = None
     claude_session_id: str | None = None
     claude_add_dirs: list[Path] | None = None
+    claude_output_schema: dict | None = None
 
     # Codex-specific
     codex_reasoning_effort: str | None = None
@@ -193,6 +205,12 @@ class AgentConfig:
             raise ValueError("claude_session_id requires the direct claude -p path (claude_use_pty_wrapper=False)")
         if self.claude_add_dirs and self.claude_use_pty_wrapper:
             raise ValueError("claude_add_dirs requires the direct claude -p path (claude_use_pty_wrapper=False)")
+        if self.claude_output_schema is not None and self.claude_use_pty_wrapper:
+            raise ValueError("claude_output_schema requires the direct claude -p path (claude_use_pty_wrapper=False)")
+        if self.web_only and (self.agent == AgentType.GEMINI or self.auto_mode or self.claude_use_pty_wrapper
+                              or self.claude_add_dirs or self.codex_add_dirs or self.codex_review
+                              or self.claude_review_command):
+            raise ValueError("web_only is for a plain prompt to Claude (claude -p) or Codex, without other access")
 
 
 @dataclass(frozen=True)
@@ -202,6 +220,7 @@ class AgentResult:
     returncode: int
     stderr: str
     agent: AgentType
+    events: str = ""  # JSON lines of the run, with web_only or claude_output_schema; "" otherwise
 
 
 # Default fallback order used by run_with_config_and_fallback when no configs
@@ -278,6 +297,7 @@ def run_with_config(
                 output_schema=config.codex_output_schema,
                 timeout=timeout,
                 review=config.codex_review,
+                web_only=config.web_only,
             )
         elif agent == AgentType.CLAUDE:
             result = _run_claude_internal(
@@ -294,6 +314,8 @@ def run_with_config(
                 working_dir=config.claude_working_dir,
                 session_id=config.claude_session_id,
                 add_dirs=config.claude_add_dirs,
+                web_only=config.web_only,
+                output_schema=config.claude_output_schema,
             )
         elif agent == AgentType.GEMINI:
             result = _run_gemini_internal(
@@ -310,6 +332,7 @@ def run_with_config(
             returncode=result.returncode,
             stderr=result.stderr,
             agent=agent,
+            events=result.events,
         )
     finally:
         if stop_heartbeat is not None:
@@ -845,6 +868,7 @@ class _RunResult:
     output: str
     returncode: int
     stderr: str
+    events: str = ""
 
 
 def _codex_needs_node(codex_path: str) -> bool:
@@ -867,6 +891,14 @@ def _codex_needs_node(codex_path: str) -> bool:
         return b"node" in first_line
     # No shebang: a real binary, or a .js resolved oddly. Only .js needs node.
     return codex_path.endswith(".js")
+
+
+# A web_only run of Codex switches these off. The read-only sandbox does not reach them: with it alone, Codex 0.180.0 still
+# offered the tools of the connected account (mail, Drive, wallet) on 2026-12-29.
+CODEX_FEATURES_BEYOND_THE_WEB = (
+    "apps", "plugins", "shell_tool", "unified_exec", "computer_use", "browser_use", "browser_use_external",
+    "browser_use_full_cdp_access", "multi_agent", "image_generation", "goals", "hooks", "tool_suggest",
+)
 
 
 def build_codex_command(
@@ -902,7 +934,11 @@ def build_codex_command(
         ]
     )
 
-    if config.auto_mode:
+    if config.web_only:
+        command.extend(["--sandbox", "read-only", "--ephemeral", "--ignore-user-config", "--json", "-c", 'web_search="live"'])
+        for feature in CODEX_FEATURES_BEYOND_THE_WEB:
+            command.extend(["--disable", feature])
+    elif config.auto_mode:
         command.append("--approve-for-me")
     elif config.auto_approve:
         command.append("--dangerously-bypass-approvals-and-sandbox")
@@ -940,6 +976,7 @@ def _run_codex_internal(
     output_schema: dict | None,
     timeout: float | None,
     review: bool = False,
+    web_only: bool = False,
 ) -> _RunResult:
     """Internal Codex runner."""
     schema_path: Path | None = None
@@ -953,6 +990,7 @@ def _run_codex_internal(
                 json.dump(output_schema, schema_file)
                 schema_path = Path(schema_file.name)
 
+        if output_schema or web_only:  # web_only prints events, so the answer needs a file of its own
             with tempfile.NamedTemporaryFile(
                 "w", suffix=".json", delete=False, encoding="utf-8"
             ) as output_file:
@@ -970,6 +1008,7 @@ def _run_codex_internal(
                 codex_output_schema=output_schema,
                 codex_skip_git_check=skip_git_check,
                 codex_review=review,
+                web_only=web_only,
             ),
             output_schema_path=schema_path,
             output_path=output_path,
@@ -999,6 +1038,7 @@ def _run_codex_internal(
             output=output,
             returncode=completed.returncode,
             stderr=completed.stderr,
+            events=completed.stdout if web_only else "",
         )
     finally:
         if schema_path:
@@ -1146,6 +1186,8 @@ def _run_claude_internal(
     working_dir: Path | None = None,
     session_id: str | None = None,
     add_dirs: list[Path] | None = None,
+    web_only: bool = False,
+    output_schema: dict | None = None,
 ) -> _RunResult:
     """Internal Claude runner."""
     claude_bin = find_claude_bin()
@@ -1171,9 +1213,16 @@ def _run_claude_internal(
 
     command.extend(
         build_claude_flag_args(
-            effort=effort, auto_approve=auto_approve, disable_mcp=disable_mcp, auto_mode=auto_mode
+            effort=effort, auto_approve=auto_approve and not web_only, disable_mcp=disable_mcp or web_only, auto_mode=auto_mode
         )
     )
+    if web_only:
+        # --tools removes all others from the session; safe mode leaves out hooks, plugins and CLAUDE.md files.
+        command.extend(["--tools", "WebFetch,WebSearch", "--allowedTools", "WebFetch,WebSearch", "--safe-mode"])
+    if output_schema is not None or web_only:
+        command.extend(["--output-format", "stream-json", "--verbose"])
+    if output_schema is not None:
+        command.extend(["--json-schema", json.dumps(output_schema)])
     if session_id is not None:
         command.extend(["--session-id", session_id])
     for add_dir in add_dirs or []:
@@ -1203,11 +1252,27 @@ def _run_claude_internal(
     except subprocess.TimeoutExpired as e:
         raise TimeoutError(f"Claude timed out after {timeout} seconds") from e
 
+    has_events = output_schema is not None or web_only
     return _RunResult(
-        output=completed.stdout,
+        output=_claude_answer(completed.stdout) if has_events else completed.stdout,
         returncode=completed.returncode,
         stderr=completed.stderr,
+        events=completed.stdout if has_events else "",
     )
+
+
+def _claude_answer(events: str) -> str:
+    """The answer in a stream-json log: the structured one as JSON text, else the last text; "" without a result."""
+    for line in reversed(events.splitlines()):
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "result":
+            structured = event.get("structured_output")
+            return json.dumps(structured) if structured is not None else event.get("result") or ""
+    return ""
+
 
 # =============================================================================
 # Gemini CLI

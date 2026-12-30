@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -555,3 +556,51 @@ def test_run_with_config_forwards_claude_add_dirs(monkeypatch, tmp_path):
 def test_claude_add_dirs_rejects_pty_wrapper(tmp_path):
     with pytest.raises(ValueError, match="claude_add_dirs"):
         coding_agents_cli.AgentConfig(agent="claude", claude_add_dirs=[tmp_path], claude_use_pty_wrapper=True)
+
+
+class _Finished:
+    returncode, stderr = 0, ""
+
+    def __init__(self, stdout):
+        self.stdout = stdout
+
+
+def test_web_only_claude_has_the_web_tools_alone_and_returns_the_structured_answer(monkeypatch):
+    log = "\n".join(['{"type":"system","subtype":"init","tools":["WebFetch"]}', "not json",
+                     '{"type":"result","result":"text","structured_output":{"choice":"keep"}}'])
+    seen = {}
+    monkeypatch.setattr(coding_agents_cli, "find_claude_bin", lambda: "/bin/claude")
+    monkeypatch.setattr(coding_agents_cli.subprocess, "run", lambda command, **options: seen.update(command=command) or _Finished(log))
+    result = coding_agents_cli.run_with_config("judge", coding_agents_cli.AgentConfig(
+        agent="claude", web_only=True, claude_output_schema={"type": "object"}), heartbeat_interval=None)
+    command = seen["command"]
+    assert command[command.index("--tools") + 1] == "WebFetch,WebSearch" and "--safe-mode" in command
+    assert "--strict-mcp-config" in command and "--permission-mode" not in command  # although auto_approve is the default
+    assert json.loads(result.output) == {"choice": "keep"} and result.events == log
+
+
+def test_web_only_codex_runs_without_shell_and_account_tools(monkeypatch):
+    def fake_run(command, **options):
+        seen.update(command=command)
+        Path(command[command.index("--output-last-message") + 1]).write_text("answer")
+        return _Finished('{"type":"turn.completed"}')
+    seen = {}
+    monkeypatch.setattr(coding_agents_cli, "find_codex_binaries", lambda: coding_agents_cli.CodexBinaries(node="/bin/node", codex="/bin/codex"))
+    monkeypatch.setattr(coding_agents_cli, "_codex_needs_node", lambda path: False)
+    monkeypatch.setattr(coding_agents_cli.subprocess, "run", fake_run)
+    result = coding_agents_cli.run_with_config("judge", coding_agents_cli.AgentConfig(agent="codex", web_only=True), heartbeat_interval=None)
+    command = seen["command"]
+    assert command[command.index("--sandbox") + 1] == "read-only" and "--dangerously-bypass-approvals-and-sandbox" not in command
+    off = {value for flag, value in zip(command, command[1:]) if flag == "--disable"}
+    assert {"apps", "plugins", "shell_tool", "unified_exec", "computer_use"} <= off
+    assert (result.output, result.events) == ("answer", '{"type":"turn.completed"}')
+
+
+@pytest.mark.parametrize("options", [{"agent": "gemini"}, {"agent": "codex", "codex_add_dirs": [Path("/tmp")]}, {"agent": "claude", "auto_mode": True}])
+def test_web_only_refuses_other_access(options):
+    with pytest.raises(ValueError, match="web_only"):
+        coding_agents_cli.AgentConfig(web_only=True, **options)
+
+
+def test_without_web_only_nothing_changes():
+    assert coding_agents_cli.AgentResult("a", 0, "", coding_agents_cli.AgentType.CODEX).events == ""
