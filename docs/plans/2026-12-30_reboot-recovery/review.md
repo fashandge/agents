@@ -4,13 +4,13 @@
 
 NEEDS: nothing
 
-**State (2026-12-30 13:35):** built on `reboot-recovery` in both worktrees. **The skill is approved by Astra** (round 4, `24f67a8`). The code is in round 6 of 8: five rounds of REVISE (9, 7, 6, 4 and 3 findings, the later ones all edge cases of the deletion), all fixed and committed; 978 tests pass. **Rehearsal R1 passed** on `24f67a8` and `ada9eb3` ("R1" below): the run went on after the simulated restart by the wake-up line alone, each step once, a second orchestrator refused twice. Not yet done: R1b, R2, R3, R4, "Going live", the merge. Nothing is installed, and nothing live is changed.
+**State (2026-12-30 14:03):** built on `reboot-recovery` in both worktrees. The skill was approved by Astra in round 4 (`24f67a8`); two small changes from the rehearsals go back to it. The code is before round 8 of 8: seven rounds of REVISE (9, 7, 6, 4, 3, 3 and 2 findings, the later ones all edge cases of the deletion), all fixed; 984 tests pass. **Rehearsals R1 and R1b passed** (below). R3 and R4 (a worker on the box) run now; R2 (the cleanup on real folders) follows the code's approval. Not yet done: "Going live" (written below, not carried out), the real restart of the box (Q48), the merge. Nothing is installed, and nothing live is changed.
 
 - **Reviewers (orchestrator's decision, 2026-12-30):** Astra alone, for the plan and the commits; Neon has no quota until 2027-01-02 23:40 UTC and joins only if rounds are left then. Where Q47 and section 22 say "reviewers", Astra's approval counts. The tests of the cleanup show it refusing each thing that it must not delete.
 - **The two questions, in short:** "The answer" below.
 - **Decisions passed on:** Q47 yes (what starts by itself may be installed once the reviewers approve and the simulated restart passes; steps and undo under "Going live" here; write slot by `NEEDS (n)` first). Q48 yes (one real restart of the box, by day, after the simulated one has passed; what runs there into this status and a `NEEDS (n)` first; over by 23:30, the box as found). Review level raised to very complex and critical. Item names: `item 8 (one-table)`, status view `- 8 (one-table): …`.
 - **Rules taken 2026-12-30 11:39:** an `rm` with its path written out or its variables guarded, in a command of its own; a review runs up to eight rounds. The `rm` rule also goes into the skill (part of this item; no hook, Q50).
-- **Going live:** not written yet; nothing installed; not rehearsed. A merge alone changes nothing live.
+- **Going live:** the section below has the steps and their undo. Nothing is installed. The job's command is rehearsed (R1, R1b); loading the job itself is not, and cannot be without doing it. **A merge alone changes what the orchestrator's own commands do, at once**: `edit_roadmap_lines.sh glance --set in-flight` and `--set next` refuse the old form of those lists (the present roadmap's "Next" has it), and `wait_worker.sh` can end with `restarted`. Nothing on the box, in the bucket or in a live database changes.
 - **Made outside the worktrees:** `~/worktrees/reboot-recovery/scratch/` (my scripts) and `~/worktrees/reboot-recovery/rehearsal/` (throwaway folders); a herdr session of its own, `reboot-rehearsal` (`~/.config/herdr/sessions/reboot-rehearsal/`), running under a tmux server of the same name. All go when the item is closed.
 - **The box (orchestrator, 2026-12-30):** item 25 (unindexed-returns) has its worker in the box's default herdr session, with long jobs. I never stop or restart the box or that server without the orchestrator's word; my rehearsals there stay in a herdr session of my own; heavy jobs share `flock /tmp/heavy-job.lock`. The real restart (Q48) is asked for with a `NEEDS (n)` first.
 - **On the box, mine:** a herdr session of its own, `reboot-rehearsal`, with its client under a tmux server of the same name there; the Mac's rehearsal herdr had made that session by itself through herdr's saved machine. No worktree, no worker yet. The box restarted by itself at 12:22 (its idle stop, then item 25's start). In the rehearsal's panes the box is named `oci-box-rehearsal` and the name `oci-box` is refused, so nothing of a rehearsal reaches the default session there.
@@ -19,6 +19,23 @@ NEEDS: nothing
 - **The automatic permission check stopped one command of mine** (12:05): a first try of the cleanup on throwaway folders under `~/worktrees`. I did not repeat it; the tests run in pytest's temporary folders with a home of their own. The rehearsal R2 needs such a run on real throwaway folders: if the check stops it again, that is a `NEEDS (n)`.
 - **Findings for other items** (from the trial of R1): (1) `spawn_worker.sh` does not rescue Claude Code's dialog "Trust this repository?", which a worktree of a repository that is not yet trusted raises: both rehearsal workers stood there `blocked` until the orchestrator answered. Unattended, a run stalls there. Not part of this item. (2) A worker writes its last status after its push, so its log is left uncommitted and keeps its worktree from being removed until the worker lands it once more.
 - **Leftovers:** (1) not covered by the cleanup, as the plan says: a session's own scratch folder under `/tmp`, and the small files of `spawn_worker` and `wait_worker` in `~/.local/state/agents` (5.6 MB). (2) Plain and on-call runs have no recovery after a restart: only roadmap mode has a session that owns the workers.
+
+## Going live
+
+**What a merge of the two branches changes by itself.** `~/projects/agents/scripts/` is what every session runs, so from the merge on: `edit_roadmap_lines.sh glance --set in-flight` and `--set next` refuse a list in the old form and say how it is written (`--shown` still prints the block, with `old form`); `wait_worker.sh` can end with `restarted`, and `gone` can carry `saw`; `roadmap_run.sh` and `item_cleanup.sh` exist. An orchestrator takes the skill up at its next check of the skill's commit. Nothing on the box, in the bucket or in a live database changes; the box gets both repos with its nightly update, and the cleanup's part for the box does not wait for that, because it is sent there with each call.
+
+**The one step that goes live: the launchd job on the Mac** (Q47: yes, after the reviewer's approval and the simulated restart, with the write slot first). Rehearsed: the command that it runs, in launchd's bare environment, six calls in R1 and eight in R1b. Not rehearsed: loading the job, which cannot be tried without doing it; with no run on record its script ends before it starts Python.
+
+1. Both branches are on `main` (the job runs the main checkout's script).
+2. `plutil -lint ~/projects/agents/scripts/launchd/com.jianfuchen.roadmap-run-wake.plist` says `OK`.
+3. `env -i HOME="$HOME" /bin/zsh -c 'exec "$HOME/projects/agents/scripts/roadmap_run.sh" wake --dry-run --text'` ends with status 0 and types nothing.
+4. `cp ~/projects/agents/scripts/launchd/com.jianfuchen.roadmap-run-wake.plist ~/Library/LaunchAgents/`, then `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.jianfuchen.roadmap-run-wake.plist`.
+5. Check: `launchctl print gui/$(id -u)/com.jianfuchen.roadmap-run-wake` shows it loaded, with a last exit code of 0 after its first run; `~/Library/Logs/roadmap-run-wake.log` exists.
+6. It acts only for a run that has claimed itself. The present run's orchestrator claims when it takes the new skill up: `roadmap_run.sh claim <its roadmap>`. That is its step, not mine.
+
+**Undo:** `launchctl bootout gui/$(id -u)/com.jianfuchen.roadmap-run-wake`, then `rm ~/Library/LaunchAgents/com.jianfuchen.roadmap-run-wake.plist`. For one run only: `roadmap_run.sh release <roadmap>` from its orchestrator.
+
+**What runs differently afterwards:** every two minutes a small script; with no record it does nothing. After a restart of the Mac or of herdr, once herdr is open, the tab of an orchestrator that has claimed its run gets one typed line that begins `[roadmap_run wake`, and the orchestrator recovers the run. `docs/roadmap-run-wake.md` in `agents` has this for later readers.
 
 ## The answer
 
@@ -262,3 +279,38 @@ Commit `b0ec0d8`. **VERDICT: REVISE**, three blockers, all in the search for mov
 1. [blocker] A kept folder that was moved and recorded anew could itself be deleted. **FIXED.** The search looks at the path itself and at each folder above it, not only below.
 2. [blocker] Another item's recorded thing, moved into this item's folder, was deleted with it. **FIXED.** The search covers every object that another item has recorded, of any kind.
 3. [blocker] A folder or file that cannot be read was skipped. **FIXED.** It stays, with what is in it, in this search and in the search for repositories.
+
+## Code, round 7 — gpt-6.3-astra (high), 2026-12-30 13:48
+
+Commit `cd8ff7c`. **VERDICT: REVISE**, one blocker and one major. Both fixed, with tests.
+
+1. [blocker] A path that is used again loses one of two objects' protection. **FIXED.** A keep names the object, and an earlier keep of another object at the same path stays; a second backup recorded at a path where another backup was recorded gets a record of its own. For the other kinds a path where another object stands now is not recorded again by the routine call: it is refused, and says to `forget` the old record first (`forget` now takes any record out).
+2. [major] The item's empty folder was not checked against moved objects. **FIXED.**
+
+## R1b, panes that come back as shells (2026-12-30 13:36 to 13:55) — passed
+
+As R1, on the skill's working tree after `24f67a8` and the commands at `b0ec0d8`. After the cut (13:38:15, worker 1 before its line, worker 2 after it) the session references of the orchestrator's pane and of worker 1's pane were taken out of the rehearsal session's own `session.json`, so that herdr brought both back as plain shells; a half-typed line was put into each.
+
+| Time | What |
+|---|---|
+| 13:43:38 | `wake` right after the start: "no client yet" (herdr's own resume has not had its minute) |
+| 13:44:48 | `wake`: "resumed in a new tab" with `claude --resume <the orchestrator's session>`; nothing typed into the shell that was there |
+| 13:45:28 | `wake`: the line is typed into the new tab; the orchestrator claims, reads the statuses, sends worker 2 the restart message, and **resumes worker 1 in a new tab**, not in its old pane |
+| 13:52 | Both items on `origin/main`; the ledger has each of the six steps once; both half-typed lines stand untouched in the old shells |
+
+The orchestrator kept worker 1's worktree, because the old shell still sat in it, and made the removal a future item; after that tab was closed, `item_cleanup.sh clean` removed it. Also checked live: an orchestrator that claimed a run and whose tab was then closed, under the same herdr server, is left alone by `wake` ("ended under the same server").
+
+What it showed, and what I changed: a line of "Next" that begins with a future item (`- F1: …`) was refused by `glance --set next` (now allowed); the skill did not say that a shell left by a restart keeps its worktree until its tab is closed (added).
+
+## A fresh reader before the last round (2026-12-30 14:00 to 14:25)
+
+Round 8 is the last under the cap, so before it a subagent with no part in the work read the deletion code against the list of what must stay, and tried its findings in pytest's temporary folders (`scratch/adversarial_fable_test.py`: 13 scenarios in which the cleanup did the wrong thing). Six findings, all taken:
+
+1. **The Mac gives a disk another device number at some of its starts**, so after a restart every record would name "another object": nothing could be cleaned, and a moved backup would not be known. Confirmed here: git's index of `~/projects/agents` has three device numbers for the home volume (16777230, 16777232, 16777233). **Fixed:** an object is known by its inode number and the time when it was made; the device number counts only where that time is not known.
+2. A git store that is not named `.git` and is not bare (a renamed `.git`, a git folder kept apart from its work tree) was not seen as a repository. **Fixed.**
+3. A kept file or backup that a tool saved anew at its path (a new object) and that was then moved was deleted. **Fixed as far as a search can:** each call that changes a record notes the object that stands at such a path now. **And beyond that:** while a backup or kept path of an item is neither at its place nor found, nothing of that item is deleted.
+4. A new backup recorded under a name that differs only in case took over the old backup's record. **Fixed:** a record never loses an identity that it had.
+5. Work in a submodule of a clean clone was not looked at. **Fixed:** a clone, a worktree and a checkout are walked whole for repositories.
+6. On the box's file system an inode number can be handed out again at once. **Fixed** by the time of making, which GNU `stat` gives there.
+
+After the fixes, 13 of its 16 scenarios fail to do harm; the three that still "pass" are two that turned out safe from the start and the order of calls after a folder with a kept file was moved (take the keep out, record the folder, keep again), which the refusal now says.

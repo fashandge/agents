@@ -122,6 +122,8 @@ def as_text(action: str, result: dict[str, Any]) -> str:
         line = f"{'recorded' if result['changed'] else 'already recorded'}{where}: {result['kind']} {result['recorded']}"
         if result.get("moved_from"):
             line += f" (it was recorded as {result['moved_from']}, and has moved)"
+        if result.get("also_on_record"):
+            line += f"\nalso on record: {result['also_on_record']}"
         return line + (f"\nmisplaced: {result['misplaced']}" if result.get("misplaced") else "")
     if action == "keep":
         return f"{'kept no longer' if result.get('no_longer') else 'kept'}{where}: {result['kept']}" + (f" ({result['because']})" if result.get("because") else "")
@@ -226,11 +228,12 @@ def build_parser() -> argparse.ArgumentParser:
     needed.add_argument("--no-longer", action="store_true", help="take the mark back")
     forgotten = action(
         "forget",
-        "Take a backup's record out, when the user has deleted the backup or no longer wants it protected. A backup's\n"
-        "record never goes by itself, also not when its path is empty: the backup may have been moved, and the record\n"
-        "protects it wherever it lies.\nfields: forgotten, changed",
+        "Take every record of a path out. For a backup that the user has deleted or no longer wants protected: a\n"
+        "backup's record never goes by itself, also not when its path is empty, because the backup may have been moved\n"
+        "and the record protects it wherever it lies on the same disk. And for a path where another thing stands now\n"
+        "than what was recorded: record it again afterwards if it is the item's.\nfields: forgotten, kinds, changed",
     )
-    forgotten.add_argument("path", help="the backup's path as list shows it")
+    forgotten.add_argument("path", help="the path as list shows it")
     listed = action("list", "Print what is recorded, for one item or for all.\nfields: items, each with item, paths (path, kind, state, ...), kept", item=False)
     listed.add_argument("item", nargs="?", help="one item; default: all")
     listed.add_argument("--sizes", action="store_true", help="also measure each path (bytes)")

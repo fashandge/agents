@@ -65,6 +65,7 @@ BULLET = re.compile(r"^[ \t]*[-*+][ \t]+\S")
 GLANCE_NAMED = ("in-flight", "next")
 ITEM_LINE = re.compile(r"^- \d+[a-z]? \([^()\s][^()]*\): \S")
 DATE_LINE = re.compile(r"^- (?:\d{4}-)?\d{2}-\d{2}(?: \d{2}:\d{2})?[:, ] ?\S")
+FUTURE_LINE = re.compile(r"^- F\d+: \S")  # a future item has a number of its own and no label
 ITEM_WITHOUT_NAME = re.compile(r"\bitem (\d+[a-z]?)\b(?! \()")
 NO_ITEMS = re.compile(r"^nothing\b", re.IGNORECASE)
 ITEM_FORM = '"- 8 (one-table): step 2 in review"'
@@ -363,8 +364,8 @@ def glance_faults(which: str, text: list[str]) -> list[str]:
         return []
     margin = min(indent(line) for line in text if line.strip())
     items = [line[margin:] for line in text if line.strip() and indent(line) == margin]
-    dated = " or with a date, \"- 12-31 07:33: the check of the nightly run\"" if which == "next" else ""
-    wrong = [line for line in items if not (ITEM_LINE.match(line) or (which == "next" and DATE_LINE.match(line)))]
+    dated = ", with a date, \"- 12-31 07:33: the check of the nightly run\", or with a future item, \"- F12: the old view goes\"" if which == "next" else ""
+    wrong = [line for line in items if not (ITEM_LINE.match(line) or (which == "next" and (DATE_LINE.match(line) or FUTURE_LINE.match(line))))]
     faults = []
     if wrong:
         faults.append(
@@ -948,7 +949,8 @@ def build_parser() -> argparse.ArgumentParser:
         'Text for --set whose lines begin with "- " becomes a list below the label, one item on each line; other\n'
         "text stays in the label's line.\n"
         f'For "in-flight" and "next" each item has a line that begins with its number and its short name, {ITEM_FORM};\n'
-        'a line of "next" may begin with a date instead, "- 12-31 07:33: the check of the nightly run"; another item is\n'
+        'a line of "next" may begin with a date instead, "- 12-31 07:33: the check of the nightly run", or with a future\n'
+        'item\'s number, "- F12: the old view goes"; another item is\n'
         'mentioned as "item 8 (one-table)"; a list without items is the one word "Nothing.". Anything else is refused.\n'
         "--shown also prints a block that was written before this rule, and then says \"old form\" and which list.\n"
         "At least one of --set, --as-of and --shown is needed.\n\n" + NEW_TEXT_HELP + "\n" + KEPT_HELP,

@@ -307,13 +307,16 @@ def test_glance_set_asks_for_the_number_and_the_short_name_of_each_unfinished_it
 
 def test_glance_set_next_takes_an_item_or_a_date_at_the_beginning_of_a_line(files):
     roadmap, _ = files
-    given = "- 01-02 07:30: the check of the nightly run, then item 2 (second) is merged\n- 2027-01-03 the user is back\n- 4 (fourth): starts after it"
+    given = "- 01-02 07:30: the check of the nightly run, then item 2 (second) is merged\n- 2027-01-03 the user is back\n- 4 (fourth): starts after it\n- F12: the old view goes, after item 4 (fourth)"
     edit(files, "glance", given, set="next")
+    assert "  - F12: the old view goes, after item 4 (fourth)\n" in roadmap.read_text()
+    with pytest.raises(handoff.HandoffError):
+        edit(files, "glance", "- F12: a future item is not in flight", set="in-flight")
     assert "- **Next:**\n  - 01-02 07:30: the check" in roadmap.read_text()
     for given in ("- later: the three smaller items", "- tomorrow 07:30: the check", "- 4 fourth: starts"):
         with pytest.raises(handoff.HandoffError) as caught:
             edit(files, "glance", given, set="next")
-        assert "or with a date" in str(caught.value) and given in str(caught.value)
+        assert "with a date" in str(caught.value) and "with a future item" in str(caught.value) and given in str(caught.value)
 
 
 @pytest.mark.parametrize("which", ["in-flight", "next"])

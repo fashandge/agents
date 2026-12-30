@@ -459,7 +459,7 @@ def test_ignored_files_go_with_the_worktree_when_told_but_not_a_clone_with_work_
     git(clone, "init", "--quiet", "--initial-branch", "main")
     commit(clone, "work.txt")
     result = clean("prices", "--discard-ignored")
-    assert worktree.exists() and f"{clone} among the ignored files is a repository with work of its own" in kept(result)[str(worktree)]
+    assert worktree.exists() and f"{clone} inside it is a repository with work of its own" in kept(result)[str(worktree)]
     import shutil
 
     shutil.rmtree(clone)
@@ -647,7 +647,7 @@ def test_a_repository_in_an_ignored_folder_of_a_clean_clone_keeps_that_clone(mac
     commit(hidden, "work.txt")
     result = clean()
     assert (hidden / "work.txt").exists() and not (scratch / "prompt.txt").exists()
-    assert "among its ignored files" in kept(result)[str(clone)] and str(hidden) in kept(result)[str(clone)]
+    assert "inside it: " in kept(result)[str(clone)] and str(hidden) in kept(result)[str(clone)]
 
 
 def test_a_recorded_folder_inside_a_repository_that_must_stay_is_not_deleted(mac):
@@ -848,7 +848,7 @@ def test_an_ignored_folder_where_another_disk_is_mounted_keeps_the_worktree(mac,
     real = host_part.device
     monkeypatch.setattr(host_part, "device", lambda path: 99 if host_part.under(path, str(mounted)) else real(path))
     result = clean("prices", "--discard-ignored")
-    assert (mounted / "theirs.txt").exists() and f"{mounted} among the ignored files is it is on another file system" in kept(result)[str(worktree)]
+    assert (mounted / "theirs.txt").exists() and f"{mounted} inside it is it is on another file system" in kept(result)[str(worktree)]
 
 
 def test_a_repository_that_git_cannot_read_is_never_taken_for_none(mac):
@@ -943,24 +943,34 @@ def test_a_backup_and_a_kept_file_stay_wherever_they_are_moved(mac):
     status, said = record("prices", moved, "trial-data")
     assert status == 2 and "moved. These records name paths inside the old place" in said and str(inner) in said
     first = clean()
-    assert (moved / "copy.db").exists() and str(moved) not in deleted(first)  # the moved folder has no record: nothing in it goes
-    assert (scratch / "the-other-backup.db").read_text() == "the table before\n" and not (scratch / "prompt.txt").exists()
-    assert "the user's to delete, which was moved here" in kept(first)[str(scratch / "the-other-backup.db")]
+    # The moved folder has no record, so nothing in it goes. And the backup and the kept file that went with it are
+    # not at their places and not found in the item's folders: until that is settled nothing of the item goes.
+    assert (moved / "copy.db").exists() and first["deleted"] == [] and (scratch / "prompt.txt").exists()
+    assert "is not at its place and was not found in the item's folders" in kept(first)[str(scratch)]
+    assert (scratch / "the-other-backup.db").read_text() == "the table before\n"
 
-    # Its old record is gone with the old place; recorded anew, the folder is emptied around what the records protect.
-    assert record("prices", moved, "trial-data")["changed"]
+    # The folder's old record stays while a backup's and a keep's record name paths inside its old place, so the
+    # folder is still refused at its new place: first those two are taken out, then the folder is recorded, then
+    # they are recorded and kept again where they are now.
+    status, said = record("prices", moved, "trial-data")
+    assert status == 2 and "Take each of them out" in said
+    assert call("forget", "prices", inner)["kinds"] == ["backup"]
+    assert call("keep", "prices", trial / "needed.db", "--no-longer")["changed"]
+    assert record("prices", moved, "trial-data")["moved_from"] == str(trial)
+    assert record("prices", moved / "table.before.db", "backup")["changed"]
+    assert call("keep", "prices", moved / "needed.db", "--because", "F7")["changed"]
     second = clean()
     assert (moved / "table.before.db").read_text() == "a backup inside the trial copy\n"
     assert (moved / "needed.db").read_text() == "F7 needs this\n" and not (moved / "copy.db").exists()
-    assert "the backup that this item recorded as" in kept(second)[str(moved / "table.before.db")]
-    assert "kept by this item as" in kept(second)[str(moved / "needed.db")]
+    assert kept(second)[str(moved / "table.before.db")] == "a backup: the user's to delete"
+    assert kept(second)[str(moved / "needed.db")] == "kept: F7"
+    assert not (scratch / "prompt.txt").exists() and "which was moved here" in kept(second)[str(scratch / "the-other-backup.db")]
 
     # A backup's record goes only when somebody takes it out.
     states = {entry["path"]: entry["state"] for entry in call("list", "prices")["items"][0]["paths"]}
-    assert states[str(inner)] == "gone" and states[str(backup)] == "gone"
-    assert call("forget", "prices", inner)["changed"]
-    status, said = call("forget", "prices", moved)
-    assert status == 2 and "is not a backup on record" in said
+    assert states[str(backup)] == "gone"
+    status, said = call("forget", "prices", mac.live / "never-recorded")
+    assert status == 2 and "is not on record for item prices" in said
 
 
 def test_a_kept_folder_that_was_moved_and_recorded_anew_is_still_kept(mac):
@@ -1000,11 +1010,160 @@ def test_a_folder_that_cannot_be_read_is_not_searched_past(mac):
     closed.chmod(0)
     try:
         result = clean()
-        assert closed.exists() and not (scratch / "prompt.txt").exists()
-        assert "it could not be read" in kept(result)[str(closed)]
+        # The folder that cannot be read stays; and the backup, which is not at its place and was not found, keeps
+        # everything else of the item too.
+        assert closed.exists() and result["deleted"] == [] and (scratch / "prompt.txt").exists()
+        assert "is not at its place and was not found in the item's folders" in kept(result)[str(scratch)]
     finally:
         closed.chmod(0o755)
     assert (closed / "table.before.db").read_text() == "the table before\n"
+    again = clean()  # readable now: the backup is found where it lies, and the rest goes
+    assert "which was moved here" in kept(again)[str(closed / "table.before.db")] and not (scratch / "prompt.txt").exists()
+
+
+def test_a_path_that_is_used_again_keeps_both_objects_on_record(mac):
+    """A kept file and a backup that were moved, and new ones at their old paths: all four stay."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    kept_one = trial / "needed.db"
+    kept_one.write_text("the first kept file\n")
+    call("keep", "prices", kept_one, "--because", "F7")
+    kept_one.rename(scratch / "needed-moved.db")
+    kept_one.write_text("its replacement at the old path\n")
+    assert call("keep", "prices", kept_one, "--because", "F8")["changed"]
+
+    backup.rename(scratch / "backup-moved.db")
+    backup.write_text("a second backup at the old path\n")
+    record("prices", backup, "backup")  # the record now knows both objects: the one that was moved and the one that stands there
+    backup.rename(scratch / "second-backup-moved.db")
+
+    result = clean()
+    for name, text in (("needed-moved.db", "the first kept file\n"), ("backup-moved.db", "the table before\n"), ("second-backup-moved.db", "a second backup at the old path\n")):
+        assert (scratch / name).read_text() == text, name
+    assert kept_one.read_text() == "its replacement at the old path\n" and not (scratch / "prompt.txt").exists()
+    assert not (trial / "copy.db").exists() and "kept: F8" in kept(result)[str(kept_one)]
+
+
+def test_a_recorded_path_where_another_object_stands_is_recorded_again_only_after_forget(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    trial.rename(mac.live / "moved-away")
+    trial.mkdir()
+    (trial / "live.db").write_text("somebody put live data here\n")
+    status, said = record("prices", trial, "trial-data")  # the routine call that "changes nothing" must not bless it
+    assert status == 2 and "another object stands there now" in said and "forget" in said
+    assert (trial / "live.db").exists() and str(trial) in kept(clean("prices", "--dry-run"))
+    assert call("forget", "prices", trial) == {"forgotten": str(trial), "kinds": ["trial-data"], "changed": True}
+    clean()
+    assert (trial / "live.db").exists()  # without a record nothing there is the item's to delete
+
+
+def test_the_items_folder_stays_if_it_is_another_items_recorded_thing_that_was_moved_there(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    theirs = mac.live / "dates_scratch"
+    theirs.mkdir()
+    assert record("dates", theirs, "scratch")["changed"]
+    clean()  # the item's folder is gone now
+    assert not folder.exists()
+    theirs.rename(folder)  # and the other item's empty folder is moved to that very place
+    faults = host_part.folder_faults("prices")
+    assert any("item dates recorded it as" in fault for fault in faults), faults
+
+
+def test_a_restart_that_gives_the_disk_another_device_number_changes_nothing(mac):
+    """The Mac numbers its disks anew at some starts: an object is known by its inode and the time it was made."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    call("keep", "prices", scratch / "prompt.txt", "--because", "F2")
+    one = host_part.read_record("prices")
+    for entry in one["paths"] + one["kept"]:
+        entry["dev"] += 3  # as if all of it had been recorded before the restart
+    host_part.write_record(one)
+    assert {entry["state"] for entry in call("list", "prices")["items"][0]["paths"]} == {"there"}
+    backup.rename(scratch / "moved-backup.db")
+    (scratch / "prompt.txt").rename(trial / "moved-prompt.db")
+    result = clean()
+    assert (scratch / "moved-backup.db").read_text() == "the table before\n" and (trial / "moved-prompt.db").exists()
+    assert str(worktree) in deleted(result) and not (trial / "copy.db").exists()
+
+
+def test_a_file_that_was_saved_anew_at_its_path_and_then_moved_is_still_protected(mac):
+    """Saving by writing a new file in its place gives the path a new object; the next call of the command notes it."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    results = scratch / "results.db"
+    results.write_text("first\n")
+    call("keep", "prices", results, "--because", "F4")
+    for path, text in ((results, "edited\n"), (backup, "the table before, saved again\n")):
+        new = path.with_suffix(".new")
+        new.write_text(text)
+        os.replace(new, path)  # as an editor saves
+    assert call("list", "prices")["items"][0]["kept"]  # any call that changes the record notes the new objects ...
+    assert record("prices", scratch, "scratch") == {"recorded": str(scratch), "kind": "scratch", "changed": False}
+    results.rename(scratch / "results-moved.db")
+    backup.rename(scratch / "backup-moved.db")
+    result = clean()
+    assert (scratch / "results-moved.db").read_text() == "edited\n"
+    assert (scratch / "backup-moved.db").read_text() == "the table before, saved again\n"
+
+
+def test_a_backup_recorded_under_another_spelling_does_not_take_the_old_backups_record(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    shouted = backup.parent / backup.name.upper()
+    backup.rename(scratch / "the-first-backup.db")
+    shouted.write_text("a new backup at the old place, spelled otherwise\n")
+    if not backup.exists():
+        pytest.skip("this file system tells the two spellings apart")
+    assert record("prices", shouted, "backup")["changed"] is not None
+    result = clean()
+    assert (scratch / "the-first-backup.db").read_text() == "the table before\n"
+    assert shouted.read_text() == "a new backup at the old place, spelled otherwise\n"
+
+
+def test_a_git_store_under_any_name_is_a_repository(mac):
+    """A .git that was renamed or copied, or kept apart from its work tree, is not bare and is still a repository."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    clone = clone_in(mac, scratch, "work")
+    commit(clone, "new.txt")
+    (clone / ".git").rename(scratch / "saved-git")
+    import shutil
+
+    shutil.rmtree(clone)
+    result = clean()
+    assert (scratch / "saved-git" / "HEAD").exists() and not (scratch / "prompt.txt").exists()
+    assert "it is the git store of a work tree that is elsewhere" in kept(result)[str(scratch / "saved-git")]
+
+
+def test_work_in_a_submodule_of_a_clean_clone_keeps_the_clone(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    library = mac.home / "library"
+    library.mkdir()
+    git(library, "init", "--quiet", "--initial-branch", "main")
+    commit(library, "lib.txt")
+    clone = clone_in(mac, scratch)
+    subprocess.run(
+        ["git", "-C", str(clone), "-c", "protocol.file.allow=always", "submodule", "add", "--quiet", str(library), "lib"],
+        check=True, capture_output=True,
+    )
+    git(clone, "commit", "--quiet", "-m", "a submodule")
+    git(mac.repo, "pull", "--quiet", str(clone), "main")  # the clone itself holds nothing that main lacks
+    commit(clone / "lib", "work-in-the-submodule.txt")
+    git(clone / "lib", "branch", "saved")
+    git(clone / "lib", "reset", "--quiet", "--hard", "HEAD~1")  # the outer status is clean again
+    assert git(clone, "status", "--porcelain") == ""
+    result = clean()
+    assert (clone / "lib" / "lib.txt").exists() and "inside it: " in kept(result)[str(clone)]
+
+
+def test_a_backup_that_is_gone_keeps_everything_until_its_record_is_taken_out(mac):
+    """Deleted by the user, or saved anew and moved where no search knows it: the command cannot tell which."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    replacement = backup.with_suffix(".new")
+    replacement.write_text("saved anew\n")
+    os.replace(replacement, backup)  # another object at the backup's path, which no call of the command has seen
+    backup.rename(scratch / "moved.db")
+    result = clean()
+    assert (scratch / "moved.db").read_text() == "saved anew\n" and result["deleted"] == [] and worktree.exists()
+    assert "is not at its place and was not found" in kept(result)[str(scratch)] and "forget" in kept(result)[str(scratch)]
+    assert record("prices", scratch / "moved.db", "backup")["changed"]  # it is found, and recorded where it is
+    assert call("forget", "prices", backup)["changed"]
+    assert str(worktree) in deleted(clean()) and (scratch / "moved.db").exists()
 
 
 def test_a_path_that_cannot_be_looked_at_now_is_not_gone(mac, monkeypatch):
