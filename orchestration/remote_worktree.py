@@ -1,0 +1,327 @@
+"""Keep an item's checkout on a remote host, filled from and brought back to this machine's repository.
+
+A roadmap's item can have its worker on another machine.  Its checkout there is a repository of its own,
+``~/worktrees/<item>/<package>``, not a git worktree of the host's own checkout of the project: that one may be
+what a nightly job runs, its ``main`` lacks merges that this machine has not pushed, and every git command of
+the worker would touch the same ``.git``.  The new repository has no remote, so a bare ``git push`` goes nowhere.
+
+Commits travel only on request of this machine, straight over SSH: ``create`` and ``send`` push a branch from here to
+``refs/remotes/mac/<branch>`` there, ``fetch`` takes the item's branch back.  All of it is fast-forward only.
+
+``remove`` deletes a folder with everything in it.  So it checks both machines first, and hands what it saw to the
+deletion, which looks again and does nothing if anything has changed.  ``create`` leaves a mark in the repository's
+git config, and no other folder is ever touched.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from agents.orchestration import handoff
+from agents.orchestration import handoff_launcher
+
+
+ITEM = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+SENT = "refs/remotes/mac/"
+SSH = ("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10")
+SSH_FAILED = 255
+SECONDS = 60
+TRANSFER_SECONDS = 600
+# Runs on the host with its own python3, so it uses nothing but the standard library.  argv: the action, the item, the
+# package, and for "delete" what "inspect" printed before.
+HOST_SCRIPT = r'''
+import json, os, shutil, subprocess, sys
+action, item, package = sys.argv[1:4]
+CACHES = ("__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache")
+home = os.path.realpath(os.path.expanduser("~"))
+folder = os.path.join(home, "worktrees", item)
+path = os.path.join(folder, package)
+
+def git(*arguments):
+    done = subprocess.run(["git", "-C", path, *arguments], capture_output=True, text=True)
+    return done.stdout if done.returncode == 0 else ""
+
+def size(name):
+    total = 0
+    top = os.path.join(path, name)
+    if os.path.islink(top) or not os.path.isdir(top):
+        return os.lstat(top).st_size
+    for root, _, files in os.walk(top):
+        total += sum(os.lstat(os.path.join(root, file)).st_size for file in files)
+    return total
+
+def inspect():
+    if not os.path.lexists(path):
+        return {"path": path, "exists": False}
+    seen = {"path": path, "exists": True, "real_path": os.path.realpath(path)}
+    top = git("rev-parse", "--show-toplevel").strip()
+    seen["repository"] = bool(top) and os.path.realpath(top) == seen["real_path"] and os.path.isdir(os.path.join(path, ".git"))
+    if not seen["repository"] or seen["real_path"] != path:
+        return seen
+    seen["mark"] = {key: git("config", "--local", "remoteworktree." + key).strip() for key in ("item", "package", "branch")}
+    seen["head"] = git("rev-parse", "--verify", "--quiet", "HEAD").strip()
+    seen["head_branch"] = git("symbolic-ref", "--short", "--quiet", "HEAD").strip()
+    refs = git("for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/tags").splitlines()
+    seen["refs"] = {name: commit for commit, name in (line.split(" ", 1) for line in refs)}
+    seen["stashes"] = len(git("stash", "list").splitlines())
+    seen["worktrees"] = git("worktree", "list", "--porcelain").count("worktree ")
+    entries = [e for e in git("status", "--porcelain", "-z", "--ignored", "--untracked-files=normal", "--no-renames").split("\0") if e]
+    seen["uncommitted"] = [e for e in entries if not e.startswith("!!")]
+    ignored = [e[3:] for e in entries if e.startswith("!!")]
+    kept = [name for name in ignored if os.path.basename(name.rstrip("/")) not in CACHES and not name.endswith(".pyc")]
+    seen["ignored"] = [{"path": name, "bytes": size(name)} for name in kept]
+    return seen
+
+seen = inspect()
+if action == "delete":
+    if seen != json.loads(sys.argv[4]):
+        print(json.dumps({"deleted": False, "now": seen}))
+        sys.exit(0)
+    shutil.rmtree(path)
+    left = sorted(os.listdir(folder))
+    if left == ["roadmap.md"] and not os.path.isdir(os.path.join(folder, "roadmap.md")):
+        os.unlink(os.path.join(folder, "roadmap.md"))
+        left = []
+    if not left:
+        os.rmdir(folder)
+    print(json.dumps({"deleted": True, "left_in_item_folder": left}))
+else:
+    print(json.dumps(seen))
+'''
+
+
+def refuse(message: str) -> handoff.HandoffError:
+    return handoff.HandoffError(message, 2)
+
+
+def _run(argv: list[str], *, timeout: float = SECONDS, stdin: str = "") -> subprocess.CompletedProcess[str]:
+    environment = {**handoff_launcher._process_env(), "GIT_SSH_COMMAND": " ".join(SSH), "GIT_TERMINAL_PROMPT": "0"}  # noqa: SLF001
+    try:
+        return subprocess.run(argv, input=stdin, capture_output=True, text=True, env=environment, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise handoff_launcher.AdapterError(f"{argv[0]} failed: {exc}") from exc
+
+
+def _on_host(host: str, argv: list[str]) -> str:
+    done = _run([*SSH, host, shlex.join(argv)])
+    if done.returncode == SSH_FAILED:
+        raise handoff_launcher.AdapterError(f"{host} does not answer: {done.stderr.strip()} (is it running?)")
+    if done.returncode != 0:
+        raise handoff_launcher.AdapterError(f"{' '.join(argv[:2])} failed on {host}: {(done.stderr or done.stdout).strip()}")
+    return done.stdout
+
+
+def _git(repo: Path, *arguments: str, timeout: float = SECONDS) -> str:
+    done = _run(["git", "-C", str(repo), *arguments], timeout=timeout)
+    if done.returncode != 0:
+        raise handoff_launcher.AdapterError(f"git {arguments[0]} failed in {repo}: {(done.stderr or done.stdout).strip()}")
+    return done.stdout.strip()
+
+
+def _commit(repo: Path, branch: str) -> str | None:
+    done = _run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"])
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def _is_in(repo: Path, commit: str, branch: str) -> bool:
+    """Say whether this machine's branch holds the commit.  A commit that is unknown here is not in it."""
+    return _run(["git", "-C", str(repo), "merge-base", "--is-ancestor", commit, f"refs/heads/{branch}"]).returncode == 0
+
+
+def _host_script(host: str, *arguments: str) -> dict[str, Any]:
+    return json.loads(_on_host(host, ["python3", "-c", HOST_SCRIPT, *arguments]))
+
+
+def _own(seen: dict[str, Any], item: str, package: str, branch: str | None) -> dict[str, Any]:
+    """Refuse a folder that ``create`` did not make for this item, package and branch."""
+    if not seen["exists"]:
+        raise refuse(f"{seen['path']} does not exist on the host: create it first")
+    if seen["real_path"] != seen["path"]:
+        raise refuse(f"{seen['path']} is reached through a link, it is really {seen['real_path']}: not touched")
+    mark = seen.get("mark") or {}
+    if not seen["repository"] or (mark.get("item"), mark.get("package")) != (item, package):
+        raise refuse(f"{seen['path']} was not made by this command for item {item}: not touched")
+    if branch is not None and mark.get("branch") != branch:
+        raise refuse(f"the branch of {seen['path']} is {mark.get('branch') or 'unknown'}, not {branch}")
+    return seen
+
+
+def _url(host: str, item: str, package: str) -> str:
+    return f"{host}:worktrees/{item}/{package}"
+
+
+def _push(repo: Path, url: str, branch: str) -> str:
+    commit = _commit(repo, branch)
+    if commit is None:
+        raise refuse(f"{repo} has no branch {branch}")
+    # The commit, not the branch's name: another session may move the branch while this runs.
+    _git(repo, "push", "--quiet", url, f"{commit}:{SENT}{branch}", timeout=TRANSFER_SECONDS)
+    return commit
+
+
+def create(host: str, repo: Path, item: str, branch: str, source: str) -> dict[str, Any]:
+    package = repo.name
+    if _run(["git", "check-ref-format", "--branch", branch]).returncode != 0:
+        raise refuse(f"{branch} is not a valid branch name")
+    if _commit(repo, branch) is not None:
+        raise refuse(f"{repo} already has a branch {branch}")
+    if _commit(repo, source) is None:
+        raise refuse(f"{repo} has no branch {source}")
+    seen = _host_script(host, "inspect", item, package)
+    if seen["exists"]:
+        # An earlier call that broke off before the checkout left a marked repository without a commit: go on with it.
+        if _own(seen, item, package, branch)["head"] or seen["uncommitted"]:
+            raise refuse(f"{seen['path']} already exists on {host}")
+    else:
+        # The last command writes the mark's last part, so a folder with a whole mark is a whole repository.
+        _on_host(host, ["sh", "-c", (
+            'mkdir -p "worktrees/$1" && mkdir "worktrees/$1/$2" && cd "worktrees/$1/$2" && git init --quiet '
+            '&& git config remoteworktree.item "$1" && git config remoteworktree.package "$2" '
+            '&& git config remoteworktree.branch "$3"'
+        ), "sh", item, package, branch])
+    commit = _push(repo, _url(host, item, package), source)
+    _on_host(host, ["git", "-C", f"worktrees/{item}/{package}", "checkout", "--quiet", "--no-track", "-b", branch, commit])
+    return {"path": seen["path"], "branch": branch, "commit": commit, "from": f"mac/{source}"}
+
+
+def send(host: str, repo: Path, item: str, source: str) -> dict[str, Any]:
+    seen = _own(_host_script(host, "inspect", item, repo.name), item, repo.name, None)
+    return {"path": seen["path"], "sent": f"mac/{source}", "commit": _push(repo, _url(host, item, repo.name), source)}
+
+
+def fetch(host: str, repo: Path, item: str, branch: str) -> dict[str, Any]:
+    seen = _own(_host_script(host, "inspect", item, repo.name), item, repo.name, branch)
+    before = _commit(repo, branch)
+    _git(repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", _url(host, item, repo.name),
+         f"refs/heads/{branch}:refs/heads/{branch}", timeout=TRANSFER_SECONDS)
+    commit = _commit(repo, branch)
+    return {
+        "path": seen["path"], "branch": branch, "before": before, "commit": commit,
+        # With a file that is not committed, or on another commit, the tests there ran on something else than this commit.
+        "ready_to_merge": seen["head_branch"] == branch and seen["head"] == commit and not seen["uncommitted"],
+        "host_is_on": seen["head_branch"] or "no branch",
+        "uncommitted_on_host": seen["uncommitted"], "ignored_on_host": seen["ignored"],
+    }
+
+
+def remove(host: str, repo: Path, item: str, branch: str, main_branch: str, discard_ignored: bool) -> dict[str, Any]:
+    seen = _own(_host_script(host, "inspect", item, repo.name), item, repo.name, branch)
+    faults = []
+    if seen["head_branch"] != branch:
+        faults.append(f"it is on {seen['head_branch'] or 'no branch'}, not on {branch}")
+    if seen["uncommitted"]:
+        faults.append(f"files that are not committed: {', '.join(seen['uncommitted'])}")
+    if seen["stashes"]:
+        faults.append(f"{seen['stashes']} stash(es)")
+    if seen["worktrees"] > 1:
+        faults.append("other worktrees that belong to it (git worktree list)")
+    for name, commit in {"HEAD": seen["head"], **seen["refs"]}.items():
+        if not commit or not _is_in(repo, commit, main_branch):
+            faults.append(f"{name} ({commit[:9] or 'no commit'}) is not in {main_branch} of {repo}")
+    if seen["ignored"] and not discard_ignored:
+        listed = ", ".join(f"{entry['path']} ({entry['bytes']} bytes)" for entry in seen["ignored"])
+        faults.append(f"files that git ignores, which --discard-ignored would delete: {listed}")
+    here = _commit(repo, branch)
+    if here is not None:
+        if not _is_in(repo, here, main_branch):
+            faults.append(f"{branch} of {repo} is not in its {main_branch}")
+        if f"branch refs/heads/{branch}" in _git(repo, "worktree", "list", "--porcelain").splitlines():
+            faults.append(f"{branch} is checked out in a worktree of {repo}")
+    if faults:
+        raise refuse(f"nothing was deleted, {seen['path']} on {host} has: " + "; ".join(faults))
+    result = _host_script(host, "delete", item, repo.name, json.dumps(seen))
+    if not result["deleted"]:
+        raise refuse(f"nothing was deleted: {seen['path']} on {host} changed during the check, run the command again")
+    outcome = {"removed": seen["path"], "left_in_item_folder": result["left_in_item_folder"], "branch_deleted": False}
+    if here is not None:
+        try:
+            _git(repo, "branch", "-d", branch)
+            outcome["branch_deleted"] = True
+        except handoff_launcher.AdapterError as exc:
+            outcome["branch_kept_because"] = str(exc)
+    return outcome
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="remote_worktree.sh", formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Keep an item's checkout on a remote host: ~/worktrees/<item>/<name of the repo's folder>, a repository of its\n"
+            "own without a remote. Commits travel between it and --repo on this machine over SSH, fast-forward only.\n"
+            "Prints one JSON object."
+        ),
+        epilog=(
+            "exit status: 0 done; 2 refused, nothing was changed (the reason is on standard error); 6 SSH or git failed.\n"
+            "A create that broke off can be run again with the same arguments.\n\n"
+            "examples:\n"
+            "  remote_worktree.sh create prices --repo ~/projects/investment --branch roadmap/prices --remote-host oci-box\n"
+            "  remote_worktree.sh send prices --repo ~/projects/investment --remote-host oci-box\n"
+            "  remote_worktree.sh fetch prices --repo ~/projects/investment --branch roadmap/prices --remote-host oci-box\n"
+            "  remote_worktree.sh remove prices --repo ~/projects/investment --branch roadmap/prices --remote-host oci-box\n"
+        ),
+    )
+    actions = parser.add_subparsers(dest="action", required=True, metavar="ACTION")
+    helps = {
+        "create": "make the checkout on a new branch; refused if it exists there, or the branch exists here",
+        "send": "send this machine's main, or another branch, to refs/remotes/mac/<branch> there, for the worker to merge",
+        "fetch": (
+            "take the item's branch into this machine's repository. ready_to_merge says whether the host is on that branch at "
+            "exactly this commit with no other file, so that tests run there were tests of this commit; "
+            "uncommitted_on_host and ignored_on_host (without Python's caches) list what stays on the host"
+        ),
+        "remove": (
+            "delete the checkout, the item's folder if only its roadmap.md is left, and this machine's branch. Refused if "
+            "the checkout has anything that this machine's main lacks, or ignored files"
+        ),
+    }
+    for name, text in helps.items():
+        action = actions.add_parser(name, help=text, description=text)
+        action.add_argument("item", help="the item's folder name below ~/worktrees on the host")
+        action.add_argument("--repo", type=Path, required=True, help="this machine's repository; its folder name is the package's")
+        action.add_argument("--remote-host", required=True, help="SSH host or alias")
+        if name != "send":
+            action.add_argument("--branch", required=True, help="the item's branch")
+        if name in ("create", "send"):
+            action.add_argument("--from", dest="source", default="main", metavar="BRANCH", help="branch of this machine (default: main)")
+        if name == "remove":
+            action.add_argument("--main-branch", default="main", help="the branch that must have every commit (default: main)")
+            action.add_argument("--discard-ignored", action="store_true", help="also delete the files that git ignores there")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        host = handoff_launcher._remote_host(args.remote_host)  # noqa: SLF001
+        if not ITEM.fullmatch(args.item):
+            raise refuse(f"the item {args.item!r} must be a folder name of letters, digits, dots, - and _")
+        repo = args.repo.expanduser().resolve()
+        if not ITEM.fullmatch(repo.name):
+            raise refuse(f"the folder name of {repo} must be of letters, digits, dots, - and _")
+        if not repo.is_dir() or os.path.realpath(_git(repo, "rev-parse", "--show-toplevel")) != str(repo):
+            raise refuse(f"{repo} is not the top folder of a git repository")
+        if args.action == "create":
+            result = create(host, repo, args.item, args.branch, args.source)
+        elif args.action == "send":
+            result = send(host, repo, args.item, args.source)
+        elif args.action == "fetch":
+            result = fetch(host, repo, args.item, args.branch)
+        else:
+            result = remove(host, repo, args.item, args.branch, args.main_branch, args.discard_ignored)
+        print(json.dumps({"action": args.action, "host": host, "item": args.item, **result}, ensure_ascii=False))
+        return 0
+    except handoff.HandoffError as exc:
+        print(f"remote_worktree: {exc}", file=sys.stderr)
+        return exc.exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

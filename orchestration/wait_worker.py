@@ -56,6 +56,13 @@ Nothing counts as reported that was not printed.  So no status is cut, neither t
 whole one nor the changes, and the requests and the status are noted only after the
 report has been written out, while the wait still holds its lock.
 
+A worker may live on another machine, in the herdr of a host that SSH reaches (``--remote-host``).  The wait still
+runs here and asks the host at every check: a connection that breaks costs one check and not the report, and what
+was reported is noted in one place.  A host that does not answer for a while ends the wait with a reason of its
+own, because its workers are not gone.  Pane IDs of two herdr servers can be the same, so the lock and the notes are
+kept by host, and with ``--send-file`` a status file that cannot be read stops the message: a caller who forgot the
+host names a file that is not here.
+
 Without ``--send-file`` it sends nothing to the worker.  With it, this wait takes the
 place of one that runs: that one may already have seen the worker idle, and would
 report the turn before the message as the answer.  A wait that is asked to leave
@@ -65,13 +72,16 @@ while it sends finishes sending first, and its result says whether the message w
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import difflib
 import fcntl
 import hashlib
 import json
 import os
 import re
+import shlex
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -93,6 +103,10 @@ REASONS = {
         "idle with background jobs, and the first line of its status asks for the caller (request); "
         "reported once for each such line"
     ),
+    "unreachable": (
+        "the --remote-host does not answer: it has stopped, or the network is down; the worker is not gone, "
+        "but nothing is known about it, and with a message nothing was sent unless sent says so"
+    ),
     "already_waiting": "another wait for this worker still runs and will report (other_wait); this one did not wait, and sent nothing",
     "takeover_failed": (
         "the wait that runs was asked to leave and did not in time, but may leave yet; this one sent nothing and "
@@ -105,6 +119,7 @@ SEND_ERRORS = {
     "agent_blocked": "a dialog is open in the pane and nothing was typed: answer the dialog, then send again",
     "agent_prompt_stalled": "the message was typed but no turn started: look at the screen before sending again",
     "timeout": "no turn was seen within the time allowed: look at the screen before sending again",
+    "host_unreachable": "the connection broke while the message was sent, so it may have arrived: look at the screen before sending again",
 }
 # Claude Code's message.  It wraps the message itself in a narrow pane, so the rows are joined before the search.
 CONTEXT_START = re.compile(r"^\s*(?:⎿\s*)?Context limit\b")
@@ -115,6 +130,11 @@ LOCK_DIR = Path.home() / ".local/state/agents/wait_worker"
 REPLACE_SECONDS = 45  # longer than a wait that is asked to leave may take to finish sending its message
 RECORD_SECONDS = 1
 SEND_WAIT_MILLISECONDS = 10000
+SSH = ("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10")
+SSH_FAILED = 255  # ssh's own exit status; any other is that of the command on the host
+SSH_SECONDS = 40  # longer than connecting and sending a message take together
+POLL_SECONDS, REMOTE_POLL_SECONDS = 15, 30
+REPORT_TRIES, REPORT_RETRY_SECONDS = 3, 10
 SCREEN_LINES = 15
 SCREEN_REASONS = ("blocked", "context_full", "send_failed")
 MISSING_CHECKS = 3
@@ -138,21 +158,103 @@ ENTRY_START = re.compile(r"^\s*(?:[-*+]\s|\d+[.)]\s|\||#)")
 GONE_CHARACTERS = 160
 UNDER = "[under] "
 Entry = tuple[tuple[str, ...], str]  # what an entry of a status stands under, the nearest last, and its text
+# An item's folder on a host, as remote_worktree makes it.
+ITEM_FOLDER = re.compile(r"(.*?/worktrees/[^/]+)/")
+# Runs on the host with its own python3.  The age is by the host's clock.
+READ_FILE = r"""
+import json, os, sys, time
+path = os.path.realpath(os.path.expanduser(sys.argv[1]))
+try:
+    with open(path, encoding="utf-8") as file:
+        print(json.dumps({"path": path, "age": time.time() - os.stat(path).st_mtime, "text": file.read()}))
+except (OSError, UnicodeDecodeError) as exc:
+    print(json.dumps({"path": path, "error": str(exc)}))
+"""
 
 
-def list_agents(binary: str) -> list[dict[str, Any]]:
-    return handoff_launcher._herdr_result([binary, "agent", "list"])["agents"]  # noqa: SLF001
+class HostUnreachable(handoff_launcher.AdapterError):
+    """The remote host did not answer; that says nothing about the worker."""
 
 
-def read_screen(binary: str, pane_id: str, source: str = "visible") -> list[str]:
+@dataclasses.dataclass(frozen=True)
+class Machine:
+    """The machine whose herdr has the worker: this one, or a host that SSH reaches."""
+
+    binary: str = handoff_launcher.HERDR_DEFAULT
+    host: str | None = None
+
+    def run(self, argv: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+        if self.host is None:
+            return handoff_launcher._run(argv, check=check)  # noqa: SLF001
+        try:
+            result = subprocess.run(
+                [*SSH, self.host, shlex.join(argv)], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                env=handoff_launcher._process_env(), timeout=SSH_SECONDS,  # noqa: SLF001
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise HostUnreachable(f"{self.host} does not answer: {exc}") from exc
+        if result.returncode == SSH_FAILED:
+            raise HostUnreachable(f"{self.host} does not answer: {result.stderr.strip()}")
+        if check and result.returncode != 0:
+            raise handoff_launcher.AdapterError(
+                f"{' '.join(argv[:2])} failed on {self.host} ({result.returncode}): {result.stderr.strip()}",
+            )
+        return result
+
+    def herdr(self, *arguments: str) -> dict[str, Any]:
+        """Run a herdr command and return its result."""
+        return handoff_launcher._herdr_result([self.binary, *arguments], run=self.run)  # noqa: SLF001
+
+
+class HostFile:
+    """A status file on a remote host.  It is read like a Path; its real path and its age are known after that."""
+
+    def __init__(self, machine: Machine, path: str) -> None:
+        self.machine, self.path, self.age = machine, path, 0.0
+
+    def __str__(self) -> str:
+        return f"{self.machine.host}:{self.path}"
+
+    def read_text(self, encoding: str = "utf-8") -> str:
+        result = self.machine.run(["python3", "-c", READ_FILE, self.path], check=False)
+        try:
+            read = json.loads(result.stdout)
+        except ValueError as exc:
+            raise OSError((result.stderr or result.stdout).strip() or "python3 on the host printed nothing") from exc
+        if "error" in read:
+            home = f"{Path.home()}/"
+            hint = f"; {home} is this machine's home: quote a path that begins with ~/" if self.path.startswith(home) else ""
+            raise OSError(read["error"] + hint)
+        self.path, self.age = read["path"], read["age"]
+        return read["text"]
+
+
+StatusFile = Path | HostFile
+
+
+def _age(status_file: StatusFile) -> float:
+    return status_file.age if isinstance(status_file, HostFile) else time.time() - status_file.stat().st_mtime
+
+
+def _note_path(kind: str, status_file: StatusFile) -> Path:
+    """Return where a note about this status file is kept; the name has the host of a remote one."""
+    name = str(status_file if isinstance(status_file, HostFile) else status_file.resolve())
+    return LOCK_DIR / f"{kind}-{hashlib.sha256(name.encode()).hexdigest()[:16]}.json"
+
+
+def list_agents(machine: Machine) -> list[dict[str, Any]]:
+    """Return the agents of that machine's herdr; those of a remote host say which host it is."""
+    agents = machine.herdr("agent", "list")["agents"]
+    return [{**agent, "host": machine.host} for agent in agents] if machine.host else agents
+
+
+def read_screen(machine: Machine, pane_id: str, source: str = "visible") -> list[str]:
     """Return the pane's non-empty lines, or [] if it cannot be read.
 
     ``visible`` is what the pane shows now, wrapped at its width.  ``recent-unwrapped``
     joins wrapped lines again, which a search for a message needs in a narrow pane.
     """
-    result = handoff_launcher._run(  # noqa: SLF001
-        [binary, "agent", "read", pane_id, "--source", source], check=False,
-    )
+    result = machine.run([machine.binary, "agent", "read", pane_id, "--source", source], check=False)
     if result.returncode != 0:
         return []
     return [line.rstrip() for line in result.stdout.splitlines() if line.strip()]
@@ -211,9 +313,10 @@ def take_lock(
     the record of the wait that holds the lock ({} if it has not written one in time).
     With ``replace`` that wait is asked to leave first; if it has not left in time, its
     record says ``asked_to_leave``, because it may leave after the caller has given up.
-    The lock is on the terminal, which a worker keeps when its pane moves.
+    The lock is on the terminal, which a worker keeps when its pane moves, and on its host.
     """
-    key = re.sub(r"[^\w.-]", "_", worker.get("terminal_id") or worker["pane_id"])
+    terminal = worker.get("terminal_id") or worker["pane_id"]
+    key = re.sub(r"[^\w.-]", "_", f"{worker['host']}-{terminal}" if worker.get("host") else terminal)
     LOCK_DIR.mkdir(parents=True, exist_ok=True)
     record_path = LOCK_DIR / f"{key}.json"
     lock = open(LOCK_DIR / f"{key}.lock", "a", encoding="utf-8")  # noqa: SIM115
@@ -243,16 +346,19 @@ def take_lock(
     return lock, None
 
 
-def send_message(binary: str, pane_id: str, text: str) -> str | None:
+def send_message(machine: Machine, pane_id: str, text: str) -> str | None:
     """Send a message to the worker and wait until it works on it; return herdr's error code if it does not.
 
     A worker that is working already takes the message after its current turn.
     """
-    result = handoff_launcher._run(  # noqa: SLF001
-        [binary, "agent", "prompt", pane_id, text, "--wait", "--until", "working",
-         "--timeout", str(SEND_WAIT_MILLISECONDS)],
-        check=False,
-    )
+    try:
+        result = machine.run(
+            [machine.binary, "agent", "prompt", pane_id, text, "--wait", "--until", "working",
+             "--timeout", str(SEND_WAIT_MILLISECONDS)],
+            check=False,
+        )
+    except HostUnreachable:
+        return "host_unreachable"
     if result.returncode == 0:
         return None
     for output in (result.stderr, result.stdout):
@@ -272,8 +378,8 @@ def _seconds(elapsed: str) -> int:
     return int(days or 0) * 86400 + total
 
 
-def list_processes() -> dict[int, dict[str, Any]]:
-    result = handoff_launcher._run(["ps", "-Ao", "pid=,ppid=,pgid=,etime=,command="])  # noqa: SLF001
+def list_processes(machine: Machine) -> dict[int, dict[str, Any]]:
+    result = machine.run(["ps", "-Ao", "pid=,ppid=,pgid=,etime=,command="])
     processes = {}
     for line in result.stdout.splitlines():
         fields = line.split(None, 4)
@@ -285,8 +391,8 @@ def list_processes() -> dict[int, dict[str, Any]]:
     return processes
 
 
-def agent_pid(binary: str, pane_id: str) -> int:
-    info = handoff_launcher._herdr_result([binary, "pane", "process-info", "--pane", pane_id])  # noqa: SLF001
+def agent_pid(machine: Machine, pane_id: str) -> int:
+    info = machine.herdr("pane", "process-info", "--pane", pane_id)
     return info["process_info"]["foreground_process_group_id"]
 
 
@@ -327,9 +433,11 @@ def reviewers_of(agent: dict[str, Any], agents: list[dict[str, Any]]) -> list[di
     an agent that shares a tab with a Claude is that session's reviewer.
     """
     claude_tabs = {a.get("tab_id") for a in agents if a.get("agent") == "claude"}
+    # The caller's own pane is no reviewer.  On another host the same ID is another agent's.
+    caller = None if agent.get("host") else os.environ.get("HERDR_PANE_ID")
     return [
         other for other in agents
-        if other["pane_id"] not in (agent["pane_id"], os.environ.get("HERDR_PANE_ID"))
+        if other["pane_id"] not in (agent["pane_id"], caller)
         and (
             other.get("tab_id") == agent.get("tab_id")
             or (other.get("cwd") == agent.get("cwd") and other.get("tab_id") not in claude_tabs)
@@ -337,9 +445,9 @@ def reviewers_of(agent: dict[str, Any], agents: list[dict[str, Any]]) -> list[di
     ]
 
 
-def waits_for(agent: dict[str, Any], binary: str) -> str | None:
+def waits_for(agent: dict[str, Any], machine: Machine) -> str | None:
     """Say what an idle worker is waiting for, or None if it has stopped."""
-    jobs = background_jobs(agent_pid(binary, agent["pane_id"]), list_processes())
+    jobs = background_jobs(agent_pid(machine, agent["pane_id"]), list_processes(machine))
     if not jobs:
         return None
     return f"{len(jobs)} background job(s), the oldest for {max(job['age'] for job in jobs) // 60} minutes"
@@ -386,7 +494,7 @@ def _section_end(lines: list[str]) -> int:
     return heading_in_block if heading_in_block is not None else len(lines)
 
 
-def read_status(path: Path) -> tuple[str | None, str | None]:
+def read_status(path: StatusFile) -> tuple[str | None, str | None]:
     """Return the file's ``## Status`` section, whole, and, if there is none, the reason.
 
     It is not cut: what a report shows is noted as reported, so all of it must be shown.
@@ -482,11 +590,11 @@ def compare_entries(before: list[Entry], now: list[Entry]) -> tuple[list[Entry],
     return new, gone
 
 
-def _status_path(status_file: Path) -> Path:
-    return LOCK_DIR / f"status-{hashlib.sha256(str(status_file.resolve()).encode()).hexdigest()[:16]}.json"
+def _status_path(status_file: StatusFile) -> Path:
+    return _note_path("status", status_file)
 
 
-def reported_status(status_file: Path) -> dict[str, Any] | None:
+def reported_status(status_file: StatusFile) -> dict[str, Any] | None:
     """Return when the status of this file was last reported, and its entries then."""
     try:
         kept = json.loads(_status_path(status_file).read_text(encoding="utf-8"))
@@ -500,7 +608,7 @@ def reported_status(status_file: Path) -> dict[str, Any] | None:
     return None
 
 
-def remember_status(status_file: Path, section: str) -> None:
+def remember_status(status_file: StatusFile, section: str) -> None:
     """Note the status that was reported.
 
     If the note cannot be written, the older note goes: the next report then has the status whole.
@@ -526,7 +634,7 @@ def remember_status(status_file: Path, section: str) -> None:
             )
 
 
-def status_changes(status_file: Path, section: str) -> dict[str, Any] | None:
+def status_changes(status_file: StatusFile, section: str) -> dict[str, Any] | None:
     """Compare the status section with the one last reported; None if none was reported yet."""
     before = reported_status(status_file)
     if before is None:
@@ -540,11 +648,11 @@ def status_changes(status_file: Path, section: str) -> dict[str, Any] | None:
     }
 
 
-def _requests_path(status_file: Path) -> Path:
-    return LOCK_DIR / f"requests-{hashlib.sha256(str(status_file.resolve()).encode()).hexdigest()[:16]}.json"
+def _requests_path(status_file: StatusFile) -> Path:
+    return _note_path("requests", status_file)
 
 
-def reported_requests(status_file: Path) -> list[str]:
+def reported_requests(status_file: StatusFile) -> list[str]:
     """Return the request lines of this status file that a wait has reported."""
     try:
         kept = json.loads(_requests_path(status_file).read_text(encoding="utf-8"))
@@ -553,7 +661,7 @@ def reported_requests(status_file: Path) -> list[str]:
     return [line for line in kept if isinstance(line, str)] if isinstance(kept, list) else []
 
 
-def remember_request(status_file: Path, line: str) -> None:
+def remember_request(status_file: StatusFile, line: str) -> None:
     """Note that this request line was reported.  A note that cannot be written costs one more report."""
     kept = [other for other in reported_requests(status_file) if other != line]
     try:
@@ -563,7 +671,7 @@ def remember_request(status_file: Path, line: str) -> None:
         pass
 
 
-def note_requests(result: dict[str, Any], status_file: Path | None) -> None:
+def note_requests(result: dict[str, Any], status_file: StatusFile | None) -> None:
     """Note the requests that this result shows its caller, if its reason has the caller act on the status.
 
     They are taken from the result itself, the line that ended the wait and the status as it is printed, not
@@ -577,7 +685,7 @@ def note_requests(result: dict[str, Any], status_file: Path | None) -> None:
         remember_request(status_file, request)
 
 
-def note_status(result: dict[str, Any], status_file: Path | None, section: str | None) -> None:
+def note_status(result: dict[str, Any], status_file: StatusFile | None, section: str | None) -> None:
     """Note the status section that this result shows its caller, as the one that the next report compares with.
 
     Under the conditions of ``note_requests``, and with the section as it was read for the result.
@@ -588,21 +696,40 @@ def note_status(result: dict[str, Any], status_file: Path | None, section: str |
 
 def no_agent(handle: str, agents: list[dict[str, Any]]) -> handoff.HandoffError:
     live = ", ".join(f"{a['pane_id']} ({a.get('terminal_title_stripped') or a.get('agent')})" for a in agents)
-    return handoff.HandoffError(f"no agent in {handle}; live agents: {live or 'none'}", 2)
+    host = next((f" on {a['host']}" for a in agents if a.get("host")), "")
+    return handoff.HandoffError(f"no agent in {handle}{host}; live agents: {live or 'none'}", 2)
+
+
+def check_same_item(worker: dict[str, Any], status_file: HostFile) -> None:
+    """Refuse a worker on a host whose folder is not in the item's folder that has the status file.
+
+    A host that has started again may have given the pane ID to another agent.
+    """
+    item = ITEM_FOLDER.match(status_file.path)
+    folder = worker.get("cwd") or ""
+    if item and not f"{folder}/".startswith(f"{item[1]}/"):
+        raise handoff.HandoffError(
+            f"the agent in {worker['pane_id']} on {worker['host']} works in {folder or 'an unknown folder'}, and the status "
+            f"file is in {item[1]}: is it the item's worker? Nothing was sent; `ssh {worker['host']} herdr agent list` has the agents", 2,
+        )
 
 
 def describe(worker: dict[str, Any], reason: str) -> dict[str, Any]:
+    """Begin a result.  A worker on a host has its host and its session, by which it is found again after a restart."""
+    remote = {
+        "host": worker["host"], "session": (worker.get("agent_session") or {}).get("value"),
+    } if worker.get("host") else {}
     return {
-        "handle": worker["pane_id"], "reason": reason, "meaning": REASONS[reason],
+        "handle": worker["pane_id"], **remote, "reason": reason, "meaning": REASONS[reason],
         "title": worker.get("terminal_title_stripped"),
     }
 
 
 def wait(
-    handle: str, *, binary: str = handoff_launcher.HERDR_DEFAULT, poll_seconds: float = 15,
+    handle: str, *, machine: Machine = Machine(), poll_seconds: float = POLL_SECONDS,
     settle_seconds: float = 45, max_idle_seconds: float = 5400,
-    reviewers_idle_seconds: float = 600, worker: dict[str, Any] | None = None,
-    status_file: Path | None = None,
+    reviewers_idle_seconds: float = 600, unreachable_seconds: float = 300,
+    worker: dict[str, Any] | None = None, status_file: StatusFile | None = None,
     clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Block until the worker stops; return the reason and its last agent record.
@@ -615,7 +742,7 @@ def wait(
     """
     started = clock()
     waiting_for: str | None = None
-    idle_since = stopped_since = reviewers_idle_since = None
+    idle_since = stopped_since = reviewers_idle_since = unreachable_since = None
     reviewers: list[dict[str, Any]] = []
     missing = failed = 0
 
@@ -635,11 +762,26 @@ def wait(
 
     while True:
         try:
-            agents = list_agents(binary)
+            # All that is read from the worker's machine is read here, so that a machine that fails is met in one place.
+            agents = list_agents(machine)
             found = find_agent(agents, handle, worker and worker.get("terminal_id"))
             idle = found is not None and found.get("agent_status") in ("idle", "done")
-            job = waits_for(found, binary) if idle else None
-            failed = 0
+            job = waits_for(found, machine) if idle else None
+            settled = idle and job is None and stopped_since is not None and clock() - stopped_since >= settle_seconds
+            end_of_screen = (
+                read_screen(machine, found["pane_id"], "recent-unwrapped") or read_screen(machine, found["pane_id"])
+            ) if settled else []
+            request = request_in(read_status(status_file)[0]) if job is not None and status_file is not None else None
+            failed, unreachable_since = 0, None
+        except HostUnreachable:
+            if worker is None:
+                raise
+            unreachable_since = clock() if unreachable_since is None else unreachable_since
+            if clock() - unreachable_since >= unreachable_seconds:
+                return outcome("unreachable")
+            stopped_since = None  # nobody saw whether it worked meanwhile
+            sleep(poll_seconds)
+            continue
         except handoff_launcher.AdapterError:
             # A herdr hiccup says nothing about the worker, so keep waiting for a while.
             failed += 1
@@ -664,15 +806,10 @@ def wait(
             if waiting_for is None:
                 # Between a finished job and the turn it starts, a worker looks stopped.
                 stopped_since = now if stopped_since is None else stopped_since
-                if now - stopped_since >= settle_seconds:
-                    end_of_screen = (
-                        read_screen(binary, worker["pane_id"], "recent-unwrapped")
-                        or read_screen(binary, worker["pane_id"])
-                    )
+                if settled:
                     return outcome("context_full" if context_is_full(end_of_screen) else "stopped")
             else:
                 stopped_since = None
-                request = request_in(read_status(status_file)[0]) if status_file is not None else None
                 if request is not None and request not in reported_requests(status_file):
                     return {**outcome("needs_you_now"), "request": request}
                 reviewers = reviewers_of(worker, agents)
@@ -690,7 +827,7 @@ def wait(
 
 
 def report_and_section(
-    result: dict[str, Any], status_file: Path | None, binary: str,
+    result: dict[str, Any], status_file: StatusFile | None, machine: Machine,
 ) -> tuple[dict[str, Any], str | None]:
     """Add the worker's own status, and its screen where the status is not enough; return the whole section too.
 
@@ -704,20 +841,39 @@ def report_and_section(
         if error:
             result["status_error"] = error
         else:
-            result["status_file_age_seconds"] = round(time.time() - status_file.stat().st_mtime)
+            result["status_file_age_seconds"] = round(_age(status_file))
             # The line that ended the wait stays; the file may have changed since.
             result["request"] = result.get("request") or needs_in(section)
             changes = status_changes(status_file, section)
             if changes is not None:
                 result["status_changes"] = changes
     if result["reason"] != "gone" and (section is None or result["reason"] in SCREEN_REASONS):
-        result["screen"] = read_screen(binary, result["handle"])[-SCREEN_LINES:]
+        result["screen"] = read_screen(machine, result["handle"])[-SCREEN_LINES:]
     return result, section
 
 
-def report(result: dict[str, Any], status_file: Path | None, binary: str) -> dict[str, Any]:
+def report(result: dict[str, Any], status_file: StatusFile | None, machine: Machine) -> dict[str, Any]:
     """Add the worker's own status, and its screen where the status is not enough."""
-    return report_and_section(result, status_file, binary)[0]
+    return report_and_section(result, status_file, machine)[0]
+
+
+def report_or_unreachable(
+    result: dict[str, Any], status_file: StatusFile | None, machine: Machine, sleep: Callable[[float], None] = time.sleep,
+) -> tuple[dict[str, Any], str | None]:
+    """Make the report; if the host has dropped since the wait ended, and stays away, say that instead.
+
+    A result without the status that it promises would read as a worker with nothing to say.
+    """
+    for tries_left in reversed(range(REPORT_TRIES)):
+        try:
+            return report_and_section(dict(result), status_file, machine)
+        except HostUnreachable as exc:
+            if not tries_left:
+                gone = {**result, "reason": "unreachable", "meaning": REASONS["unreachable"], "status_error": str(exc)}
+                gone.pop("request", None)
+                return gone, None
+            sleep(REPORT_RETRY_SECONDS)
+    raise AssertionError("unreachable code")
 
 
 def _changes_as_text(changes: dict[str, Any]) -> list[str]:
@@ -759,13 +915,13 @@ def as_text(result: dict[str, Any], *, full_status: bool = False) -> str:
     """
     lines = [
         f"reason: {result['reason']} ({result['meaning']})",
-        f"worker: {result['handle']} {result.get('title') or ''}".rstrip(),
+        f"worker: {result['host'] + ' ' if result.get('host') else ''}{result['handle']} {result.get('title') or ''}".rstrip(),
     ]
     if result.get("status"):
         lines.append(f"request: {result.get('request') or NOT_STATED}")
     elif result.get("request"):
         lines.append(f"request: {result['request']}")
-    for key in ("sent", "queued", "send_error", "waited_seconds", "waiting_for", "status_file_age_seconds", "status_error"):
+    for key in ("session", "sent", "queued", "send_error", "waited_seconds", "waiting_for", "status_file_age_seconds", "status_error"):
         if result.get(key) is not None:
             lines.append(f"{key}: {result[key]}")
     if result.get("reviewers"):
@@ -805,6 +961,9 @@ def build_parser() -> argparse.ArgumentParser:
             + "".join(f"  {name:<21} {meaning}\n" for name, meaning in SEND_ERRORS.items())
             + "\nother fields: handle, title, waited_seconds, waiting_for (if jobs still run),\n"
             "reviewers (reviewers_idle only: handle, agent and status of each);\n"
+            "with --remote-host: host, and session, the ID of the agent's session, which finds the worker again after the\n"
+            "host has started anew; keep it. With --send-file the worker's folder must be in the ~/worktrees/<item>/ that has\n"
+            "the status file, if that has one, or nothing is sent (exit status 2);\n"
             "other_wait (already_waiting and takeover_failed: pid, since, handle and options of the wait that runs);\n"
             "with --send-file: sent (also with replaced and gone); send_error with send_failed; queued if the worker was in a turn when the\n"
             "message was sent: the message then waits behind that turn, herdr cannot tell when its own turn\n"
@@ -824,24 +983,39 @@ def build_parser() -> argparse.ArgumentParser:
             "caller does not act on the status, so the next report shows the same changes again. Requests and\n"
             "status are noted as reported only after the report was written to standard output;\n"
             f"screen (last {SCREEN_LINES} lines) if {', '.join(SCREEN_REASONS)}, or if there is no status.\n"
-            "\nexit status: 0 for every reason, 2 for a wrong handle or argument, 6 if herdr fails.\n"
+            "\nexit status: 0 for every reason, 2 for a wrong handle or argument, 6 if herdr fails\n"
+            "(a --remote-host that does not answer is a reason, not a failure).\n"
             "\nexamples:\n"
             "  wait_worker.sh w5:p9 --status-file ~/worktrees/item/docs/log.md --text\n"
             "  wait_worker.sh w5:p9 --status-file ~/worktrees/item/docs/log.md --text --send-file - <<'EOF'\n"
             "  Item 2 is merged. Bring your branch up to main and go on.\n"
             "  EOF\n"
+            "  wait_worker.sh w5:p9 --remote-host oci-box --status-file '~/worktrees/item/repo/docs/log.md' --text\n"
         ),
     )
     parser.add_argument("handle", help="the worker's pane ID (as spawn_worker.sh prints it) or agent name")
     parser.add_argument(
-        "--status-file", type=Path, default=None,
+        "--remote-host", default=None, metavar="HOST",
+        help=(
+            "SSH host or alias whose herdr has the worker (as with spawn_worker.sh); handle and --status-file are then "
+            "that machine's. It is asked at every check and never started or kept awake"
+        ),
+    )
+    parser.add_argument(
+        "--unreachable-minutes", type=_positive, default=5,
+        help="with --remote-host: return unreachable when the host has not answered for this long (default: 5)",
+    )
+    parser.add_argument(
+        "--status-file", default=None,
         help=(
             "file with a '## Status' section kept by the worker; it is printed whole, "
             "and from the second report on only what changed (see status_changes below). "
             f"The worker says what it needs in the section's first line: '{REQUEST_MARK}: nothing', or "
             f"'{REQUEST_MARK} (n): <what>', n a number that goes up with each new request; it is printed as request. "
             f"While the worker is idle with a job, a first line '{REQUEST_MARK} (n)' ends the wait with "
-            f"needs_you_now, once for each such line ('{REQUEST_MARK} YOU NOW (n)', the older form, is read the same)"
+            f"needs_you_now, once for each such line ('{REQUEST_MARK} YOU NOW (n)', the older form, is read the same). "
+            "With --remote-host an absolute path there, or a quoted one that begins with ~/. With --send-file it must be "
+            "readable, or nothing is sent"
         ),
     )
     parser.add_argument(
@@ -859,7 +1033,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--settle-seconds", type=_positive, default=45,
         help="how long it must look stopped before that counts (default: 45)",
     )
-    parser.add_argument("--poll-seconds", type=_positive, default=15, help="time between checks (default: 15)")
+    parser.add_argument(
+        "--poll-seconds", type=_positive, default=None,
+        help=f"time between checks (default: {POLL_SECONDS}, with --remote-host {REMOTE_POLL_SECONDS})",
+    )
     parser.add_argument(
         "--send-file", default=None, metavar="FILE",
         help=(
@@ -900,12 +1077,18 @@ def read_message(source: str) -> str:
 def main(argv: list[str] | None = None) -> int:
     options = sys.argv[1:] if argv is None else argv
     args = build_parser().parse_args(argv)
-    binary = args.herdr_binary
-    status_file = args.status_file.expanduser() if args.status_file else None
+    machine = Machine(args.herdr_binary, args.remote_host)
+    status_file: StatusFile | None = None
+    if args.status_file:
+        status_file = HostFile(machine, args.status_file) if machine.host else Path(args.status_file).expanduser()
+    poll_seconds = args.poll_seconds or (REMOTE_POLL_SECONDS if machine.host else POLL_SECONDS)
 
     def finish(result: dict[str, Any], *, with_report: bool = True) -> int:
         if with_report:
-            result = report(result, status_file, binary)
+            try:
+                result = report(result, status_file, machine)
+            except HostUnreachable as exc:
+                result = {**result, "status_error": str(exc)}
         print(as_text(result, full_status=args.full_status) if args.text else json.dumps(result, ensure_ascii=False))
         sys.stdout.flush()  # so that a report that cannot be written fails here, before anything is noted
         return 0
@@ -922,11 +1105,24 @@ def main(argv: list[str] | None = None) -> int:
     worker = None
     sent: dict[str, Any] = {}
     try:
+        if machine.host:
+            handoff_launcher._remote_host(machine.host)  # noqa: SLF001
         message = read_message(args.send_file) if args.send_file else None
-        agents = list_agents(binary)
+        if message is not None and status_file is not None:
+            # Before the lock, so that a refusal does not end a wait that runs.
+            try:
+                status_file.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise handoff.HandoffError(
+                    f"nothing was sent, because the status file {status_file} cannot be read: {exc}. If the worker is on another "
+                    "machine, name it with --remote-host; if it has no status file yet, leave --status-file out", 2,
+                ) from exc
+        agents = list_agents(machine)
         worker = find_agent(agents, args.handle, None)
         if worker is None:
             raise no_agent(args.handle, agents)
+        if message is not None and isinstance(status_file, HostFile):
+            check_same_item(worker, status_file)
         # A wait that runs may have seen the worker idle already, so a message is sent only by the wait that goes on.
         lock, other = take_lock(worker, options, replace=args.replace or message is not None)
         if lock is None:
@@ -939,10 +1135,10 @@ def main(argv: list[str] | None = None) -> int:
             if message is not None:
                 # Taking the lock took time.  The pane ID from before may name another agent by now, so the
                 # message goes only to the terminal that was found, where it is now.
-                now = find_agent(list_agents(binary), args.handle, worker.get("terminal_id"))
+                now = find_agent(list_agents(machine), args.handle, worker.get("terminal_id"))
                 if now is None:
                     return finish({**describe(worker, "gone"), "sent": False}, with_report=False)
-                error = send_message(binary, now["pane_id"], message)
+                error = send_message(machine, now["pane_id"], message)
                 if error:
                     return finish({**describe(now, "send_failed"), "sent": False, "send_error": error})
                 sent = {"sent": True, **({"queued": True} if now.get("agent_status") == "working" else {})}
@@ -950,20 +1146,26 @@ def main(argv: list[str] | None = None) -> int:
             if leaving["asked"]:
                 raise Replaced
             result = wait(
-                args.handle, binary=binary, poll_seconds=args.poll_seconds,
+                args.handle, machine=machine, poll_seconds=poll_seconds,
                 settle_seconds=args.settle_seconds, max_idle_seconds=args.max_idle_minutes * 60,
-                reviewers_idle_seconds=args.reviewers_idle_minutes * 60, worker=worker,
-                status_file=status_file,
+                reviewers_idle_seconds=args.reviewers_idle_minutes * 60,
+                unreachable_seconds=args.unreachable_minutes * 60, worker=worker, status_file=status_file,
             )
             # From here on this wait reports what it saw; a wait that replaces it gets the lock when it ends.
             signal.signal(signal.SIGUSR1, signal.SIG_IGN)
             # So the report is made and written out, and its requests and its status are noted, before the lock
             # goes to the next wait.  A report that cannot be written notes nothing: the next wait shows it again.
-            result, section = report_and_section({**result, **sent}, status_file, binary)
+            result, section = {**result, **sent}, None
+            if result["reason"] != "unreachable":
+                result, section = report_or_unreachable(result, status_file, machine)
             finish(result, with_report=False)
             note_requests(result, status_file)
             note_status(result, status_file, section)
         return 0
+    except HostUnreachable as exc:
+        found = worker or {"pane_id": args.handle, "host": machine.host}
+        asked = {"sent": False} if args.send_file and not sent else sent
+        return finish({**describe(found, "unreachable"), **asked, "status_error": str(exc)}, with_report=False)
     except Replaced:
         return finish({**describe(worker, "replaced"), **sent}, with_report=False) if worker else 0
     except handoff.HandoffError as exc:

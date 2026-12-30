@@ -26,14 +26,14 @@ class World:
     def __init__(self, monkeypatch):
         self.checks, self.jobs, self.screen, self.now = [], [None], [], 0.0
         monkeypatch.setattr(wait_worker, "list_agents", self.list_agents)
-        monkeypatch.setattr(wait_worker, "waits_for", lambda agent, binary: self.next(self.jobs))
-        monkeypatch.setattr(wait_worker, "read_screen", lambda binary, pane, source="visible": self.screen)
+        monkeypatch.setattr(wait_worker, "waits_for", lambda agent, machine: self.next(self.jobs))
+        monkeypatch.setattr(wait_worker, "read_screen", lambda machine, pane, source="visible": self.screen)
 
     @staticmethod
     def next(values):
         return values.pop(0) if len(values) > 1 else values[0]
 
-    def list_agents(self, binary):
+    def list_agents(self, machine):
         current = self.next(self.checks)
         if isinstance(current, Exception):
             raise current
@@ -193,7 +193,7 @@ def test_jobs_are_told_from_helpers(monkeypatch, name, jobs, expected):
         return type("Completed", (), {"stdout": stdout, "returncode": 0})()
 
     monkeypatch.setattr(handoff_launcher, "_run", run)
-    assert wait_worker.waits_for(agent(kind=name), "herdr") == expected
+    assert wait_worker.waits_for(agent(kind=name), wait_worker.Machine()) == expected
 
 
 def test_elapsed_time():
@@ -232,7 +232,7 @@ def test_missing_status_says_why_and_shows_the_screen(world, tmp_path, content, 
     if content is not None:
         log.write_text(content)
     world.screen = [f"line {n}" for n in range(40)]
-    result = wait_worker.report({"reason": "stopped", "handle": "w1:p1"}, log, "herdr")
+    result = wait_worker.report({"reason": "stopped", "handle": "w1:p1"}, log, wait_worker.Machine())
     assert result["status"] is None and error in result["status_error"]
     assert result["screen"][-1] == "line 39" and len(result["screen"]) == wait_worker.SCREEN_LINES
 
@@ -241,9 +241,9 @@ def test_screen_only_where_the_status_is_not_enough(world, tmp_path):
     log = tmp_path / "log.md"
     log.write_text("## Status\n\ndone\n")
     world.screen = ["dialog"]
-    assert "screen" not in wait_worker.report({"reason": "stopped", "handle": "w1:p1"}, log, "herdr")
-    assert wait_worker.report({"reason": "blocked", "handle": "w1:p1"}, log, "herdr")["screen"] == ["dialog"]
-    assert "screen" not in wait_worker.report({"reason": "gone", "handle": "w1:p1"}, None, "herdr")
+    assert "screen" not in wait_worker.report({"reason": "stopped", "handle": "w1:p1"}, log, wait_worker.Machine())
+    assert wait_worker.report({"reason": "blocked", "handle": "w1:p1"}, log, wait_worker.Machine())["screen"] == ["dialog"]
+    assert "screen" not in wait_worker.report({"reason": "gone", "handle": "w1:p1"}, None, wait_worker.Machine())
 
 
 def test_main_prints_one_json_object(world, capsys):
@@ -272,7 +272,7 @@ def test_a_full_context_is_not_an_ordinary_stop(world, tmp_path, screen):
     log.write_text("## Status\n\nround 4 in progress\n")
     world.checks = [[agent(status="done")]]
     world.screen = screen
-    result = wait_worker.report(world.wait(), log, "herdr")
+    result = wait_worker.report(world.wait(), log, wait_worker.Machine())
     assert (result["reason"], result["waited_seconds"]) == ("context_full", 45)
     assert result["screen"] == screen[-wait_worker.SCREEN_LINES:]  # the status is older than the stop
 
@@ -292,7 +292,7 @@ def test_an_old_or_quoted_message_is_an_ordinary_stop(world, screen):
 
 def test_the_visible_screen_is_read_when_the_unwrapped_one_is_empty(world, monkeypatch):
     screens = {"recent-unwrapped": [], "visible": NARROW}
-    monkeypatch.setattr(wait_worker, "read_screen", lambda binary, pane, source="visible": screens[source])
+    monkeypatch.setattr(wait_worker, "read_screen", lambda machine, pane, source="visible": screens[source])
     world.checks = [[agent(status="done")]]
     assert world.wait()["reason"] == "context_full"
 
@@ -426,13 +426,13 @@ def test_send_message(monkeypatch, returncode, stdout, stderr, expected):
         return type("Completed", (), {"stdout": stdout, "stderr": stderr, "returncode": returncode})()
 
     monkeypatch.setattr(handoff_launcher, "_run", run)
-    assert wait_worker.send_message("herdr", "w1:p1", "go on") == expected
+    assert wait_worker.send_message(wait_worker.Machine(), "w1:p1", "go on") == expected
     assert calls == [["herdr", "agent", "prompt", "w1:p1", "go on", "--wait", "--until", "working", "--timeout", "10000"]]
 
 
 def test_main_sends_then_waits(world, capsys, monkeypatch, tmp_path):
     sent = []
-    monkeypatch.setattr(wait_worker, "send_message", lambda binary, pane, text: sent.append((pane, text)))
+    monkeypatch.setattr(wait_worker, "send_message", lambda machine, pane, text: sent.append((pane, text)))
     message = tmp_path / "message.md"
     message.write_text("- Item 2 is merged.\nGo on with `main`.\n")
     world.checks = [[agent()], [agent()], [agent(status="blocked")]]
@@ -458,7 +458,7 @@ def test_the_wait_that_sends_is_the_wait_that_goes_on(world, capsys, monkeypatch
         return take_lock(worker, options, replace=replace)
 
     monkeypatch.setattr(wait_worker, "take_lock", lock)
-    monkeypatch.setattr(wait_worker, "send_message", lambda binary, pane, text: steps.append("send"))
+    monkeypatch.setattr(wait_worker, "send_message", lambda machine, pane, text: steps.append("send"))
     monkeypatch.setattr(wait_worker, "wait", lambda *args, **options: steps.append("wait") or {
         **wait_worker.describe(agent(), "stopped"), "waiting_for": None, "waited_seconds": 60,
     })
@@ -487,7 +487,7 @@ def test_the_wait_that_sends_is_the_wait_that_goes_on(world, capsys, monkeypatch
 
 
 def test_a_message_that_starts_no_turn_ends_without_a_wait(world, capsys, monkeypatch, tmp_path):
-    monkeypatch.setattr(wait_worker, "send_message", lambda binary, pane, text: "agent_prompt_stalled")
+    monkeypatch.setattr(wait_worker, "send_message", lambda machine, pane, text: "agent_prompt_stalled")
     monkeypatch.setattr(wait_worker, "wait", lambda *args, **options: pytest.fail("it waited"))
     message = tmp_path / "message.md"
     message.write_text("go on\n")
