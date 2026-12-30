@@ -1,0 +1,274 @@
+"""Record what a roadmap item made for its work, and delete it by one command when the item is closed.
+
+A worker makes more than commits: a worktree, a scratch folder, trial copies of data, backups.  Left behind, they
+pile up.  The orchestrator records each of these for the item when it is made, and ``clean`` deletes what is
+recorded when the item is closed, on this machine or on the host where the item's worker ran.
+
+Only what a record names is ever deleted, and never what something still needs: a backup, a path marked with
+``keep``, work that is not committed or not merged, a path that a process uses or that another item has recorded.
+What stays is listed with its size and the reason.  ``item_cleanup_host`` has those rules and all of the looking and
+deleting; it uses only the standard library, and for another host its source is sent there through SSH, so that the
+host's own copy of this repository does not matter.
+
+A checkout on a host (``remote_worktree.sh create``) is removed by that module's own code, which checks it against
+this machine's ``main``; the cleanup hands it its judgment, and the host looks once more in the run that deletes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from agents.orchestration import handoff
+from agents.orchestration import handoff_launcher
+from agents.orchestration import item_cleanup_host
+from agents.orchestration import remote_worktree
+
+
+KIND_HELP = {
+    "worktree": "a git worktree of this machine, with --repo (its repository) and --branch; removed with git, never by force",
+    "checkout": "the item's repository of its own on a host (remote_worktree.sh create), with --repo and --branch",
+    "scratch": "a folder of files that only the work needed: prompts, scripts, results",
+    "trial-data": "a copy of data that was made to try something on",
+    "backup": "a backup of live data. Never deleted: the user's. It lies beside the data, not in a folder that is emptied",
+}
+
+
+def refuse(message: str) -> handoff.HandoffError:
+    return handoff.HandoffError(message, 2)
+
+
+def on_machine(host: str | None, action: str, **arguments: Any) -> dict[str, Any]:
+    """Run one action of the host part, here or on a host, and return its result."""
+    if host is None:
+        try:
+            return item_cleanup_host.ACTIONS[action](**arguments)
+        except item_cleanup_host.Refused as exc:
+            raise refuse(str(exc)) from exc
+        except (item_cleanup_host.Unknown, OSError) as exc:
+            raise handoff.HandoffError(f"stopped, and nothing more was deleted: {exc}", 6) from exc
+    source = Path(item_cleanup_host.__file__).read_text(encoding="utf-8") + "\nmain()\n"
+    request = json.dumps({"action": action, "arguments": arguments})
+    try:
+        out = remote_worktree._on_host(host, ["python3", "-c", source, request], timeout=remote_worktree.TRANSFER_SECONDS)  # noqa: SLF001
+        result = json.loads(out)
+    except handoff_launcher.AdapterError as exc:
+        raise handoff.HandoffError(f"{exc}. Nothing is known of what was deleted on {host}: run list there", 6) from exc
+    except ValueError as exc:
+        raise handoff.HandoffError(f"{host} answered something that is no result: {out[:300]!r}", 6) from exc
+    if "refused" in result:
+        raise refuse(f"on {host}: {result['refused']}")
+    if "unknown" in result:
+        raise handoff.HandoffError(f"stopped on {host}, and nothing more was deleted: {result['unknown']}", 6)
+    return result
+
+
+def clean(
+    item: str, *, host: str | None = None, repo: Path | None = None, branch: str | None = None,
+    idle_sessions: list[str] | None = None, helpers: list[str] | None = None, discard_ignored: bool = False,
+    main_branch: str = "main", dry_run: bool = False,
+) -> dict[str, Any]:
+    """Delete what the item has recorded on one machine; a host's checkout goes through ``remote_worktree``."""
+    result = on_machine(
+        host, "clean", item=item, idle_sessions=idle_sessions or [], helpers=helpers or [],
+        discard_ignored=discard_ignored, main_branch=main_branch, dry_run=dry_run,
+    )
+    removed = False
+    for checkout in result.pop("checkouts"):
+        entry = {key: checkout[key] for key in ("path", "kind", "bytes")}
+        its_repo = repo or (Path(checkout["repo"]).expanduser() if checkout.get("repo") else None)
+        its_branch = branch or checkout.get("branch")
+        if host is None:
+            result["kept"].append({**entry, "reason": "a checkout is on a host: clean it from the machine that has its repository, with --remote-host"})
+        elif its_repo is None or not its_repo.is_dir() or not its_branch:
+            result["kept"].append({**entry, "reason": f"this machine's repository of it is not at {its_repo}: give --repo and --branch"})
+        else:
+            try:
+                outcome = remote_worktree.remove(
+                    host, its_repo.resolve(), item, its_branch, main_branch, discard_ignored,
+                    guard=checkout["guard"], dry_run=dry_run,
+                )
+            except handoff.HandoffError as exc:
+                result["kept"].append({**entry, "reason": str(exc)})
+            except handoff_launcher.AdapterError as exc:
+                result["kept"].append({**entry, "reason": f"its removal failed: {exc}"})
+            else:
+                removed = removed or not dry_run
+                result["deleted"].append({**entry, **({"would": "remove checkout"} if dry_run else outcome)})
+    if removed:
+        result.update(on_machine(host, "finish", item=item))
+    result["freed_bytes"] = sum(entry["bytes"] for entry in result["deleted"])
+    return {**({"host": host} if host else {}), **result}
+
+
+def human(size: int) -> str:
+    value = float(size)
+    for unit in ("bytes", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:,.0f} {unit}" if unit in ("bytes", "KB") else f"{value:,.1f} {unit}"
+        value /= 1024
+    return f"{size} bytes"
+
+
+def as_text(action: str, result: dict[str, Any]) -> str:
+    where = f" on {result['host']}" if result.get("host") else ""
+    if action == "record":
+        line = f"{'recorded' if result['changed'] else 'already recorded'}{where}: {result['kind']} {result['recorded']}"
+        return line + (f"\nmisplaced: {result['misplaced']}" if result.get("misplaced") else "")
+    if action == "keep":
+        return f"{'kept no longer' if result.get('no_longer') else 'kept'}{where}: {result['kept']}" + (f" ({result['because']})" if result.get("because") else "")
+    if action == "list":
+        lines = []
+        for item in result["items"]:
+            lines.append(f"item {item['item']}{where}:")
+            lines += [
+                f"  {path['kind']:<10} {path['path']}  {path['state']}" + (f"  {human(path['bytes'])}" if "bytes" in path else "")
+                + (f"  on {path['branch']}" if path.get("branch") else "")
+                for path in item["paths"]
+            ]
+            lines += [f"  kept       {kept['path']}  ({kept['because']})" for kept in item["kept"]]
+        return "\n".join(lines) or f"nothing is recorded{where}"
+    dry = result["dry_run"]
+    lines = [f"{'dry run, nothing is deleted' if dry else 'cleaned'}: item {result['item']}{where}"]
+    lines.append(f"{'would delete' if dry else 'deleted'} {len(result['deleted'])} path(s), {human(result['freed_bytes'])}:")
+    for one in result["deleted"]:
+        more = "; ".join(
+            text for text in (
+                "emptied around what stays" if one.get("emptied") or one.get("would") == "empty" else "",
+                f"branch {one['branch_deleted']} deleted" if isinstance(one.get("branch_deleted"), str) else "its branch deleted" if one.get("branch_deleted") else "",
+                f"its branch stays: {one['branch_kept_because']}" if one.get("branch_kept_because") else "",
+            ) if text
+        )
+        lines.append(f"  {one['kind']:<10} {one['path']}  {human(one['bytes'])}" + (f"  ({more})" if more else ""))
+    lines.append(f"kept {len(result['kept'])} path(s), {human(sum(one['bytes'] for one in result['kept']))}:")
+    for one in result["kept"]:
+        lines.append(f"  {one['kind']:<10} {one['path']}  {human(one['bytes'])}: {one['reason']}")
+        if one.get("branch_deleted"):
+            lines.append(f"             its branch {one['branch_deleted']} is deleted, and its record with it: {one['record_dropped']}")
+    folder = result.get("item_folder") or {}
+    if folder.get("removed"):
+        lines.append(f"the item's folder {folder['path']} is removed")
+    for left in folder.get("not_recorded", []):
+        lines.append(f"not recorded, and so not touched: {left['path']}  {human(left['bytes'])}")
+    for could in result.get("helpers_you_could_name", []):
+        lines.append(
+            f"a process of a named session's own group sits there; if it is that session's helper, name it: "
+            f"--helper {could['helper']}  ({could['command']})"
+        )
+    lines += [f"note: {note}" for note in result.get("notes", [])]
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="item_cleanup.sh",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Record what a roadmap item made for its work, and delete it when the item is closed. An item is named by\n"
+            "its folder below ~/worktrees. Each action prints one JSON object, or plain lines with --text; with\n"
+            "--remote-host it acts on that host, through SSH."
+        ),
+        epilog=(
+            "kinds:\n" + "\n".join(f"  {kind:<11} {text}" for kind, text in KIND_HELP.items())
+            + "\n\nclean deletes only what a record names, and keeps what is protected: a backup; a path marked with keep; a\n"
+            "path that is another object than the one recorded; a path of another item; a path that a process uses; a\n"
+            "worktree with work that is not committed or not merged; a repository inside a deleted folder that holds\n"
+            "work of its own. A folder that contains something protected is emptied around it. What is kept is listed\n"
+            "with its size and the reason. Run it with --dry-run first and read what it says.\n"
+            "\nexit status: 0 with a result, also when paths were kept; 2 for a refusal or a wrong argument, with the\n"
+            "reason on standard error; 6 if a look failed (then nothing more was deleted).\n"
+            "\nexamples:\n"
+            "  item_cleanup.sh record prices ~/worktrees/prices/shop --kind worktree --repo ~/projects/shop --branch roadmap/prices\n"
+            "  item_cleanup.sh record prices ~/worktrees/prices/scratch --kind scratch\n"
+            "  item_cleanup.sh clean prices --idle-session 2bc1c8c5-3e6f-4d32-883e-0b78e4bc3b2a --dry-run --text\n"
+            "  item_cleanup.sh clean prices --remote-host oci-box --repo ~/projects/shop --branch roadmap/prices --text\n"
+        ),
+    )
+    actions = parser.add_subparsers(dest="action", required=True, metavar="{record,keep,list,clean}")
+
+    def action(name: str, text: str, item: bool = True) -> argparse.ArgumentParser:
+        sub = actions.add_parser(name, help=text, description=text, formatter_class=argparse.RawDescriptionHelpFormatter)
+        if item:
+            sub.add_argument("item", help="the item's folder name below ~/worktrees")
+        sub.add_argument("--remote-host", help="SSH host or alias where the item's things are; default: this machine")
+        sub.add_argument("--text", action="store_true", help="print plain lines instead of JSON")
+        return sub
+
+    record = action(
+        "record",
+        "Note that the item made this path. Refused: a path that does not exist or is reached through a link; the home\n"
+        "folder, a project's main checkout or a folder around one; a path inside a .git; a path that another item\n"
+        "has (except a worktree that two items share, each with its branch). The same call again changes nothing.\n"
+        "fields: recorded, kind, changed; misplaced for a backup that lies inside a folder that is emptied",
+    )
+    record.add_argument("path", help="the path, absolute or with ~; on a host, its path there")
+    record.add_argument("--kind", required=True, choices=item_cleanup_host.KINDS, help="what it is; --help of the command lists the kinds")
+    record.add_argument("--repo", help="for a worktree or a checkout: this machine's repository that it belongs to")
+    record.add_argument("--branch", help="for a worktree or a checkout: the item's branch")
+    record.add_argument("--note", help="a word for a later reader, such as what it is a copy of")
+    keep = action(
+        "keep",
+        "Mark a path inside something recorded as still needed; clean leaves it and says why.\nfields: kept, because, changed",
+    )
+    keep.add_argument("path")
+    needed = keep.add_mutually_exclusive_group(required=True)
+    needed.add_argument("--because", help="what still needs it, such as a future item with its number")
+    needed.add_argument("--no-longer", action="store_true", help="take the mark back")
+    listed = action("list", "Print what is recorded, for one item or for all.\nfields: items, each with item, paths (path, kind, state, ...), kept", item=False)
+    listed.add_argument("item", nargs="?", help="one item; default: all")
+    listed.add_argument("--sizes", action="store_true", help="also measure each path (bytes)")
+    cleaned = action(
+        "clean",
+        "Delete what the item has recorded and nothing protects. Run by the orchestrator when it closes the item.\n"
+        "fields: item, dry_run, deleted and kept (each path, kind, bytes; kept also reason), freed_bytes,\n"
+        "item_folder (path, there, removed, not_recorded), helpers_you_could_name, notes, still_recorded",
+    )
+    cleaned.add_argument(
+        "--idle-session", action="append", default=[], metavar="ID",
+        help="the session ID of the item's worker, whose tab stays open: its idle agent and its pane's shell do not count as users of a folder. Repeatable",
+    )
+    cleaned.add_argument(
+        "--helper", action="append", default=[], metavar="PID@START",
+        help="a helper process of such a session (an MCP server), as --dry-run prints it; any other process keeps its folder. Repeatable",
+    )
+    cleaned.add_argument("--dry-run", action="store_true", help="delete nothing; print what a call would delete and keep")
+    cleaned.add_argument("--discard-ignored", action="store_true", help="a worktree or checkout may go with the files that git ignores in it")
+    cleaned.add_argument("--main-branch", default="main", help="the branch that must have every commit (default: main)")
+    cleaned.add_argument("--repo", type=Path, help="with --remote-host: this machine's repository of the item's checkout; default: the one recorded")
+    cleaned.add_argument("--branch", help="with --remote-host: the item's branch; default: the one recorded")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        host = handoff_launcher._remote_host(args.remote_host) if args.remote_host else None  # noqa: SLF001
+        if args.action == "record":
+            path = args.path if host else str(Path(args.path).expanduser())
+            repo = str(Path(args.repo).expanduser()) if args.repo else None
+            result = on_machine(host, "record", item=args.item, path=path, kind=args.kind, repo=repo, branch=args.branch, note=args.note)
+        elif args.action == "keep":
+            path = args.path if host else str(Path(args.path).expanduser())
+            result = on_machine(host, "keep", item=args.item, path=path, because=args.because, no_longer=args.no_longer)
+        elif args.action == "list":
+            result = on_machine(host, "list", item=args.item, sizes=args.sizes)
+        else:
+            result = clean(
+                args.item, host=host, repo=args.repo.expanduser() if args.repo else None, branch=args.branch,
+                idle_sessions=args.idle_session, helpers=args.helper, discard_ignored=args.discard_ignored,
+                main_branch=args.main_branch, dry_run=args.dry_run,
+            )
+        if host and "host" not in result:
+            result = {"host": host, **result}
+    except handoff.HandoffError as exc:
+        print(f"item_cleanup: {exc}", file=sys.stderr)
+        return exc.exit_code
+    print(as_text(args.action, result) if args.text else json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

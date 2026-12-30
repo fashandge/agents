@@ -24,6 +24,9 @@ elif command == ["agent", "get"]:
     print(json.dumps({{"result": {{"agent": json.loads((state / "agents.json").read_text())[0]}}}}))
 elif command == ["agent", "read"]:
     print((state / "screen").read_text())
+elif command == ["pane", "list"]:
+    agents = json.loads((state / "agents.json").read_text())
+    print(json.dumps({{"result": {{"panes": [{{"pane_id": agent["pane_id"]}} for agent in agents]}}}}))
 elif command == ["pane", "process-info"]:
     print(json.dumps({{"result": {{"process_info": {{"foreground_process_group_id": int((state / "pid").read_text())}}}}}}))
 elif command == ["agent", "prompt"]:
@@ -229,9 +232,34 @@ def test_a_short_break_does_not_end_the_wait_and_starts_the_settle_time_again(mo
 
     monkeypatch.setattr(wait_worker, "list_agents", list_agents)
     monkeypatch.setattr(wait_worker, "waits_for", lambda agent, machine: None)
+    monkeypatch.setattr(wait_worker, "agent_pid", lambda machine, pane: 1)
+    monkeypatch.setattr(wait_worker, "process_start", lambda machine, pid: "start")
     monkeypatch.setattr(wait_worker, "read_screen", lambda machine, pane, source="visible": [])
     result = wait_worker.wait("w1:p1", clock=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
     assert (result["reason"], result["waited_seconds"]) == ("stopped", 3 * 15 + 45)
+
+
+def test_a_host_that_restarted_resumes_the_worker_in_a_new_terminal(run, host, tmp_path):
+    """After a restart herdr gives the pane a new terminal and the session a new process; the pane ID may stay."""
+    import threading
+
+    child = subprocess.Popen(["sleep", "30"])
+    try:
+        def restart():
+            time.sleep(2)  # the wait has found the worker and looks at it by then
+            host.down()
+            host.agents(record(cwd=str(host.log.parent), terminal_id="term_after", agent_status="idle"))
+            host.pid(child.pid)
+            time.sleep(0.2)
+            host.down(False)
+
+        host.agents(record(cwd=str(host.log.parent), agent_status="working"))
+        threading.Thread(target=restart).start()
+        result = run("--unreachable-minutes", "5")
+    finally:
+        child.kill()
+    assert (result["reason"], result["handle"], result["session"]) == ("restarted", "w1:p1", "session-1")
+    assert "Send it the restart message" in result["meaning"]
 
 
 def test_a_host_that_drops_before_the_status_is_read(run, host, monkeypatch):

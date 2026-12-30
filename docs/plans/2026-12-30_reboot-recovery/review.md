@@ -1,0 +1,123 @@
+# Item 22: a roadmap run that survives a restart of the computer
+
+## Status
+
+NEEDS: nothing
+
+**State (2026-12-30 12:23):** built and committed on `reboot-recovery` in both worktrees, as the plan says (approved by Astra in round 8); the commits are with Astra for review. 936 tests pass in `agents`. Not yet done: the rehearsals (R1 to R4), "Going live", the merge. Nothing is installed, and nothing live is changed.
+
+- **Reviewers (orchestrator's decision, 2026-12-30):** Astra alone, for the plan and the commits; Neon has no quota until 2027-01-02 23:40 UTC and joins only if rounds are left then. Where Q47 and section 22 say "reviewers", Astra's approval counts. The tests of the cleanup show it refusing each thing that it must not delete.
+- **The two questions, in short:** "The answer" below.
+- **Decisions passed on:** Q47 yes (what starts by itself may be installed once the reviewers approve and the simulated restart passes; steps and undo under "Going live" here; write slot by `NEEDS (n)` first). Q48 yes (one real restart of the box, by day, after the simulated one has passed; what runs there into this status and a `NEEDS (n)` first; over by 23:30, the box as found). Review level raised to very complex and critical. Item names: `item 8 (one-table)`, status view `- 8 (one-table): …`.
+- **Rules taken 2026-12-30 11:39:** an `rm` with its path written out or its variables guarded, in a command of its own; a review runs up to eight rounds. The `rm` rule also goes into the skill (part of this item; no hook, Q50).
+- **Going live:** not written yet; nothing installed; not rehearsed. A merge alone changes nothing live.
+- **Made outside the worktrees:** `~/worktrees/reboot-recovery/scratch/` (my scripts) and `~/worktrees/reboot-recovery/rehearsal/` (throwaway folders); a herdr session of its own, `reboot-rehearsal` (`~/.config/herdr/sessions/reboot-rehearsal/`), running under a tmux server of the same name. All go when the item is closed.
+- **On the box now (11:28):** woken by me with `box up` for a read-only look; no agents, no worktrees, night check `free`. Nothing made there.
+- **What was built:** `roadmap_run.sh` (who holds a run; the wake-up), `item_cleanup.sh` (record and clean up what an item made, here or on a host), the wait's reason `restarted`, the status view's form `- 8 (one-table): …` in `edit_roadmap_lines.sh`, a launchd job as a template (`scripts/launchd/`, `docs/roadmap-run-wake.md`), and the skill's text: "After a restart", the cleanup in "Worktrees", item names, the `rm` rule. "Built" below has the details and where it differs from the plan.
+- **The automatic permission check stopped one command of mine** (12:05): a first try of the cleanup on throwaway folders under `~/worktrees`. I did not repeat it; the tests run in pytest's temporary folders with a home of their own. The rehearsal R2 needs such a run on real throwaway folders: if the check stops it again, that is a `NEEDS (n)`.
+- **Leftovers:** (1) not covered by the cleanup, as the plan says: a session's own scratch folder under `/tmp`, and the small files of `spawn_worker` and `wait_worker` in `~/.local/state/agents` (5.6 MB). (2) Plain and on-call runs have no recovery after a restart: only roadmap mode has a session that owns the workers.
+
+## The answer
+
+**How do the workers and the orchestrator survive a restart and go on?** Most of it survives already: herdr brings back every tab and resumes each Claude and Codex session in its pane, and commits, worktrees, the roadmap and the logs are on disk. Three things are lost: every background command (waits, watches, jobs, timers), the files under `/tmp`, and above all the turn: nothing tells a resumed session to go on. So the run needs (1) one program that types one line into the orchestrator's tab after a restart, (2) an orchestrator that then tells each worker what was lost and starts its waits and timers again from the roadmap, and (3) workers that keep what they need outside `/tmp` and, after a restart, look at what a cut-off step left before they do it again.
+
+**Does the skill need a revision?** Yes. It has no word on a restart: who may act as orchestrator afterwards, what the roadmap must hold so that a resumed session can go on, what the workers are told, and where they keep their files. The plan adds a section "After a restart", three rules for workers, two commands (`roadmap_run.sh`, `item_cleanup.sh`) and one launchd job.
+
+## Findings on the live system
+
+From the restart of the Mac on 2026-12-30 at 11:01, read from herdr's log, the sessions' transcripts and the process list; and from a stop and start of a herdr session of its own.
+
+- herdr's server started again at 11:03:02 when herdr was opened, restored 4 workspaces from `session.json` with the same pane IDs, and resumed 13 agent panes within five seconds: `claude --resume <id>` and `codex --no-daemon resume <id>`, with no other flags. The resumed Claude workers still show "auto mode on", and a session started with `--model haiku` came back on that model.
+- herdr's documentation ("Session state and restore"): agents are resumed "after a client attaches"; a pane without a session reference returns as a shell. That fits the two panes that did not come back (Gemini; a Claude session one minute old).
+- Claude Code writes three things into a resumed session and starts no turn: for each cut-off call a result "[Tool call interrupted: the session ended before this call's result was recorded, so its outcome is unknown. Check whether it took effect before relying on it]", an answer "No response requested.", and a notice "N background shell command tasks didn't finish before the previous session ended". It also ends the session-only timers ("Stopped scheduled task").
+- Both workers that the orchestrator wrote to at 11:06 went on correctly; item 21's worker moved its scratch files to `~/.local/state/…` by itself, item 8's to `~/worktrees/one-price-table/scratch`.
+- Trial (`reboot-rehearsal`, 11:23): a session was stopped 60 seconds into `echo step-1-started >> ledger.txt; sleep 420; echo step-1-done >> ledger.txt`, with a background job. After the start it was idle with the same session ID and pane ID. Told "The computer restarted. Go on.", it read the ledger, saw `step-1-started` alone, and ran the whole command again: the ledger has `step-1-started` twice.
+- `wait_worker`'s lock survives a restart safely: it is a `flock`, and the record beside it is checked by PID and start time.
+- The box: herdr's server starts at boot (PID 1949, parent 1, 11 seconds after the boot), the Mac's herdr attaches by itself (`remote-client-bridge`), `/tmp` is on the root disk and aged out after 10 days. Its `~/projects/agents` is at `d447f53`, its `~/skills` at `e86ce8f`.
+- Leftover state of the tools: `~/.local/state/agents/spawn` has 1,315 folders, 5.3 MB; `wait_worker` 96 files, 288 KB.
+
+## Round log
+
+(the plan's review rounds follow)
+
+## Plan, round 1 — gpt-6.3-astra (high), 2026-12-30 11:33
+
+Session `01a2c870-1d7d-7dc2-a829-b10efb38e793`, pane `w40:p2Y` (`22.astra`). **VERDICT: REVISE**, five blockers, four majors, one minor. Each was checked against the code or the live system before it was taken.
+
+1. [blocker] Two processes can own the same run (the session ID as ownership; a take-over while herdr has not yet resumed the holder). **FIXED.** The holder is one process (PID and start time); `claim` by the same session is allowed only when the recorded process is dead and is the first step after a restart; a process whose state is unknown never counts as dead; `--take-over` waits until herdr's own resume can no longer come; `release` only by the holder. Tests for two processes of one session.
+2. [blocker] Wake delivery can be duplicated or lost. **FIXED.** A note `sending` with a token is written before the typing; an unclear outcome is settled from the session's transcript; pane, session, process and input line are read again right before the typing; a wake-up that is not followed by a `claim` gets one Discord message, no second line.
+3. [blocker] A step cannot be guaranteed to run once by log entries. **ACCEPTED in substance, as a rule and not a mechanism:** no program can make an arbitrary step of a worker run once. Each step that must not happen twice now has a check outside the session, named before the step; after a restart the check decides; what cannot be told is asked about, not repeated. R1 cuts one worker off before the effect and one after it.
+4. [blocker] Recursive cleanup can delete protected contents. **FIXED.** The record keeps which object a path is (device, inode) and a changed object is protected; protection reaches the folders around a protected path (a folder is emptied around it, a worktree stays whole); conflicting records are refused.
+5. [blocker] An idle process can still need the folder. **FIXED.** Verified in `roadmap-mode.md` ("Work that the user orders in a worker's tab": a new item may stand in the folder of the worker's earlier item). Only the sessions named with `--idle-session` are exempt; a worktree may be shared by two items with a branch each, and one on another branch than recorded stays; a failed `lsof` counts as "used".
+6. [major] Remote cleanup needs two commands with different safeguards. **FIXED.** `clean --remote-host` is the one command: the look and the deletions on the host, then `remote_worktree`'s removal as a function, only if the checkout holds nothing protected; one result.
+7. [major] Remote restart detection misses a working worker; the wait follows a terminal ID that a restore replaces. **FIXED.** Confirmed in the trial: `w1:p1` had terminal `term_663decbfb5b241` before the stop and `term_663ded9f909671` after it, so such a wait ends with `gone` today. The wait takes the worker's identity at its beginning and finds it again by session ID and folder; a changed process ends it with `restarted`, at work or idle.
+8. [major] A missing orchestrator needs the user. **FIXED, narrowly.** `wake` resumes the holder's session itself only in the recorded pane, as a bare shell, with the same command as herdr, once, after the server's log shows that a client has connected (herdr's API has no such state: `herdr api snapshot` was read); anything else stays untouched and gets a Discord message. Rehearsed as R1b.
+9. [major] The rehearsals do not establish isolation or exercise the new code. **FIXED in part, REJECTED in part.** Fixed: every rehearsal fixes and prints its herdr session, `AGENTS_STATE_DIR`, `PYTHONPATH` with `agents.__file__`, and the skill's path; the wake-up line has no path of the skill; `wake` runs six times in R1; the unattended proof for the box is the real restart (Q48), before the launchd job is installed. Rejected: a way to name a herdr session on a host for the spawn and the wait. The spawn-worker skill says not to add it on the side, the recovery does not need it, and the box's default session holds no agent.
+10. [minor] The naming checks leave gaps. **FIXED in part.** "Next" is checked like "In flight", except for lines that begin with a time; `--shown` on an old block says `old form`, and the skill has the list set again before it is shown. "Finished" stays unchecked: the user asked for the unfinished items.
+
+## Plan, round 2 — gpt-6.3-astra (high), 2026-12-30 11:39
+
+**VERDICT: REVISE**, five blockers and three majors, most of them in what round 1 added. All checked and taken.
+
+1. [blocker] The automatic resume can submit a line that the user has half typed in the shell, and can restart an orchestrator that was ended on purpose. **FIXED.** The resume never types into an existing pane: it makes a new tab, as `spawn_worker` does. It acts only when the server is another one than at the claim (the record keeps when the server's socket was made).
+2. [blocker] A backup can disappear before it is registered. **FIXED** by a rule: a backup never lies in a folder that the cleanup empties, so an unreported one is in no recorded folder; `record` refuses the kind `backup` inside a recorded scratch folder or trial copy.
+3. [blocker] Protection does not extend down. **FIXED.** Nothing inside a protected folder is deleted, also not a path with a record of its own, in either order.
+4. [blocker] The helper exemption can hide real jobs. **FIXED.** Verified in `wait_worker.background_jobs` (lines 399 to 416: same group and "started in the first minute" both pass). The cleanup no longer uses it: a process with a file open in the path is always a user; of those with only their working folder there, only the named agent, its pane's shell and the members of the agent's own process group are passed.
+5. [blocker] The remote removal loses the safeguards before the deletion. **FIXED.** `remote_worktree`'s removal takes a guard, and its host script checks it in the run that deletes, with the same host-side functions as the cleanup.
+6. [major] A replacement agent can get the restart message. **FIXED.** `restarted` needs the same agent, session ID and folder; anything else ends with `gone`, which says not to send that pane a message.
+7. [major] A worker with two open items would be recovered twice. **FIXED.** The recovery goes by worker session: one message that names both items, one wait, a watch on the other log.
+8. [major] The rehearsals on the box still use its default session. **FIXED.** A script named `ssh`, first in the rehearsal's `PATH`, puts `HERDR_SESSION=reboot-rehearsal` before every command for the box, so the spawn, the wait, the cleanup and git reach a session of their own there, with no new option. Only the one real restart (Q48) uses the default session, because a real restart brings back no other.
+
+Also added to the plan between the rounds, from the orchestrator's message: the `rm` rule for workers, in the rules and in the entry on `blocked`, and in the skill's own examples; no hook (Q50).
+
+## Plan, round 3 — gpt-6.3-astra (high), 2026-12-30 11:42
+
+**VERDICT: REVISE**, three blockers and one major. All taken.
+
+1. [blocker] The orchestrator's resume of a worker still types into a restored shell. **FIXED.** A worker whose pane came back as a shell is resumed in a new tab, like the orchestrator; rehearsed in R1b with a half-typed line in that shell.
+2. [blocker] Refusing the record of a misplaced backup leaves it in a folder that is emptied. **FIXED.** It is recorded and protected first; the result says `misplaced`.
+3. [blocker] Membership in the agent's process group still passes possible jobs. **FIXED.** Only a known helper passes, by a list in the module; any other process is a user and is named in the result.
+4. [major] A scratch folder can hold a repository with work in it. **FIXED.** A clone or worktree inside a recorded folder is protected unless it has a record of its own; a repository is recorded as disposable only with `--throwaway-repository`.
+
+## Plan, round 4 — gpt-6.3-astra (high), 2026-12-30 11:44
+
+**VERDICT: REVISE**, two blockers, both taken, with one change that answers both.
+
+1. [blocker] `--throwaway-repository` bypasses the git checks: a repository declared disposable can gain work before the deletion. **FIXED.** The option is gone. A repository inside a recorded folder is deleted only with `--confirm <token>`, and the token is made from what the dry run showed of it (files not committed, commits that no remote has); new work makes another token.
+2. [blocker] Helpers recognised by `mcp` or `--stdio` in a command admit unrelated processes. **FIXED.** No pattern. A process of the named agent's group that sits in a path is listed by the dry run with PID, start and command, and passes only under the same token.
+
+## Plan, round 5 — gpt-6.3-astra (high), 2026-12-30 11:46
+
+**VERDICT: REVISE**, two blockers, both on the confirmation token of round 4. Both taken; the token is gone.
+
+1. [blocker] A confirmation cannot make unmerged work deletable. **FIXED.** A repository inside a recorded folder goes only when it has no changed or unknown file and every commit of its branches is in the `main` of a repository that the item has recorded. Otherwise it stays, listed with its size and what it holds; no option changes that.
+2. [blocker] One token can pass a running task together with a helper. **FIXED.** Helpers are named one by one with `--helper-pid`, each checked at the deletion: the same process, in a named agent's group, with no file open in the path.
+
+## Plan, round 6 — gpt-6.3-astra (high), 2026-12-30 11:47
+
+**VERDICT: REVISE**, one blocker and one major. Both taken.
+
+1. [blocker] The branch check misses a detached `HEAD`, tags, stashes and linked worktrees. **FIXED.** Verified in `remote_worktree.py` (lines 78 to 85 and 238 to 248): a repository inside a recorded folder now gets the same look as a checkout before its removal.
+2. [major] A PID alone cannot name the process that the dry run showed. **FIXED.** A helper is named as `<PID>@<start>`, as the dry run prints it.
+
+## Plan, round 7 — gpt-6.3-astra (high), 2026-12-30 11:47
+
+**VERDICT: REVISE**, one blocker. Taken.
+
+1. [blocker] The search for repositories misses a bare repository and a clone among a worktree's ignored files. **FIXED.** Every folder that would be deleted with its contents is walked, also what git ignores under `--discard-ignored`; a bare repository is recognised; no link is followed; a folder on another file system is protected. The remote removal's guard has the same walk.
+
+## Plan, round 8 — gpt-6.3-astra (high), 2026-12-30 11:48
+
+**VERDICT: APPROVE**, no findings. The plan is unchanged since the state that was approved. Astra's pane `w40:p2Y` stays open: the commits go to the same reviewer.
+
+
+## Built (2026-12-30 12:23)
+
+In `agents`: `orchestration/roadmap_run.py` (30 tests), `orchestration/item_cleanup.py` with `orchestration/item_cleanup_host.py` (49 tests), `wait_worker.py` (reason `restarted`, 10 new tests), `edit_roadmap_lines.py` (the form of "In flight" and "Next", 5 new tests), `remote_worktree.py` (a guard for the removal), `scripts/roadmap_run.sh`, `scripts/item_cleanup.sh`, `scripts/launchd/com.jianfuchen.roadmap-run-wake.plist`, `docs/roadmap-run-wake.md`, `docs/architecture.md`, `CLAUDE.md`. In `skills`: `orchestrate-workers/SKILL.md`, `references/roadmap-mode.md`, `references/roadmap-remote-workers.md`.
+
+Where the code differs from the plan's words, for the reviewer:
+
+- **`record` and "a repository's main checkout or a parent of one".** The command refuses the home folder, `~/projects` and each folder directly in it, `~/skills`, `~/dotfiles`, `~/worktrees`, the state folder, and every folder around one of these; and it refuses to record a repository as `scratch` or `trial-data`. It does not walk a path for repositories at `record`: `clean` does, right before it deletes, which is when it counts.
+- **A bug that the tests found before the commit:** a worktree with a file that git ignores was removed without `--discard-ignored`, because the worktree's own record counted as "recorded inside it". Fixed, with a test.
+- **The wait is more patient with a pane that is still there without its agent**, or after a host did not answer: up to five minutes before `gone`, because herdr resumes a session only when a client has attached again. A pane that is closed is `gone` after three checks, as before.
+- **`remote_worktree.sh remove` has no new option.** Its function takes the guard; only `item_cleanup.sh clean --remote-host` passes one.

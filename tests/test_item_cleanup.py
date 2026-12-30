@@ -1,0 +1,725 @@
+"""The cleanup of what an item made, on folders below pytest's own temporary folder and with a home of its own.
+
+Most tests are about what must stay.  Processes are real ones, started here; herdr is a stand-in.
+"""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+import pytest
+
+from agents.orchestration import item_cleanup
+from agents.orchestration import item_cleanup_host as host_part
+from agents.orchestration import remote_worktree
+
+
+SESSION = "00000000-0000-4000-8000-000000000001"
+HERDR = f"""#!{sys.executable}
+import json, os, pathlib, sys
+state = pathlib.Path(os.environ["FAKE_HERDR"])
+if sys.argv[1:3] == ["agent", "list"]:
+    print(json.dumps({{"result": {{"agents": json.loads((state / "agents.json").read_text())}}}}))
+elif sys.argv[1:3] == ["pane", "process-info"]:
+    print(json.dumps({{"result": {{"process_info": {{"foreground_process_group_id": int((state / "pid").read_text())}}}}}}))
+"""
+
+
+def git(repo, *arguments):
+    return subprocess.run(["git", "-C", str(repo), *arguments], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def commit(repo, name, text="text\n"):
+    (repo / name).write_text(text)
+    git(repo, "add", name)
+    git(repo, "commit", "--quiet", "-m", name)
+    return git(repo, "rev-parse", "HEAD")
+
+
+class Machine:
+    """A home folder with a repository, and an item "prices" with a worktree, a scratch folder, a trial copy and a backup."""
+
+    def __init__(self, home):
+        self.home = home
+        self.repo = home / "projects" / "shop"
+        self.repo.mkdir(parents=True)
+        git(self.repo, "init", "--quiet", "--initial-branch", "main")
+        (self.repo / ".gitignore").write_text("*.db\n__pycache__/\n")
+        git(self.repo, "add", ".gitignore")
+        commit(self.repo, "one")
+        (self.repo / "data").mkdir()
+        self.live = self.repo / "data"
+        self.started = []
+
+    def item(self, name="prices", merged=True):
+        folder = self.home / "worktrees" / name
+        worktree, scratch = folder / "shop", folder / "scratch"
+        folder.mkdir(parents=True)
+        git(self.repo, "worktree", "add", "--quiet", "-b", f"roadmap/{name}", str(worktree), "main")
+        commit(worktree, f"{name}.txt")
+        if merged:
+            git(self.repo, "merge", "--quiet", "--ff-only", f"roadmap/{name}")
+        scratch.mkdir()
+        (scratch / "prompt.txt").write_text("review this\n")
+        trial = self.live / f"{name}_trial"
+        trial.mkdir()
+        (trial / "copy.db").write_text("rows " * 1000)
+        backup = self.live / f"table.before-{name}.db"
+        backup.write_text("the table before\n")
+        record(name, worktree, "worktree", "--repo", str(self.repo), "--branch", f"roadmap/{name}")
+        record(name, scratch, "scratch")
+        record(name, trial, "trial-data")
+        record(name, backup, "backup")
+        return folder, worktree, scratch, trial, backup
+
+    def process(self, code, cwd, **options):
+        started = subprocess.Popen([sys.executable, "-c", code], cwd=cwd, stdout=subprocess.PIPE, text=True, **options)
+        self.started.append(started)
+        return started
+
+    def stop(self):
+        for started in self.started:
+            for pid in [started.pid, *getattr(started, "children", [])]:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            started.wait()
+
+
+@pytest.fixture
+def mac(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("AGENTS_STATE_DIR", raising=False)
+    for name, value in {
+        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "user@example.com",
+        "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "user@example.com",
+    }.items():
+        monkeypatch.setenv(name, value)
+        monkeypatch.setitem(host_part.ENVIRONMENT, name, value)
+    monkeypatch.setitem(host_part.ENVIRONMENT, "HOME", str(home))
+    herdr = tmp_path / "fake-bin" / "herdr"
+    herdr.parent.mkdir()
+    herdr.write_text(HERDR)
+    herdr.chmod(0o755)
+    (tmp_path / "herdr-state").mkdir()
+    (tmp_path / "herdr-state" / "agents.json").write_text("[]")
+    monkeypatch.setitem(host_part.ENVIRONMENT, "FAKE_HERDR", str(tmp_path / "herdr-state"))
+    monkeypatch.setitem(host_part.ENVIRONMENT, "PATH", f"{herdr.parent}:{os.environ['PATH']}")
+    machine = Machine(home)
+    machine.herdr = tmp_path / "herdr-state"
+    yield machine
+    machine.stop()
+
+
+def call(*arguments):
+    """Run the command; return its result, or (exit status, what it said)."""
+    import contextlib
+    import io
+
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        status = item_cleanup.main([str(a) for a in arguments])
+    return json.loads(out.getvalue()) if status == 0 else (status, err.getvalue())
+
+
+def record(item, path, kind, *more):
+    return call("record", item, path, "--kind", kind, *more)
+
+
+def clean(item="prices", *more):
+    return call("clean", item, *more)
+
+
+def kept(result):
+    return {entry["path"]: entry["reason"] for entry in result["kept"]}
+
+
+def deleted(result):
+    return [entry["path"] for entry in result["deleted"]]
+
+
+# ---- what goes
+
+
+def test_a_closed_item_loses_everything_but_its_backup(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    dry = clean("prices", "--dry-run")
+    assert set(deleted(dry)) == {str(worktree), str(scratch), str(trial)} and dry["dry_run"]
+    assert all(path.exists() for path in (worktree, scratch, trial, backup))
+
+    result = clean()
+    assert set(deleted(result)) == {str(worktree), str(scratch), str(trial)}
+    assert kept(result) == {str(backup): "a backup: the user's to delete"}
+    assert result["kept"][0]["bytes"] > 0 and result["freed_bytes"] > 4000
+    assert not folder.exists() and result["item_folder"]["removed"]
+    assert backup.read_text() == "the table before\n" and not trial.exists()
+    assert "roadmap/prices" not in git(mac.repo, "branch") and "prices.txt" in os.listdir(mac.repo)
+    assert result["still_recorded"] == [{"path": str(backup), "kind": "backup"}]
+    assert clean()["deleted"] == []  # a second call finds nothing left to delete
+
+
+def test_an_open_item_beside_it_keeps_everything(mac):
+    mac.item("prices")
+    folder, worktree, scratch, trial, backup = mac.item("dates", merged=False)
+    clean("prices")
+    assert all(path.exists() for path in (worktree, scratch / "prompt.txt", trial / "copy.db", backup))
+    assert call("list", "dates")["items"][0]["paths"][0]["state"] == "there"
+
+
+def test_nothing_without_a_record_is_touched(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    (folder / "notes.txt").write_text("nobody recorded this\n")
+    (mac.live / "prices_trial_2").mkdir()
+    result = clean()
+    assert (folder / "notes.txt").exists() and (mac.live / "prices_trial_2").exists()
+    assert result["item_folder"]["not_recorded"] == [{"path": str(folder / "notes.txt"), "bytes": result["item_folder"]["not_recorded"][0]["bytes"]}]
+    assert folder.exists() and not result["item_folder"].get("removed")
+
+
+# ---- what record refuses
+
+
+def test_record_refuses_what_is_never_an_items_to_delete(mac, tmp_path):
+    folder, worktree, scratch, trial, backup = mac.item()
+    link = folder / "link"
+    link.symlink_to(scratch)
+    for path, why in (
+        (folder / "missing", "does not exist"), (link, "reached through a link"), (mac.home, "never an item's to delete"),
+        (mac.repo, "never an item's to delete"), (mac.home / "projects", "never an item's to delete"),
+        (mac.home / "worktrees", "never an item's to delete"), (mac.repo / ".git" / "hooks", "inside a .git"),
+        ("relative/path", "not an absolute path"),
+    ):
+        status, said = record("prices", path, "scratch")
+        assert status == 2 and why in said, said
+    status, said = record("dates", scratch, "scratch")
+    assert status == 2 and "is recorded for item prices as scratch" in said
+    status, said = record("prices", scratch, "trial-data")
+    assert status == 2 and "one path has one record" in said
+    assert record("prices", scratch, "scratch") == {"recorded": str(scratch), "kind": "scratch", "changed": False}
+    status, said = record("prices", worktree, "scratch")
+    assert status == 2 and "is a repository" in said
+    status, said = record("prices", scratch, "worktree", "--repo", mac.repo, "--branch", "x")
+    assert status == 2 and "is not a git worktree" in said
+    status, said = record("prices", worktree, "worktree", "--repo", mac.repo, "--branch", "roadmap/other")
+    assert status == 2 and "one path has one record" in said
+    other = mac.home / "projects" / "other"
+    other.mkdir()
+    git(other, "init", "--quiet", "--initial-branch", "main")
+    (folder / "plain").mkdir()
+    status, said = record("prices", folder / "plain", "worktree", "--repo", other, "--branch", "x")
+    assert status == 2 and "is not a git worktree" in said
+    status, said = call("record", "bad/name", scratch, "--kind", "scratch")
+    assert status == 2 and "must be a folder name" in said
+
+
+# ---- backups, and what is kept
+
+
+def test_a_backup_inside_the_scratch_folder_is_recorded_protected_and_called_misplaced(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    (scratch / "sub").mkdir()
+    inner = scratch / "sub" / "old-table.db"
+    inner.write_text("another backup\n")
+    said = record("prices", inner, "backup")
+    assert said["changed"] and "which the cleanup empties" in said["misplaced"]
+    result = clean()
+    assert inner.read_text() == "another backup\n" and not (scratch / "prompt.txt").exists()
+    assert kept(result)[str(inner)] == "a backup: the user's to delete"
+    assert [entry for entry in result["deleted"] if entry["path"] == str(scratch)][0]["emptied"]
+    assert folder.exists()
+
+
+def test_a_kept_path_stays_with_the_folders_that_lead_to_it(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    (scratch / "a" / "b").mkdir(parents=True)
+    (scratch / "a" / "b" / "result.txt").write_text("F12 needs this\n")
+    (scratch / "a" / "other.txt").write_text("x")
+    assert call("keep", "prices", scratch / "a" / "b", "--because", "F12 reads it")["changed"]
+    result = clean()
+    assert (scratch / "a" / "b" / "result.txt").exists() and not (scratch / "a" / "other.txt").exists()
+    assert kept(result)[str(scratch / "a" / "b")] == "kept: F12 reads it"
+    call("keep", "prices", scratch / "a" / "b", "--no-longer")
+    assert str(scratch) in deleted(clean()) and not scratch.exists()
+
+
+@pytest.mark.parametrize("discard", [[], ["--discard-ignored"]])
+def test_a_kept_file_inside_a_worktree_keeps_the_worktree_whole(mac, discard):
+    folder, worktree, scratch, trial, backup = mac.item()
+    (worktree / "result.db").write_text("ignored by git, and needed\n")
+    call("keep", "prices", worktree / "result.db", "--because", "F3")
+    result = clean("prices", *discard)
+    assert (worktree / "result.db").exists() and (worktree / "prices.txt").exists()
+    assert "kept: F3" in kept(result)[str(worktree)] or "files that git ignores" in kept(result)[str(worktree)]
+    assert "roadmap/prices" in git(mac.repo, "branch")
+
+
+@pytest.mark.parametrize("order", ["inner first", "outer first"])
+@pytest.mark.parametrize("outer_is", ["kept", "backup", "another item's"])
+def test_nothing_below_a_protected_folder_is_deleted_also_with_a_record_of_its_own(mac, order, outer_is):
+    folder = mac.home / "worktrees" / "prices"
+    outer, inner = mac.live / "outer", mac.live / "outer" / "inner"
+    inner.mkdir(parents=True)
+    (inner / "rows.db").write_text("x")
+    top = mac.live / "top"
+    steps = {
+        "inner": lambda: record("prices", inner, "trial-data"),
+        "outer": {
+            "kept": lambda: (record("prices", mac.live / "top", "trial-data"), call("keep", "prices", outer, "--because", "F9")),
+            "backup": lambda: record("prices", outer, "backup"),
+            "another item's": lambda: record("dates", outer, "trial-data"),
+        }[outer_is],
+    }
+    if outer_is == "kept":  # a kept path lies inside something recorded: here the whole folder moves below "top"
+        top.mkdir()
+        outer.rename(top / "outer")
+        outer, inner = top / "outer", top / "outer" / "inner"
+    for name in (["inner", "outer"] if order == "inner first" else ["outer", "inner"]):
+        steps[name]()
+    result = clean()
+    assert (inner / "rows.db").exists(), result
+    assert str(inner) not in deleted(result)
+
+
+def test_a_path_that_is_another_object_now_stays(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    trial.rename(mac.live / "moved")
+    trial.mkdir()
+    (trial / "live.db").write_text("somebody put live data here\n")
+    elsewhere = mac.home / "elsewhere"
+    scratch.rename(elsewhere)
+    scratch.symlink_to(elsewhere)
+    result = clean()
+    assert (trial / "live.db").exists() and (elsewhere / "prompt.txt").exists()
+    assert kept(result)[str(trial)] == "it is another object than the one recorded"
+    assert kept(result)[str(scratch)] == "it is reached through a link now"
+
+
+# ---- processes
+
+
+def test_a_process_that_works_in_a_folder_or_has_a_file_open_there_keeps_it(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    mac.process("import time; print('ready', flush=True); time.sleep(60)", cwd=scratch).stdout.readline()
+    reader = mac.process(f"import time; f = open({str(trial / 'copy.db')!r}); print('ready', flush=True); time.sleep(60)", cwd=mac.home)
+    reader.stdout.readline()
+    result = clean()
+    assert "in use: PID" in kept(result)[str(scratch)] and "has its working folder in" in kept(result)[str(scratch)]
+    assert f"has {trial / 'copy.db'} open" in kept(result)[str(trial)]
+    assert (scratch / "prompt.txt").exists() and (trial / "copy.db").exists()
+    assert str(worktree) in deleted(result)
+
+
+def test_a_look_at_the_processes_that_fails_keeps_everything(mac, monkeypatch):
+    folder, worktree, scratch, trial, backup = mac.item()
+    monkeypatch.setattr(host_part, "LSOF", ("/nonexistent/lsof",))
+    monkeypatch.setattr(host_part.shutil, "which", lambda name: None)
+    result = clean()
+    assert result["deleted"] == [] and all(path.exists() for path in (worktree, scratch, trial))
+    assert "the look at the processes failed: there is no lsof" in kept(result)[str(scratch)]
+
+
+def agent_in(mac, folder, status="idle"):
+    """An "agent" that sits in a folder with a helper in its own process group and a job in another."""
+    code = (
+        "import subprocess, time\n"
+        "helper = subprocess.Popen(['sleep', '60'])\n"
+        "job = subprocess.Popen(['sleep', '61'], start_new_session=True)\n"
+        "print(helper.pid, job.pid, flush=True)\ntime.sleep(60)\n"
+    )
+    agent = mac.process(code, cwd=folder, start_new_session=True)
+    agent.children = [int(pid) for pid in agent.stdout.readline().split()]
+    (mac.herdr / "agents.json").write_text(json.dumps([{
+        "agent": "claude", "pane_id": "w1:p1", "agent_status": status, "agent_session": {"value": SESSION},
+    }]))
+    (mac.herdr / "pid").write_text(str(agent.pid))
+    time.sleep(0.3)
+    return agent, agent.children[0], agent.children[1]
+
+
+def test_an_idle_agent_that_is_not_named_keeps_its_folder(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    agent, helper, job = agent_in(mac, worktree)
+    result = clean()
+    assert worktree.exists() and f"PID {agent.pid}" in kept(result)[str(worktree)]
+    assert result["helpers_you_could_name"] == []  # nobody is named, so nobody's helpers are offered
+
+
+def test_a_named_idle_agent_is_passed_over_but_its_job_and_its_unnamed_helper_are_not(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    agent, helper, job = agent_in(mac, worktree)
+    result = clean("prices", "--idle-session", SESSION)
+    reason = kept(result)[str(worktree)]
+    assert worktree.exists() and f"PID {agent.pid} " not in reason
+    assert f"PID {helper} " in reason and f"PID {job} " in reason
+    could = result["helpers_you_could_name"]
+    assert [one["pid"] for one in could] == [helper] and could[0]["helper"].startswith(f"{helper}@20")
+
+    named = clean("prices", "--idle-session", SESSION, "--helper", could[0]["helper"])
+    reason = kept(named)[str(worktree)]
+    assert f"PID {job} " in reason and f"PID {helper} " not in reason and worktree.exists()  # the job alone keeps it
+
+    os.kill(job, signal.SIGKILL)
+    time.sleep(0.3)
+    gone = clean("prices", "--idle-session", SESSION, "--helper", could[0]["helper"])
+    assert str(worktree) in deleted(gone) and not worktree.exists()
+
+
+def test_a_helper_is_the_process_with_that_pid_and_that_start_and_nothing_else(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    agent, helper, job = agent_in(mac, worktree)
+    os.kill(job, signal.SIGKILL)
+    time.sleep(0.3)
+    for word, why in (
+        (f"{helper}@2020-01-01T00:00:00", "no process with that PID and that start is there now"),
+        (f"{helper}", "is not <PID>@<start>"),
+        (f"{os.getpid()}@{host_part.processes()[os.getpid()]['started']}", "is not in the process group of a named idle session"),
+    ):
+        result = clean("prices", "--idle-session", SESSION, "--helper", word)
+        assert worktree.exists() and any(why in note for note in result["notes"]), result["notes"]
+    busy = clean("prices", "--idle-session", SESSION)
+    word = busy["helpers_you_could_name"][0]["helper"]
+    (mac.herdr / "agents.json").write_text(json.dumps([{
+        "agent": "claude", "pane_id": "w1:p1", "agent_status": "working", "agent_session": {"value": SESSION},
+    }]))
+    working = clean("prices", "--idle-session", SESSION, "--helper", word)
+    assert worktree.exists() and any("is working in w1:p1, not idle" in note for note in working["notes"])
+
+
+def test_a_named_helper_that_has_a_file_open_in_the_folder_is_a_user(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    reads = f"import time; f = open({str(scratch / 'prompt.txt')!r}); time.sleep(60)"
+    code = (
+        "import subprocess, sys, time\n"
+        f"helper = subprocess.Popen([sys.executable, '-c', {reads!r}])\n"
+        "print(helper.pid, flush=True)\ntime.sleep(60)\n"
+    )
+    agent = mac.process(code, cwd=scratch, start_new_session=True)
+    agent.children = [int(agent.stdout.readline())]
+    (mac.herdr / "agents.json").write_text(json.dumps([{"agent": "claude", "pane_id": "w1:p1", "agent_status": "idle", "agent_session": {"value": SESSION}}]))
+    (mac.herdr / "pid").write_text(str(agent.pid))
+    time.sleep(0.5)
+    word = f"{agent.children[0]}@{host_part.processes()[agent.children[0]]['started']}"
+    result = clean("prices", "--idle-session", SESSION, "--helper", word)
+    assert (scratch / "prompt.txt").exists() and f"has {scratch / 'prompt.txt'} open" in kept(result)[str(scratch)]
+
+
+# ---- worktrees
+
+
+@pytest.mark.parametrize("spoil, reason", [
+    (lambda w: (w / "prices.txt").write_text("changed\n"), "1 file(s) not committed or unknown to git: prices.txt"),
+    (lambda w: (w / "new.txt").write_text("unknown\n"), "1 file(s) not committed or unknown to git: new.txt"),
+    (lambda w: commit(w, "late.txt"), "its branch roadmap/prices is not merged into main"),
+    (lambda w: (w / "result.db").write_text("ignored\n"), "files that git ignores, which --discard-ignored would delete: result.db"),
+    (lambda w: git(w, "checkout", "--quiet", "-b", "roadmap/other"), "it is on roadmap/other, not on roadmap/prices"),
+])
+def test_a_worktree_with_work_of_its_own_stays(mac, spoil, reason):
+    folder, worktree, scratch, trial, backup = mac.item()
+    spoil(worktree)
+    result = clean()
+    assert worktree.exists() and reason in kept(result)[str(worktree)]
+    assert str(scratch) in deleted(result) and folder.exists()
+
+
+def test_ignored_files_go_with_the_worktree_when_told_but_not_a_clone_with_work_among_them(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    (worktree / "result.db").write_text("ignored\n")
+    (worktree / "__pycache__").mkdir()
+    assert str(worktree) in kept(clean())
+    clone = worktree / "trial.db"  # a folder that git ignores by its name, with a clone in it
+    clone.mkdir()
+    git(clone, "init", "--quiet", "--initial-branch", "main")
+    commit(clone, "work.txt")
+    result = clean("prices", "--discard-ignored")
+    assert worktree.exists() and f"{clone} among the ignored files is a repository with work of its own" in kept(result)[str(worktree)]
+    import shutil
+
+    shutil.rmtree(clone)
+    assert str(worktree) in deleted(clean("prices", "--discard-ignored")) and not worktree.exists()
+
+
+def test_a_folder_that_holds_another_items_branch_stays_and_only_the_closed_items_branch_goes(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    git(worktree, "checkout", "--quiet", "-b", "roadmap/next")
+    commit(worktree, "next.txt")
+    assert record("next", worktree, "worktree", "--repo", mac.repo, "--branch", "roadmap/next")["changed"]
+    result = clean()
+    stays = [entry for entry in result["kept"] if entry["path"] == str(worktree)][0]
+    assert worktree.exists() and "item next has recorded it" in stays["reason"]
+    assert stays["branch_deleted"] == "roadmap/prices" and "roadmap/prices" not in git(mac.repo, "branch")
+    assert str(worktree) not in [entry["path"] for entry in result["still_recorded"]]
+    # The folder is the next item's now: its cleanup removes it once that work is merged.
+    git(mac.repo, "merge", "--quiet", "--ff-only", "roadmap/next")
+    assert str(worktree) in deleted(clean("next")) and not worktree.exists()
+
+
+def test_another_items_path_inside_or_around_keeps_a_path(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    (trial / "theirs").mkdir()
+    (trial / "theirs" / "x.db").write_text("x")
+    record("dates", trial / "theirs", "trial-data")
+    big = mac.live / "big"
+    (big / "mine").mkdir(parents=True)
+    record("dates", big, "trial-data")
+    record("prices", big / "mine", "trial-data")
+    result = clean()
+    assert (trial / "theirs" / "x.db").exists() and not (trial / "copy.db").exists()
+    assert kept(result)[str(trial / "theirs")] == "item dates has recorded it"
+    assert (big / "mine").exists() and f"it lies inside {big}, which is protected (item dates has recorded it)" in kept(result)[str(big / "mine")]
+
+
+def test_a_change_between_the_look_and_the_deletion_keeps_the_path(mac, monkeypatch):
+    folder, worktree, scratch, trial, backup = mac.item()
+    look = host_part.look
+    calls = []
+
+    def look_then_change(item, *arguments, **options):
+        result = look(item, *arguments, **options)
+        if not calls:
+            (worktree / "late.txt").write_text("written after the look\n")
+        calls.append(options.get("only"))
+        return result
+
+    monkeypatch.setattr(host_part, "look", look_then_change)
+    result = clean()
+    assert (worktree / "late.txt").exists()
+    assert "it changed between the look and the deletion" in kept(result)[str(worktree)] and "run the command again" in kept(result)[str(worktree)]
+
+
+# ---- repositories inside what is deleted
+
+
+def clone_in(mac, folder, name="clone"):
+    clone = folder / name
+    git(mac.home, "clone", "--quiet", str(mac.repo), str(clone))
+    return clone
+
+
+def spoiled(how):
+    def bare_with_commit(mac, scratch):
+        clone = clone_in(mac, scratch, "work")
+        commit(clone, "new.txt")
+        git(mac.home, "clone", "--quiet", "--bare", str(clone), str(scratch / "origin.git"))
+        import shutil
+
+        shutil.rmtree(clone)
+        return scratch / "origin.git"
+
+    def pushed_to_a_branch_of_a_remote(mac, scratch):
+        remote = mac.home / "remote.git"
+        git(mac.home, "clone", "--quiet", "--bare", str(mac.repo), str(remote))
+        clone = clone_in(mac, scratch)
+        git(clone, "checkout", "--quiet", "-b", "feature")
+        commit(clone, "feature.txt")
+        git(clone, "push", "--quiet", str(remote), "feature")
+        return clone
+
+    def clone_then(action):
+        def make(mac, scratch):
+            clone = clone_in(mac, scratch)
+            action(mac, clone)
+            return clone
+        return make
+
+    return {
+        "a changed file": clone_then(lambda mac, c: (c / "one").write_text("changed\n")),
+        "an unknown file": clone_then(lambda mac, c: (c / "new.txt").write_text("x")),
+        "a commit that is in no main": clone_then(lambda mac, c: commit(c, "new.txt")),
+        "a commit pushed only to a branch of a remote": pushed_to_a_branch_of_a_remote,
+        "a detached HEAD": clone_then(lambda mac, c: (commit(c, "new.txt"), git(c, "checkout", "--quiet", "--detach"), git(c, "branch", "-f", "main", "HEAD~1"))),
+        "a tag": clone_then(lambda mac, c: (commit(c, "new.txt"), git(c, "tag", "kept"), git(c, "reset", "--quiet", "--hard", "HEAD~1"))),
+        "a stash": clone_then(lambda mac, c: ((c / "one").write_text("changed\n"), git(c, "stash", "--quiet"))),
+        "a worktree of its own": clone_then(lambda mac, c: git(c, "worktree", "add", "--quiet", "--detach", str(mac.home / "elsewhere-worktree"))),
+        "a bare repository with a commit": bare_with_commit,
+    }[how]
+
+
+@pytest.mark.parametrize("how", [
+    "a changed file", "an unknown file", "a commit that is in no main", "a commit pushed only to a branch of a remote",
+    "a detached HEAD", "a tag", "a stash", "a worktree of its own", "a bare repository with a commit",
+])
+def test_a_repository_with_work_of_its_own_inside_the_scratch_folder_stays(mac, how):
+    folder, worktree, scratch, trial, backup = mac.item()
+    repository = spoiled(how)(mac, scratch)
+    result = clean()
+    assert repository.exists() and not (scratch / "prompt.txt").exists(), result
+    assert "a repository with work of its own" in kept(result)[str(repository)]
+    assert [entry for entry in result["deleted"] if entry["path"] == str(scratch)][0]["emptied"]
+
+
+def test_a_worktree_of_another_repository_inside_the_scratch_folder_stays(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    inner = scratch / "preview"
+    git(mac.repo, "worktree", "add", "--quiet", "--detach", str(inner))
+    result = clean()
+    assert (inner / "one").exists() and "it is a worktree of another repository" in kept(result)[str(inner)]
+
+
+def test_a_clone_that_holds_nothing_of_its_own_goes_with_the_folder(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    clone_in(mac, scratch)
+    git(mac.home, "clone", "--quiet", "--bare", str(mac.repo), str(scratch / "origin.git"))
+    result = clean()
+    assert not scratch.exists() and str(scratch) in deleted(result)
+
+
+def test_a_link_goes_as_a_link_and_what_it_points_at_stays(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    outside = mac.home / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("not the item's\n")
+    (scratch / "to-outside").symlink_to(outside)
+    (scratch / "sub").mkdir()
+    (scratch / "sub" / "deep-link").symlink_to(outside / "keep.txt")
+    result = clean()
+    assert not scratch.exists() and (outside / "keep.txt").read_text() == "not the item's\n"
+    assert str(scratch) in deleted(result)
+
+
+def test_a_folder_on_another_file_system_inside_the_scratch_folder_stays(mac, monkeypatch):
+    folder, worktree, scratch, trial, backup = mac.item()
+    mounted = scratch / "mounted"
+    mounted.mkdir()
+    (mounted / "theirs.txt").write_text("on another disk\n")
+    real = host_part.device
+    monkeypatch.setattr(host_part, "device", lambda path: 99 if host_part.under(path, str(mounted)) else real(path))
+    result = clean()
+    assert (mounted / "theirs.txt").exists() and not (scratch / "prompt.txt").exists()
+    assert kept(result)[str(mounted)] == f"it is on another file system than {scratch}"
+
+
+def test_a_second_process_beside_a_named_helper_still_keeps_the_folder(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    code = (
+        "import subprocess, time\n"
+        "one = subprocess.Popen(['sleep', '60'])\ntwo = subprocess.Popen(['sleep', '62'])\n"
+        "print(one.pid, two.pid, flush=True)\ntime.sleep(60)\n"
+    )
+    agent = mac.process(code, cwd=scratch, start_new_session=True)
+    agent.children = [int(pid) for pid in agent.stdout.readline().split()]
+    (mac.herdr / "agents.json").write_text(json.dumps([{"agent": "claude", "pane_id": "w1:p1", "agent_status": "idle", "agent_session": {"value": SESSION}}]))
+    (mac.herdr / "pid").write_text(str(agent.pid))
+    time.sleep(0.3)
+    one, two = agent.children
+    seen = clean("prices", "--idle-session", SESSION, "--dry-run")
+    words = {could["pid"]: could["helper"] for could in seen["helpers_you_could_name"]}
+    assert set(words) == {one, two}
+    result = clean("prices", "--idle-session", SESSION, "--helper", words[one])
+    assert (scratch / "prompt.txt").exists() and f"PID {two} " in kept(result)[str(scratch)] and f"PID {one} " not in kept(result)[str(scratch)]
+    both = clean("prices", "--idle-session", SESSION, "--helper", words[one], "--helper", words[two])
+    assert str(scratch) in deleted(both) and not scratch.exists()
+
+
+# ---- the command
+
+
+def test_the_text_says_what_was_deleted_and_what_stays_with_sizes(mac, capsys):
+    folder, worktree, scratch, trial, backup = mac.item()
+    assert item_cleanup.main(["clean", "prices", "--dry-run", "--text"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("dry run, nothing is deleted: item prices\nwould delete 3 path(s), ")
+    assert f"  backup     {backup}  " in out and ": a backup: the user's to delete" in out
+    assert item_cleanup.main(["list", "--text"]) == 0
+    assert f"  worktree   {worktree}  there  on roadmap/prices" in capsys.readouterr().out
+    assert item_cleanup.main(["keep", "prices", str(mac.home / "nowhere"), "--because", "x"]) == 2
+    assert "does not exist" in capsys.readouterr().err
+
+
+# ---- on a host
+
+
+@pytest.fixture
+def hosted(box, tmp_path, monkeypatch):
+    """This machine's repository, and an item whose checkout, scratch folder, trial copy and backup are on the host."""
+    monkeypatch.delenv("AGENTS_STATE_DIR", raising=False)
+    monkeypatch.setitem(host_part.ENVIRONMENT, "GIT_CONFIG_GLOBAL", os.devnull)
+    repo = tmp_path / "mac" / "package"
+    repo.mkdir(parents=True)
+    git(repo, "init", "--quiet", "--initial-branch", "main")
+    (repo / ".gitignore").write_text("*.db\n__pycache__/\n")
+    git(repo, "add", ".gitignore")
+    commit(repo, "one")
+    assert remote_worktree.main(["create", "prices", "--repo", str(repo), "--branch", "roadmap/prices", "--remote-host", "oci-box"]) == 0
+    folder = box / "worktrees" / "prices"
+    checkout, scratch = folder / "package", folder / "scratch"
+    scratch.mkdir()
+    (scratch / "prompt.txt").write_text("x")
+    (box / "data").mkdir()
+    trial, backup = box / "data" / "trial", box / "data" / "table.before.db"
+    trial.mkdir()
+    (trial / "copy.db").write_text("rows")
+    backup.write_text("before")
+    on_host = ["--remote-host", "oci-box"]
+    for path, kind, more in (
+        (checkout, "checkout", ["--repo", str(repo), "--branch", "roadmap/prices"]), (scratch, "scratch", []),
+        (trial, "trial-data", []), (backup, "backup", []),
+    ):
+        assert record("prices", path, kind, *more, *on_host)["changed"]
+    # The worker commits, and this machine fetches and merges it.
+    commit(checkout, "two")
+    assert remote_worktree.main(["fetch", "prices", "--repo", str(repo), "--branch", "roadmap/prices", "--remote-host", "oci-box"]) == 0
+    git(repo, "merge", "--quiet", "--ff-only", "roadmap/prices")
+    return repo, folder, checkout, scratch, trial, backup
+
+
+def test_one_command_cleans_an_item_on_a_host(hosted, capsys):
+    repo, folder, checkout, scratch, trial, backup = hosted
+    capsys.readouterr()
+    dry = clean("prices", "--remote-host", "oci-box", "--dry-run")
+    assert set(deleted(dry)) == {str(checkout), str(scratch), str(trial)} and checkout.exists() and scratch.exists()
+    result = clean("prices", "--remote-host", "oci-box")
+    assert result["host"] == "oci-box" and set(deleted(result)) == {str(checkout), str(scratch), str(trial)}
+    assert kept(result) == {str(backup): "a backup: the user's to delete"}
+    assert not folder.exists() and backup.read_text() == "before"
+    assert "roadmap/prices" not in git(repo, "branch")
+    assert call("list", "prices", "--remote-host", "oci-box")["items"][0]["paths"] == [
+        {"path": str(backup), "kind": "backup", "recorded_at": call("list", "prices", "--remote-host", "oci-box")["items"][0]["paths"][0]["recorded_at"], "state": "there"},
+    ]
+
+
+def test_a_checkout_with_work_that_this_machine_lacks_stays_and_the_rest_goes(hosted):
+    repo, folder, checkout, scratch, trial, backup = hosted
+    commit(checkout, "three")
+    result = clean("prices", "--remote-host", "oci-box")
+    assert (checkout / "three").exists() and "is not in main" in kept(result)[str(checkout)]
+    assert not scratch.exists() and not trial.exists()
+
+
+def test_a_backup_or_a_kept_file_inside_a_checkout_keeps_it(hosted):
+    repo, folder, checkout, scratch, trial, backup = hosted
+    (checkout / "result.db").write_text("ignored by git")
+    assert call("keep", "prices", checkout / "result.db", "--because", "F5", "--remote-host", "oci-box")["changed"]
+    result = clean("prices", "--remote-host", "oci-box", "--discard-ignored")
+    assert (checkout / "result.db").exists() and "it contains" in kept(result)[str(checkout)] and "kept: F5" in kept(result)[str(checkout)]
+
+
+def test_a_process_that_opens_the_checkout_between_the_two_stages_stops_its_removal(hosted, monkeypatch):
+    """The real removal function: its last look on the host is the cleanup's own."""
+    repo, folder, checkout, scratch, trial, backup = hosted
+    script = remote_worktree._host_script
+    started = []
+
+    def open_first(host, action, *arguments, **options):
+        if action == "delete":
+            code = "import time; print('ready', flush=True); time.sleep(60)"
+            process = subprocess.Popen([sys.executable, "-c", code], cwd=checkout, stdout=subprocess.PIPE, text=True)
+            process.stdout.readline()
+            started.append(process)
+        return script(host, action, *arguments, **options)
+
+    monkeypatch.setattr(remote_worktree, "_host_script", open_first)
+    try:
+        result = clean("prices", "--remote-host", "oci-box")
+    finally:
+        for process in started:
+            process.kill()
+            process.wait()
+    assert started and (checkout / "two").exists()
+    assert "must stay: in use: PID" in kept(result)[str(checkout)]
+    assert "roadmap/prices" in git(repo, "branch")

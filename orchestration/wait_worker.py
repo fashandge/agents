@@ -96,7 +96,14 @@ REASONS = {
     "stopped": "idle, with no background job",
     "context_full": "idle because its context is full, as its screen says; it goes on after /compact",
     "blocked": "a dialog or question is open in its pane",
-    "gone": "the pane has closed or its agent has exited",
+    "gone": (
+        "the pane has closed or its agent has exited; or, with saw, the pane holds another agent or session now, "
+        "or the worker's session is in several panes or another folder: then send no message there before you have looked"
+    ),
+    "restarted": (
+        "the worker's session runs in a new process, in the handle given here: its machine or herdr restarted and "
+        "resumed it, and its background jobs, waits and timers are gone. Send it the restart message with --send-file"
+    ),
     "reviewers_idle": "idle with background jobs, but none of its reviewers has worked for --reviewers-idle-minutes",
     "waiting_too_long": "idle for --max-idle-minutes, but its background jobs still run",
     "needs_you_now": (
@@ -138,6 +145,7 @@ REPORT_TRIES, REPORT_RETRY_SECONDS = 3, 10
 SCREEN_LINES = 15
 SCREEN_REASONS = ("blocked", "context_full", "send_failed")
 MISSING_CHECKS = 3
+RESTORE_SECONDS = 300  # after a restart, herdr resumes a session only once a client has attached to it again
 FAILED_CHECKS = 20
 HELPER_START_SECONDS = 60
 HELPERS = ("codex", "codex-code-mode-host", "node_repl", "caffeinate")
@@ -394,6 +402,21 @@ def list_processes(machine: Machine) -> dict[int, dict[str, Any]]:
 def agent_pid(machine: Machine, pane_id: str) -> int:
     info = machine.herdr("pane", "process-info", "--pane", pane_id)
     return info["process_info"]["foreground_process_group_id"]
+
+
+def process_start(machine: Machine, pid: int) -> str:
+    """Return the start time of a process on that machine as ``ps`` prints it; with the PID it names one process."""
+    result = machine.run(["ps", "-o", "lstart=", "-p", str(pid)], check=False)
+    return " ".join(result.stdout.split())
+
+
+def pane_exists(machine: Machine, pane_id: str) -> bool:
+    """Say whether herdr still has the pane, with or without an agent in it."""
+    return any(pane.get("pane_id") == pane_id for pane in machine.herdr("pane", "list").get("panes", []))
+
+
+def _session(record: dict[str, Any] | None) -> str | None:
+    return ((record or {}).get("agent_session") or {}).get("value")
 
 
 def background_jobs(pid: int, processes: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
@@ -728,9 +751,9 @@ def check_same_item(worker: dict[str, Any], status_file: HostFile) -> None:
 
 def describe(worker: dict[str, Any], reason: str) -> dict[str, Any]:
     """Begin a result.  A worker on a host has its host and its session, by which it is found again after a restart."""
-    remote = {
-        "host": worker["host"], "session": (worker.get("agent_session") or {}).get("value"),
-    } if worker.get("host") else {}
+    remote = {"host": worker["host"]} if worker.get("host") else {}
+    if worker.get("host") or reason == "restarted":
+        remote["session"] = _session(worker)
     return {
         "handle": worker["pane_id"], **remote, "reason": reason, "meaning": REASONS[reason],
         "title": worker.get("terminal_title_stripped"),
@@ -751,12 +774,23 @@ def wait(
     ``status_file``, a worker that is idle with a job ends the wait when the first line
     of its status asks for the caller, as ``NEEDS (n)``, and no wait has reported that line.  The
     caller notes the line as reported once it is sure to print it (``note_requests``).
+
+    The wait knows the worker as it was at the beginning: its agent, session ID, folder and process.  herdr
+    gives a pane a new terminal when it restores it, and resumes the session in a new process.  So a worker
+    whose terminal is gone is looked for by its session, and a worker whose process is another one is
+    ``restarted``, if agent, session and folder are still the same.  Anything else that changed is ``gone``,
+    with what was seen: somebody may have started another agent there.
     """
     started = clock()
     waiting_for: str | None = None
-    idle_since = stopped_since = reviewers_idle_since = unreachable_since = None
+    idle_since = stopped_since = reviewers_idle_since = unreachable_since = missing_since = None
     reviewers: list[dict[str, Any]] = []
     missing = failed = 0
+    was_unreachable = False
+    # What the worker was when the wait began; its process is taken at the first check that finds it.
+    known = None if worker is None else {
+        "agent": worker.get("agent"), "session": _session(worker), "cwd": worker.get("cwd"), "process": None,
+    }
 
     def outcome(reason: str) -> dict[str, Any]:
         assert worker is not None
@@ -777,6 +811,13 @@ def wait(
             # All that is read from the worker's machine is read here, so that a machine that fails is met in one place.
             agents = list_agents(machine)
             found = find_agent(agents, handle, worker and worker.get("terminal_id"))
+            process = pane_there = None
+            if found is not None:
+                pid = agent_pid(machine, found["pane_id"])
+                same = known is not None and known["process"] is not None and known["process"]["pid"] == pid
+                process = known["process"] if same else {"pid": pid, "started_at": process_start(machine, pid)}
+            elif worker is not None:
+                pane_there = pane_exists(machine, worker["pane_id"])
             idle = found is not None and found.get("agent_status") in ("idle", "done")
             job = waits_for(found, machine) if idle else None
             settled = idle and job is None and stopped_since is not None and clock() - stopped_since >= settle_seconds
@@ -789,6 +830,7 @@ def wait(
             if worker is None:
                 raise
             unreachable_since = clock() if unreachable_since is None else unreachable_since
+            was_unreachable = True
             if clock() - unreachable_since >= unreachable_seconds:
                 return outcome("unreachable")
             stopped_since = None  # nobody saw whether it worked meanwhile
@@ -804,12 +846,39 @@ def wait(
         if found is None:
             if worker is None:
                 raise no_agent(handle, agents)
+            assert known is not None
+            elsewhere = [a for a in agents if known["session"] and _session(a) == known["session"]]
+            if len(elsewhere) == 1 and elsewhere[0].get("cwd") == known["cwd"] and elsewhere[0].get("agent") == known["agent"]:
+                worker = elsewhere[0]
+                return outcome("restarted")
+            if elsewhere:
+                panes = ", ".join(f"{a['pane_id']} ({a.get('agent')}, {a.get('cwd')})" for a in elsewhere)
+                return {**outcome("gone"), "saw": f"the worker's terminal is gone, and its session {known['session']} is in {panes}"}
             missing += 1
-            if missing >= MISSING_CHECKS:
+            missing_since = clock() if missing_since is None else missing_since
+            # A pane that is still there without its agent, or a machine that did not answer for a while, may be in a
+            # restore: herdr resumes the session when a client has attached again.
+            patient = known["session"] is not None and (was_unreachable or pane_there)
+            if missing >= MISSING_CHECKS and (not patient or clock() - missing_since >= RESTORE_SECONDS):
                 return outcome("gone")
             sleep(poll_seconds)
             continue
-        worker, missing, now = found, 0, clock()
+        if known is None:
+            known = {"agent": found.get("agent"), "session": _session(found), "cwd": found.get("cwd"), "process": process}
+        elif known["process"] is None:
+            known["process"] = process
+        elif process != known["process"]:
+            worker = found
+            if known["session"] and (found.get("agent"), _session(found), found.get("cwd")) == (known["agent"], known["session"], known["cwd"]):
+                return outcome("restarted")
+            return {
+                **outcome("gone"),
+                "saw": f"the pane has another process now: {found.get('agent')} with session {_session(found)} in "
+                       f"{found.get('cwd')}; the worker was {known['agent']} with session {known['session']} in {known['cwd']}",
+            }
+        if known["session"] is None:
+            known["session"] = _session(found)  # a new agent has none until its first turn
+        worker, missing, missing_since, now = found, 0, None, clock()
         if worker.get("agent_status") == "blocked":
             return outcome("blocked")
         if idle:
@@ -933,7 +1002,7 @@ def as_text(result: dict[str, Any], *, full_status: bool = False) -> str:
         lines.append(f"request: {result.get('request') or NOT_STATED}")
     elif result.get("request"):
         lines.append(f"request: {result['request']}")
-    for key in ("session", "sent", "queued", "send_error", "waited_seconds", "waiting_for", "status_file_age_seconds", "status_error"):
+    for key in ("session", "saw", "sent", "queued", "send_error", "waited_seconds", "waiting_for", "status_file_age_seconds", "status_error"):
         if result.get(key) is not None:
             lines.append(f"{key}: {result[key]}")
     if result.get("reviewers"):

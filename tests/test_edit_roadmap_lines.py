@@ -261,29 +261,76 @@ def test_two_edits_of_one_line_in_a_minute_get_two_titles_in_the_archive(files):
 
 def test_glance_set_replaces_one_list_with_its_second_line_and_stamps_as_of(files):
     roadmap, archive = files
-    result = edit(files, "glance", "2 second item: approved,\nwaits for the merge.", set="in-flight")
+    result = edit(files, "glance", "1 first item, 2 second item: both live,\nand checked.", set="finished")
 
     text = roadmap.read_text()
     assert "As of 2026-01-02 03:04. Last shown: 2026-01-01 09:00.\n" in text
-    assert "- **In flight:** 2 second item: approved,\n  waits for the merge.\n- **Next:**" in text
-    assert "goes on in a second line" not in text and "goes on in a second line" in archive.read_text()
-    assert result["as_of"] == "2026-01-02 03:04" and result["set"] == "In flight" and "block" not in result
+    assert "- **Finished:** 1 first item, 2 second item: both live,\n  and checked.\n- **In flight:**" in text
+    assert "1 first item. Live." not in text and "1 first item. Live." in archive.read_text()
+    assert result["as_of"] == "2026-01-02 03:04" and result["set"] == "Finished" and "block" not in result
 
 
 def test_glance_set_puts_lines_that_are_list_items_below_the_label_one_item_on_each_line(files):
     roadmap, archive = files
-    given = "  - 2 second item: approved,\n    waits for the merge\n  - 3 third item: planning"
+    given = "  - 2 (second): approved,\n    waits for the merge\n  - 3 (third): planning"
     result = edit(files, "glance", given, set="in-flight", shown=True)
 
-    below = "- **In flight:**\n  - 2 second item: approved,\n    waits for the merge\n  - 3 third item: planning\n- **Next:**"
+    below = "- **In flight:**\n  - 2 (second): approved,\n    waits for the merge\n  - 3 (third): planning\n- **Next:**"
     assert below in roadmap.read_text() and below in result["block"]
     assert "goes on in a second line" in archive.read_text()
     assert result["chars"] == sum(map(len, below.split("\n")[:-1]))
 
-    again = edit(files, "glance", "- 2 second item: merged", set="in-flight")  # the list as a whole is one entry
-    assert "- **In flight:**\n  - 2 second item: merged\n- **Next:**" in roadmap.read_text()
-    assert "3 third item: planning" not in roadmap.read_text() and "3 third item: planning" in archive.read_text()
+    again = edit(files, "glance", "- 2 (second): merged", set="in-flight")  # the list as a whole is one entry
+    assert "- **In flight:**\n  - 2 (second): merged\n- **Next:**" in roadmap.read_text()
+    assert "3 (third): planning" not in roadmap.read_text() and "3 (third): planning" in archive.read_text()
     assert again["lines"] == "10-13"
+
+
+def test_glance_set_asks_for_the_number_and_the_short_name_of_each_unfinished_item(files):
+    roadmap, archive = files
+    before = roadmap.read_text()
+    for given in ("- 2 second item: approved", "- 2: approved", "2 (second): approved", "- (second) 2: approved", "- 2 (second) approved"):
+        with pytest.raises(handoff.HandoffError) as caught:
+            edit(files, "glance", given, set="in-flight")
+        assert 'the list "In flight" has one line for each item' in str(caught.value)
+        assert '"- 8 (one-table): step 2 in review"' in str(caught.value) and given in str(caught.value)
+    with pytest.raises(handoff.HandoffError) as caught:
+        edit(files, "glance", "- 2 (second): ready\n- 01-02 07:30: a check\n- 3b third: waits", set="in-flight")
+    assert "- 01-02 07:30: a check; - 3b third: waits" in str(caught.value) and "- 2 (second)" not in str(caught.value)
+    assert roadmap.read_text() == before and not archive.exists()
+
+    edit(files, "glance", "- 2 (second): ready\n  for its merge\n- 3b (third-b): waits for item 2 (second)", set="in-flight")
+    assert "  - 3b (third-b): waits for item 2 (second)\n" in roadmap.read_text()
+    edit(files, "glance", "Nothing.", set="in-flight")
+    assert "- **In flight:** Nothing.\n" in roadmap.read_text()
+
+
+def test_glance_set_next_takes_an_item_or_a_date_at_the_beginning_of_a_line(files):
+    roadmap, _ = files
+    given = "- 01-02 07:30: the check of the nightly run, then item 2 (second) is merged\n- 2027-01-03 the user is back\n- 4 (fourth): starts after it"
+    edit(files, "glance", given, set="next")
+    assert "- **Next:**\n  - 01-02 07:30: the check" in roadmap.read_text()
+    for given in ("- later: the three smaller items", "- tomorrow 07:30: the check", "- 4 fourth: starts"):
+        with pytest.raises(handoff.HandoffError) as caught:
+            edit(files, "glance", given, set="next")
+        assert "or with a date" in str(caught.value) and given in str(caught.value)
+
+
+@pytest.mark.parametrize("which", ["in-flight", "next"])
+def test_glance_set_refuses_an_item_that_is_mentioned_without_its_short_name(files, which):
+    with pytest.raises(handoff.HandoffError) as caught:
+        edit(files, "glance", "- 2 (second): waits for item 3 and for item 4, not for item 5 (fifth)", set=which)
+    assert "mentions an item without its short name: item 3, item 4. Write" in str(caught.value)
+
+
+def test_glance_shown_says_which_list_still_has_the_old_form(files):
+    roadmap, _ = files
+    result = edit(files, "glance", shown=True)
+    assert result["old_form"] == ["In flight"] and result["block"].startswith("As of ")  # "Next" begins with a date
+    edit(files, "glance", "- 2 (second): in review", set="in-flight")
+    assert "old_form" not in edit(files, "glance", shown=True)
+    roadmap.write_text(roadmap.read_text().replace("- **Next:** 01-02 07:30 the check", "- **Next:** later the check"))
+    assert edit(files, "glance", shown=True)["old_form"] == ["Next"]
 
 
 def test_glance_shown_stamps_last_shown_only_and_returns_the_block(files):
@@ -520,7 +567,9 @@ def test_the_command_prints_one_line_with_text_and_one_json_object_without(files
     assert code == 0 and json.loads(out)["lines"] == "38" and out.count("\n") == 1
 
     code, out, _ = run_main(monkeypatch, capsys, files, ["glance", "--shown", "--text"])
-    assert out.startswith("glance: As of 2026-01-01 10:00, Last shown 2026-01-02 03:04\nAs of 2026-01-01 10:00. Last shown: 2026-01-02 03:04.\n\n- **Finished:**")
+    first, rest = out.split("\n", 1)
+    assert first.startswith("glance: As of 2026-01-01 10:00, Last shown 2026-01-02 03:04; old form: In flight: set that list again")
+    assert rest.startswith("As of 2026-01-01 10:00. Last shown: 2026-01-02 03:04.\n\n- **Finished:**")
 
     code, out, _ = run_main(monkeypatch, capsys, files, ["show", "--under", "## Rules", "--text"])
     assert (code, out) == (0, "## Rules\n")
@@ -613,12 +662,12 @@ def test_an_example_in_fenced_code_is_no_second_try_and_no_entry(with_code):
 
 def test_glance_keeps_the_block_outside_fenced_code(with_code):
     roadmap, _ = with_code
-    result = edit(with_code, "glance", "the real one, later", set="next", shown=True)
+    result = edit(with_code, "glance", "- 01-03: the real one, later", set="next", shown=True)
 
     text = roadmap.read_text()
     assert "```\nAs of 2026-01-01 08:00. Last shown: 2026-01-01 08:00.\n\n- **Next:** an example\n```" in text
-    assert text.endswith("As of 2026-01-02 03:04. Last shown: 2026-01-02 03:04.\n\n- **Next:** the real one, later\n")
-    assert result["block"] == "As of 2026-01-02 03:04. Last shown: 2026-01-02 03:04.\n\n- **Next:** the real one, later"
+    assert text.endswith("As of 2026-01-02 03:04. Last shown: 2026-01-02 03:04.\n\n- **Next:**\n  - 01-03: the real one, later\n")
+    assert result["block"] == "As of 2026-01-02 03:04. Last shown: 2026-01-02 03:04.\n\n- **Next:**\n  - 01-03: the real one, later"
 
     roadmap.write_text(LIST_WITH_CODE.split("As of 2026-01-01 10:00")[0])
     with pytest.raises(handoff.HandoffError) as caught:

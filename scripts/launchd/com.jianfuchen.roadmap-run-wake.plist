@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.jianfuchen.roadmap-run-wake</string>
+
+	<!-- Wakes the orchestrator of a roadmap run after herdr resumed its session in a new process, as after a
+	     restart of the computer: one line typed into its pane, once. With no run on record the script ends before
+	     it starts Python. zsh reads ~/.zshenv, which has the PATH with herdr; launchd's own PATH lacks it.
+	     Installed by hand, as docs/roadmap-run-wake.md says; the copy in ~/Library/LaunchAgents is what runs. -->
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/zsh</string>
+		<string>-c</string>
+		<string>exec "$HOME/projects/agents/scripts/roadmap_run.sh" wake --text</string>
+	</array>
+
+	<!-- At login and every two minutes: herdr is opened some time after the login, and a restart of herdr alone
+	     loses the same things as one of the computer. -->
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StartInterval</key>
+	<integer>120</integer>
+
+	<key>ProcessType</key>
+	<string>Background</string>
+
+	<key>StandardOutPath</key>
+	<string>/Users/jianfuchen/Library/Logs/roadmap-run-wake.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/jianfuchen/Library/Logs/roadmap-run-wake.log</string>
+</dict>
+</plist>

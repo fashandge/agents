@@ -61,6 +61,13 @@ STAMP = re.compile(rf"^(\s*As of )({TIME})(\. Last shown: )({TIME})(\.\s*)$")
 STAMP_LIKE = re.compile(r"^\s*As of .*Last shown:")
 LIST_ITEM = re.compile(r"^([ \t]*)(?:[-*+]|\d+[.)])[ \t]+\S")
 BULLET = re.compile(r"^[ \t]*[-*+][ \t]+\S")
+# The lists of the items that are not finished name each item with its short name, so that the user knows which is which.
+GLANCE_NAMED = ("in-flight", "next")
+ITEM_LINE = re.compile(r"^- \d+[a-z]? \([^()\s][^()]*\): \S")
+DATE_LINE = re.compile(r"^- (?:\d{4}-)?\d{2}-\d{2}(?: \d{2}:\d{2})?[:, ] ?\S")
+ITEM_WITHOUT_NAME = re.compile(r"\bitem (\d+[a-z]?)\b(?! \()")
+NO_ITEMS = re.compile(r"^nothing\b", re.IGNORECASE)
+ITEM_FORM = '"- 8 (one-table): step 2 in review"'
 UNESCAPED_PIPE = re.compile(r"(?<!\\)\|")
 TITLE_START = 60
 BELOW_SHOWN = 60
@@ -345,6 +352,52 @@ def glance_block(lines: list[str], heads: dict[int, tuple[int, str]], scope: tup
     return lines[stamp:end]
 
 
+def glance_faults(which: str, text: list[str]) -> list[str]:
+    """Say what in a list of unfinished items does not name its items as the user reads them.
+
+    Each item has a line that begins with its number and its short name; in "Next" a line may begin with a date
+    instead.  Another item is mentioned with its short name too.  A list without items is the one word "Nothing.".
+    """
+    label = GLANCE_LISTS[which]
+    if len([line for line in text if line.strip()]) == 1 and NO_ITEMS.match(text[0].strip()):
+        return []
+    margin = min(indent(line) for line in text if line.strip())
+    items = [line[margin:] for line in text if line.strip() and indent(line) == margin]
+    dated = " or with a date, \"- 12-31 07:33: the check of the nightly run\"" if which == "next" else ""
+    wrong = [line for line in items if not (ITEM_LINE.match(line) or (which == "next" and DATE_LINE.match(line)))]
+    faults = []
+    if wrong:
+        faults.append(
+            f'the list "{label}" has one line for each item, which begins with the item\'s number and its short name, '
+            f"{ITEM_FORM}{dated}; the short name is the item's label without its number. These lines do not: "
+            + "; ".join(archive_roadmap_parts.shown(line) for line in wrong)
+        )
+    bare = sorted({found for line in text for found in ITEM_WITHOUT_NAME.findall(line)})
+    if bare:
+        faults.append(
+            f'the list "{label}" mentions an item without its short name: item {", item ".join(bare)}. '
+            'Write "item 8 (one-table)"'
+        )
+    return faults
+
+
+def old_form(lines: list[str], heads: dict[int, tuple[int, str]], scope: tuple[int, int]) -> list[str]:
+    """Return the labels of the lists of unfinished items that a roadmap still has in the form before the short names."""
+    code = code_ends(lines)
+    found = []
+    for which in GLANCE_NAMED:
+        label = GLANCE_LISTS[which]
+        starts = [index for index in range(*scope) if index not in code and lines[index].startswith(f"- **{label}:**")]
+        if len(starts) != 1:
+            continue
+        first = lines[starts[0]][len(f"- **{label}:**"):].strip()
+        below = lines[starts[0] + 1:entry_end(lines, heads, code, starts[0])]
+        text = ([f"- {first}"] if first and not NO_ITEMS.match(first) else [first] if first else []) + below
+        if text and glance_faults(which, text):
+            found.append(label)
+    return found
+
+
 def unique_title(title: str, taken: dict[str, tuple[int, int]]) -> str:
     found, number = title, 1
     while found in taken:
@@ -469,6 +522,10 @@ def plan(roadmap_text: str, archive_text: str | None, action: dict[str, Any], ro
         if which is not None:
             label = GLANCE_LISTS[which]
             text = with_time(given_lines(action.get("text")), clock)
+            if which in GLANCE_NAMED:
+                faults = glance_faults(which, text)
+                if faults:
+                    raise refuse(faults)
             start = one_start(lines, code, f"- **{label}:**", scope, lines[scope[0]].strip(), f"--set {which}")
             end = entry_end(lines, heads, code, start)
             if BULLET.match(text[0]):  # one item on each line: the label stands alone, and the items below it
@@ -531,6 +588,9 @@ def plan(roadmap_text: str, archive_text: str | None, action: dict[str, Any], ro
     if do == "glance" and action.get("shown"):
         new_heads = archive_roadmap_parts.headings(kept)
         result["block"] = "\n".join(glance_block(kept, new_heads, *glance(kept, new_heads)))
+        stale = old_form(kept, new_heads, glance(kept, new_heads)[0])
+        if stale:
+            result["old_form"] = stale
     if result.get("chars", 0) > LONG_ENTRY and result["changed"]:
         result["long"] = f"{result['chars']:,} characters in one entry"
     result.update(roadmap_bytes_before=len(roadmap_text.encode()), roadmap_bytes=len(new_roadmap.encode()))
@@ -754,7 +814,12 @@ def as_text(result: dict[str, Any]) -> str:
         told = [f"As of {result['as_of']}, Last shown {result['last_shown']}"]
         if result.get("set"):
             told.append(f"list \"{result['set']}\" {sizes}{before}")
-        line = "glance: " + "; ".join(told) if result["changed"] else "unchanged: the block has these times already"
+        if result.get("old_form"):
+            told.append(
+                f"old form: {', '.join(result['old_form'])}: set that list again before you show the block, each item as "
+                f"{ITEM_FORM}"
+            )
+        line = "glance: " + "; ".join(told) if result["changed"] or result.get("old_form") else "unchanged: the block has these times already"
     elif not result["changed"]:
         line = f"unchanged: the roadmap already has this, {where}"
     elif do == "add":
@@ -882,11 +947,15 @@ def build_parser() -> argparse.ArgumentParser:
         'nothing but the two times, and the lists that begin "- **Finished:**", "- **In flight:**" and "- **Next:**".\n'
         'Text for --set whose lines begin with "- " becomes a list below the label, one item on each line; other\n'
         "text stays in the label's line.\n"
+        f'For "in-flight" and "next" each item has a line that begins with its number and its short name, {ITEM_FORM};\n'
+        'a line of "next" may begin with a date instead, "- 12-31 07:33: the check of the nightly run"; another item is\n'
+        'mentioned as "item 8 (one-table)"; a list without items is the one word "Nothing.". Anything else is refused.\n'
+        "--shown also prints a block that was written before this rule, and then says \"old form\" and which list.\n"
         "At least one of --set, --as-of and --shown is needed.\n\n" + NEW_TEXT_HELP + "\n" + KEPT_HELP,
         [writes],
         "edit_roadmap_lines.sh docs/roadmap.md glance --set in-flight --text <<'EOF'\n"
-        "- 9 earnings dates: live, check 12-30 07:33\n"
-        "- 8 one price table: step 2 in review\n"
+        "- 9 (earnings-dates): live, check 12-30 07:33\n"
+        "- 8 (one-table): step 2 in review\n"
         "EOF\n"
         'glance: As of 2026-12-29 08:42, Last shown 2026-12-29 07:35; list "In flight" 1,114 -> 104 characters; old wording: archive.md',
     )

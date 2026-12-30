@@ -1,0 +1,807 @@
+"""The part of an item's cleanup that runs on the machine where the item's things are.
+
+It uses nothing but the standard library and git, because ``item_cleanup`` sends this file's source to another
+host through ``ssh <host> python3 -c``, where the repository may be an older copy or missing.  On this machine
+``item_cleanup`` imports it.  ``remote_worktree`` sends the same source before its own script, so that the last look
+before a checkout is deleted is the one that is made here (``guard_faults``).
+
+An item is named by its folder below ``~/worktrees``.  Its record, ``<state>/item_cleanup/<item>.json``, lists what
+the item made for its work: a path, its kind, and which object the path was when it was recorded.  Nothing is
+deleted that no record names; no name and no age is ever a reason.
+
+What ``clean`` never deletes, it protects: a backup; a path marked with ``keep``; a path that is another object
+than the one recorded, or is reached through a link; a path that another item has recorded; a path that a
+process uses; a worktree with work that is not committed or not merged; a repository, found anywhere inside what
+would be deleted, that holds work of its own.  Protection covers everything below a protected path, and reaches the
+folders around it: a folder that contains one is emptied around it, and a worktree that contains one stays whole.
+A look that fails protects: what cannot be seen is never taken for nothing.
+
+Every path is looked at twice: once for the plan, which a dry run prints, and again right before it is deleted.
+"""
+
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+
+VERSION = 1
+FOLDER = "item_cleanup"
+ITEM = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+KINDS = ("worktree", "checkout", "scratch", "trial-data", "backup")
+EMPTIED = ("scratch", "trial-data")  # kinds whose folder goes with what is in it
+CACHES = ("__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache")
+LSOF = ("/usr/sbin/lsof", "/usr/bin/lsof")
+HELPER = re.compile(r"(\d+)@(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)")
+MAC_MAIN = "refs/remotes/mac/"  # where a checkout on a host has the main branch of the machine that made it
+ENVIRONMENT = {**os.environ, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
+
+
+class Refused(Exception):
+    """The call does not fit; nothing was changed."""
+
+
+class Unknown(Exception):
+    """Something could not be looked at.  It is never taken for nothing: what it concerns is protected."""
+
+
+def home():
+    return os.path.realpath(os.path.expanduser("~"))
+
+
+def state_dir():
+    return os.path.join(os.environ.get("AGENTS_STATE_DIR") or os.path.join(home(), ".local/state/agents"), FOLDER)
+
+
+def now():
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def run(argv, cwd=None, timeout=120):
+    try:
+        return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, env=ENVIRONMENT, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Unknown(argv[0] + " failed: " + str(exc))
+
+
+def git(path, *arguments, nothing=()):
+    """Return git's output.  Only an exit status in "nothing" means that there is none; any other failure ends the look."""
+    done = run(["git", "-C", path, *arguments])
+    if done.returncode and done.returncode not in nothing:
+        raise Unknown("git " + arguments[0] + " failed in " + path + ": " + (done.stderr or done.stdout).strip())
+    return "" if done.returncode else done.stdout
+
+
+def under(path, top):
+    """Say whether path is top or lies below it."""
+    return path == top or path.startswith(top.rstrip(os.sep) + os.sep)
+
+
+def identity(path):
+    """Which object a path is: its device and inode, and whether it is a folder.  A link is the link itself."""
+    seen = os.lstat(path)
+    return {"dev": seen.st_dev, "ino": seen.st_ino, "is_dir": stat.S_ISDIR(seen.st_mode), "is_link": stat.S_ISLNK(seen.st_mode)}
+
+
+def device(path):
+    """The file system that a path is on."""
+    return os.lstat(path).st_dev
+
+
+def size(path):
+    """The bytes that a path takes on disk, without following a link."""
+    try:
+        seen = os.lstat(path)
+    except OSError:
+        return 0
+    total = seen.st_blocks * 512
+    if stat.S_ISDIR(seen.st_mode):
+        for root, folders, files in os.walk(path):
+            for name in folders + files:
+                try:
+                    total += os.lstat(os.path.join(root, name)).st_blocks * 512
+                except OSError:
+                    pass
+    return total
+
+
+# ---- the records
+
+
+def record_file(item):
+    if not ITEM.fullmatch(item or ""):
+        raise Refused("the item " + repr(item) + " must be a folder name of letters, digits, dots, - and _, as below ~/worktrees")
+    return os.path.join(state_dir(), item + ".json")
+
+
+def read_record(item):
+    path = record_file(item)
+    try:
+        with open(path, encoding="utf-8") as lines:
+            record = json.load(lines)
+    except FileNotFoundError:
+        return {"version": VERSION, "item": item, "paths": [], "kept": []}
+    except (OSError, ValueError) as exc:
+        raise Unknown("the record " + path + " cannot be read: " + str(exc))
+    if not isinstance(record, dict) or record.get("version") != VERSION:
+        raise Unknown("the record " + path + " is not one of this command's (version " + str(VERSION) + ")")
+    return record
+
+
+def write_record(record):
+    path = record_file(record["item"])
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temporary = path + "." + str(os.getpid()) + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as lines:
+        json.dump(record, lines, ensure_ascii=False, indent=1)
+        lines.write("\n")
+    os.replace(temporary, path)
+
+
+def other_records(item):
+    """Every other item's record on this machine.  One that cannot be read ends the look."""
+    found = []
+    try:
+        names = sorted(os.listdir(state_dir()))
+    except FileNotFoundError:
+        return found
+    for name in names:
+        if name.endswith(".json") and name[:-5] != item and ITEM.fullmatch(name[:-5]):
+            found.append(read_record(name[:-5]))
+    return found
+
+
+def checked_path(path):
+    """Return a path that may be recorded or kept, or refuse it."""
+    path = os.path.expanduser(path)
+    if not os.path.isabs(path):
+        raise Refused(path + " is not an absolute path")
+    path = os.path.normpath(path)
+    if not os.path.lexists(path):
+        raise Refused(path + " does not exist: record a thing when it is there")
+    if os.path.realpath(path) != path:
+        raise Refused(path + " is reached through a link, it is really " + os.path.realpath(path) + ": record the real path")
+    if ".git" in path.split(os.sep):
+        raise Refused(path + " lies inside a .git folder")
+    own = home()
+    roots = [own, state_dir(), os.path.join(own, "skills"), os.path.join(own, "dotfiles"), os.path.join(own, "worktrees")]
+    projects = os.path.join(own, "projects")
+    if os.path.isdir(projects):
+        roots += [projects] + [os.path.join(projects, name) for name in os.listdir(projects)]
+    for root in roots:
+        if under(root, path):
+            raise Refused(path + " is " + root + " or a folder around it: that is never an item's to delete")
+    return path
+
+
+def record(item, path, kind, repo=None, branch=None, note=None):
+    """Note that the item made this path.  The same call a second time changes nothing."""
+    if kind not in KINDS:
+        raise Refused("the kind " + repr(kind) + " is not one of " + ", ".join(KINDS))
+    path = checked_path(path)
+    is_clone = os.path.isdir(os.path.join(path, ".git"))
+    is_worktree = os.path.isfile(os.path.join(path, ".git"))
+    if kind in ("worktree", "checkout") and not (repo and branch):
+        raise Refused("a " + kind + " is recorded with --repo and --branch: the repository that it belongs to, and the item's branch")
+    if kind == "worktree" and not is_worktree:
+        raise Refused(path + " is not a git worktree (git worktree add): its .git is not a file")
+    if kind == "worktree":
+        common = os.path.realpath(os.path.join(path, git(path, "rev-parse", "--git-common-dir").strip()))
+        if common != os.path.join(os.path.realpath(os.path.expanduser(repo)), ".git"):
+            raise Refused(path + " is a worktree of " + os.path.dirname(common) + ", not of " + repo)
+        repo = os.path.realpath(os.path.expanduser(repo))
+    if kind == "checkout" and not is_clone:
+        raise Refused(path + " is not a repository of its own (remote_worktree.sh create)")
+    if kind in EMPTIED and (is_clone or is_worktree):
+        raise Refused(
+            path + " is a repository: record a worktree as worktree and a host's checkout as checkout. A clone that a worker made "
+            "for a trial is recorded with the folder that holds it, and goes only when it holds no work of its own"
+        )
+    mine = read_record(item)
+    for entry in mine["paths"]:
+        if entry["path"] == path:
+            if entry["kind"] != kind or (kind in ("worktree", "checkout") and entry.get("branch") != branch):
+                raise Refused(path + " is recorded for this item as " + entry["kind"] + (" on " + str(entry.get("branch")) if entry.get("branch") else "") + ": one path has one record")
+            return {"recorded": path, "kind": kind, "changed": False}
+    for other in other_records(item):
+        for entry in other["paths"]:
+            if entry["path"] == path and not (kind == entry["kind"] == "worktree" and entry.get("branch") != branch):
+                raise Refused(
+                    path + " is recorded for item " + other["item"] + " as " + entry["kind"]
+                    + ": only a worktree can be two items', each with its own branch"
+                )
+    entry = {"path": path, "kind": kind, **identity(path), "recorded_at": now()}
+    for key, value in (("repo", repo), ("branch", branch), ("note", note)):
+        if value:
+            entry[key] = value
+    result = {"recorded": path, "kind": kind, "changed": True}
+    if kind == "backup":
+        around = [
+            e["path"] for r in [mine] + other_records(item) for e in r["paths"]
+            if e["kind"] in EMPTIED + ("worktree", "checkout") and e["path"] != path and under(path, e["path"])
+        ]
+        if around:
+            result["misplaced"] = (
+                "it lies inside " + around[0] + ", which the cleanup empties. It is protected there; move it beside the data "
+                "that it backs up and record it again"
+            )
+    mine["paths"].append(entry)
+    write_record(mine)
+    return result
+
+
+def keep(item, path, because=None, no_longer=False):
+    """Mark a path as still needed, or take that back."""
+    path = os.path.normpath(os.path.expanduser(path))
+    mine = read_record(item)
+    before = [entry for entry in mine["kept"] if entry["path"] == path]
+    if no_longer:
+        mine["kept"] = [entry for entry in mine["kept"] if entry["path"] != path]
+        write_record(mine)
+        return {"kept": path, "no_longer": True, "changed": bool(before)}
+    if not because:
+        raise Refused("keep needs --because: what still needs the path, such as a future item")
+    path = checked_path(path)
+    if not any(under(path, entry["path"]) for entry in mine["paths"]):
+        raise Refused(path + " is not inside anything that item " + item + " has recorded: nothing would delete it")
+    mine["kept"] = [entry for entry in mine["kept"] if entry["path"] != path] + [{"path": path, "because": because, "at": now()}]
+    write_record(mine)
+    return {"kept": path, "because": because, "changed": True}
+
+
+def listing(item=None, sizes=False):
+    """What is recorded, whether it is there and still the same object."""
+    records = [read_record(item)] if item else [read_record(name[:-5]) for name in sorted(os.listdir(state_dir())) if name.endswith(".json")] if os.path.isdir(state_dir()) else []
+    items = []
+    for one in records:
+        paths = []
+        for entry in one["paths"]:
+            shown = {key: entry[key] for key in ("path", "kind", "repo", "branch", "note", "recorded_at") if key in entry}
+            shown["state"] = state_of(entry)
+            if sizes:
+                shown["bytes"] = size(entry["path"])
+            paths.append(shown)
+        items.append({"item": one["item"], "paths": paths, "kept": one["kept"]})
+    return {"items": items}
+
+
+def state_of(entry):
+    try:
+        seen = identity(entry["path"])
+    except OSError:
+        return "gone"
+    if seen["is_link"] or os.path.realpath(entry["path"]) != entry["path"]:
+        return "reached through a link now"
+    if (seen["dev"], seen["ino"]) != (entry["dev"], entry["ino"]):
+        return "another object than the one recorded"
+    return "there"
+
+
+# ---- who uses a path
+
+
+def processes():
+    """Every process: its parent, its group, its start as a time of day, and its command."""
+    done = run(["ps", "-Ao", "pid=,ppid=,pgid=,lstart=,command="])
+    if done.returncode:
+        raise Unknown("ps failed: " + done.stderr.strip())
+    found = {}
+    for line in done.stdout.splitlines():
+        fields = line.split(None, 8)
+        if len(fields) < 9:
+            continue
+        try:
+            started = time.strftime("%Y-%m-%dT%H:%M:%S", time.strptime(" ".join(fields[3:8]), "%a %b %d %H:%M:%S %Y"))
+        except ValueError:
+            continue
+        found[int(fields[0])] = {"parent": int(fields[1]), "group": int(fields[2]), "started": started, "command": fields[8]}
+    return found
+
+
+def open_files():
+    """For each of the user's processes, its working folder and the files that it has open.
+
+    Raises Unknown if lsof is missing or fails: then nobody knows who uses what.
+    """
+    program = next((name for name in LSOF if os.path.exists(name)), None) or shutil.which("lsof")
+    if program is None:
+        raise Unknown("there is no lsof on this machine, so nobody knows which process uses a folder")
+    done = run([program, "-nP", "-u", str(os.getuid()), "-F", "pfn"])
+    if done.returncode or not done.stdout.startswith("p"):
+        raise Unknown("lsof failed (" + str(done.returncode) + "): " + done.stderr.strip()[:200])
+    found, pid, descriptor = {}, None, None
+    for line in done.stdout.splitlines():
+        if line.startswith("p"):
+            pid = int(line[1:])
+            found[pid] = {"cwd": None, "open": []}
+        elif line.startswith("f"):
+            descriptor = line[1:]
+        elif line.startswith("n") and pid is not None:
+            if descriptor == "cwd":
+                found[pid]["cwd"] = line[1:]
+            else:
+                found[pid]["open"].append(line[1:])
+    return found
+
+
+def idle_agents(sessions, herdr="herdr"):
+    """Return, for each named session that herdr has idle in a pane, its agent's PID; and what was wrong with the others."""
+    agents, faults = {}, []
+    if not sessions:
+        return agents, faults
+    done = run([herdr, "agent", "list"])
+    try:
+        listed = json.loads(done.stdout)["result"]["agents"]
+    except (ValueError, KeyError, TypeError):
+        return agents, ["herdr does not answer (herdr agent list), so no session's processes are passed over"]
+    for session in sessions:
+        found = [a for a in listed if ((a.get("agent_session") or {}).get("value")) == session]
+        if not found:
+            continue  # its tab is closed: it has no process to pass over
+        for agent in found:
+            if agent.get("agent_status") not in ("idle", "done"):
+                faults.append("the session " + session + " is " + str(agent.get("agent_status")) + " in " + agent["pane_id"] + ", not idle: its processes count as users")
+                continue
+            info = run([herdr, "pane", "process-info", "--pane", agent["pane_id"]])
+            try:
+                agents[session] = int(json.loads(info.stdout)["result"]["process_info"]["foreground_process_group_id"])
+            except (ValueError, KeyError, TypeError):
+                faults.append("herdr does not say which process the session " + session + " is: its processes count as users")
+    return agents, faults
+
+
+class Users:
+    """Who uses which path, looked up once for a whole look: the processes, their open files, and who is passed over."""
+
+    def __init__(self, idle_sessions=(), helpers=(), herdr="herdr"):
+        self.failed = None
+        self.notes = []
+        try:
+            self.processes = processes()
+            self.files = open_files()
+            agents, self.notes = idle_agents(list(idle_sessions), herdr)
+        except Unknown as exc:
+            self.failed = str(exc)
+            return
+        # Passed over, if they only have their working folder in a path: a named idle agent and its pane's shell ...
+        self.passed = set()
+        groups = set()
+        for pid in agents.values():
+            process = self.processes.get(pid)
+            if process is not None:
+                self.passed |= {pid, process["parent"]}
+                groups.add(process["group"])
+        # ... and a process that the caller named as a helper, if it is that process and in such an agent's group.
+        for word in helpers:
+            match = HELPER.fullmatch(word)
+            process = self.processes.get(int(match[1])) if match else None
+            if match is None:
+                self.notes.append("--helper " + word + " is not <PID>@<start> as the dry run prints it: not passed over")
+            elif process is None or process["started"] != match[2]:
+                self.notes.append("--helper " + word + ": no process with that PID and that start is there now: not passed over")
+            elif process["group"] not in groups:
+                self.notes.append("--helper " + word + " is not in the process group of a named idle session: not passed over")
+            else:
+                self.passed.add(int(match[1]))
+        self.groups = groups
+
+    def of(self, path):
+        """Return the processes that use a path, and those of a named agent's group that the caller could name as helpers."""
+        if self.failed:
+            raise Unknown(self.failed)
+        users, candidates = [], []
+        for pid, files in self.files.items():
+            if pid == os.getpid():
+                continue
+            process = self.processes.get(pid, {"command": "?", "group": None, "started": "?"})
+            opened = [name for name in files["open"] if under(name, path)]
+            if opened:
+                users.append({"pid": pid, "command": process["command"][:160], "uses": "has " + opened[0] + " open"})
+            elif files["cwd"] and under(files["cwd"], path) and pid not in self.passed:
+                one = {"pid": pid, "command": process["command"][:160], "uses": "has its working folder in " + files["cwd"]}
+                users.append(one)
+                if process["group"] in self.groups:
+                    candidates.append({**one, "helper": str(pid) + "@" + process["started"]})
+        return users, candidates
+
+
+# ---- repositories inside what would be deleted
+
+
+def main_refs(record_paths, main_branch):
+    """Where a commit counts as merged: the main branch of each repository that the item has a worktree or a checkout of."""
+    refs = []
+    for entry in record_paths:
+        if entry["kind"] == "worktree" and entry.get("repo"):
+            refs.append((entry["repo"], "refs/heads/" + main_branch))
+        elif entry["kind"] == "checkout":
+            refs.append((entry["path"], MAC_MAIN + main_branch))
+    return refs
+
+
+def merged(commit, refs):
+    """Say whether one of the main branches has the commit."""
+    for folder, ref in refs:
+        if not os.path.isdir(folder):
+            continue
+        if run(["git", "-C", folder, "cat-file", "-e", commit + "^{commit}"]).returncode != 0:
+            continue
+        if run(["git", "-C", folder, "merge-base", "--is-ancestor", commit, ref]).returncode == 0:
+            return True
+    return False
+
+
+def repository_work(path, refs, bare=False):
+    """Say what a repository holds of its own; an empty list means that it may go with the folder around it."""
+    work = []
+    if not bare and os.path.isfile(os.path.join(path, ".git")):
+        return ["it is a worktree of another repository (git worktree list there)"]
+    if not bare:
+        changed = [entry for entry in git(path, "status", "--porcelain", "-z", "--untracked-files=normal", "--no-renames").split("\0") if entry]
+        if changed:
+            work.append(str(len(changed)) + " file(s) changed or unknown to git")
+        stashes = len(git(path, "stash", "list").splitlines())
+        if stashes:
+            work.append(str(stashes) + " stash(es)")
+    if git(path, "worktree", "list", "--porcelain").count("worktree ") > 1:
+        work.append("worktrees of its own (git worktree list)")
+    names = {}
+    head = git(path, "rev-parse", "--verify", "--quiet", "HEAD", nothing=(1,)).strip()
+    if head:
+        names["HEAD"] = head
+    for line in git(path, "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/tags").splitlines():
+        commit, name = line.split(" ", 1)
+        names[name] = commit
+    loose = [name for name, commit in names.items() if not merged(commit, refs)]
+    if loose:
+        work.append("not in any main: " + ", ".join(loose[:5]) + (" and " + str(len(loose) - 5) + " more" if len(loose) > 5 else ""))
+    return work
+
+
+def is_bare_repository(path, names):
+    if not {"HEAD", "objects", "refs"} <= set(names):
+        return False
+    done = run(["git", "-C", path, "rev-parse", "--is-bare-repository"])
+    return done.returncode == 0 and done.stdout.strip() == "true"
+
+
+def repositories_in(top, refs):
+    """Walk a folder that would be deleted with what is in it, and return what must stay: path -> reason.
+
+    A repository in each of its forms, if it holds work of its own, and a folder on another file system.  No link is
+    followed.  The walk does not go into a repository: what is in it is judged by its own git.
+    """
+    stay = {}
+    own = device(top)
+    for root, folders, files in os.walk(top, followlinks=False):
+        if device(root) != own:
+            stay[root] = "it is on another file system than " + top
+            folders[:] = []
+            continue
+        try:
+            if ".git" in folders or ".git" in files:
+                work = repository_work(root, refs)
+                folders[:] = []
+            elif is_bare_repository(root, folders + files):
+                work = repository_work(root, refs, bare=True)
+                folders[:] = []
+            else:
+                continue
+        except Unknown as exc:
+            work = ["it could not be looked at: " + str(exc)]
+            folders[:] = []
+        if work:
+            stay[root] = "a repository with work of its own: " + "; ".join(work)
+    return stay
+
+
+# ---- the look at one item
+
+
+def ignored_in(path):
+    """The entries that git ignores in a worktree, without caches."""
+    entries = [e for e in git(path, "status", "--porcelain", "-z", "--ignored", "--untracked-files=normal", "--no-renames").split("\0") if e]
+    return [
+        e[3:].rstrip("/") for e in entries
+        if e.startswith("!!") and os.path.basename(e[3:].rstrip("/")) not in CACHES and not e.endswith(".pyc")
+    ]
+
+
+def worktree_faults(entry, main_branch, discard_ignored, recorded, refs):
+    """Say why a recorded git worktree must stay; an empty list means that git may remove it."""
+    path, repo, branch = entry["path"], entry.get("repo"), entry.get("branch")
+    faults = []
+    if not os.path.isfile(os.path.join(path, ".git")):
+        return ["it is not a git worktree any more"]
+    if not repo or not os.path.isdir(repo):
+        return ["its repository " + str(repo) + " is not there"]
+    listed = git(repo, "worktree", "list", "--porcelain")
+    if "worktree " + path + "\n" not in listed + "\n":
+        return ["it is not a worktree of " + repo]
+    on = git(path, "symbolic-ref", "--short", "--quiet", "HEAD", nothing=(1,)).strip()
+    if on != branch:
+        faults.append("it is on " + (on or "no branch") + ", not on " + str(branch) + ": other work stands in this folder")
+    changed = [e for e in git(path, "status", "--porcelain", "-z", "--untracked-files=normal", "--no-renames").split("\0") if e]
+    if changed:
+        faults.append(str(len(changed)) + " file(s) not committed or unknown to git: " + ", ".join(e[3:] for e in changed[:5]))
+    if run(["git", "-C", repo, "merge-base", "--is-ancestor", "refs/heads/" + str(branch), "refs/heads/" + main_branch]).returncode != 0:
+        faults.append("its branch " + str(branch) + " is not merged into " + main_branch + " of " + repo)
+    # What the item recorded inside the worktree, such as a trial copy, is judged by its own record.
+    ignored = [
+        name for name in ignored_in(path)
+        if not any(other != path and under(os.path.join(path, name), other) for other in recorded)
+    ]
+    if ignored and not discard_ignored:
+        faults.append(
+            "files that git ignores, which --discard-ignored would delete: "
+            + ", ".join(name + " (" + str(size(os.path.join(path, name))) + " bytes)" for name in ignored[:8])
+        )
+    for name in ignored if discard_ignored else []:
+        whole = os.path.join(path, name)
+        if os.path.isdir(whole) and not os.path.islink(whole):
+            for inside, reason in repositories_in(whole, refs).items():
+                faults.append(inside + " among the ignored files is " + reason)
+    return faults
+
+
+def look(item, idle_sessions=(), helpers=(), discard_ignored=False, main_branch="main", herdr="herdr", only=None):
+    """Judge every recorded path of an item: what would be deleted, and what stays and why.  Deletes nothing.
+
+    ``only`` judges one path alone, for the second look right before its deletion.
+    """
+    mine = read_record(item)
+    others = other_records(item)
+    recorded = [entry["path"] for entry in mine["paths"]]
+    refs = main_refs(mine["paths"], main_branch)
+    users = Users(idle_sessions, helpers, herdr)
+    # What is protected whatever lies around it: path -> reason.
+    protected = {}
+    for entry in mine["kept"]:
+        protected[entry["path"]] = "kept: " + entry["because"]
+    for other in others:
+        for entry in other["paths"]:
+            if os.path.lexists(entry["path"]) and any(under(entry["path"], path) or under(path, entry["path"]) for path in recorded):
+                protected.setdefault(entry["path"], "item " + other["item"] + " has recorded it")
+        for entry in other["kept"]:
+            protected.setdefault(entry["path"], "kept by item " + other["item"] + ": " + entry["because"])
+    for entry in mine["paths"]:
+        state = state_of(entry)
+        if entry["kind"] == "backup":
+            protected[entry["path"]] = "a backup: the user's to delete"
+        elif state not in ("there", "gone"):
+            protected[entry["path"]] = "it is " + state
+    judged, candidates = [], []
+    going = set()  # recorded paths that this look lets go: a folder around one does not have to stay for it
+    for entry in sorted(mine["paths"], key=lambda e: (-len(e["path"]), e["path"])):  # what lies inside comes first
+        path, kind = entry["path"], entry["kind"]
+        if only is not None and path != only:
+            continue
+        one = {"path": path, "kind": kind}
+        if state_of(entry) == "gone":
+            judged.append({**one, "action": "gone", "reason": "it is not there any more"})
+            continue
+        one["bytes"] = size(path)
+        reasons, inside = [], {}
+        if path in protected:
+            reasons.append(protected[path])
+        around = [top for top in protected if top != path and under(path, top)]
+        if around and not reasons:
+            reasons.append("it lies inside " + around[0] + ", which is protected (" + protected[around[0]] + ")")
+        if not reasons:
+            try:
+                using, could = users.of(path)
+            except Unknown as exc:
+                using, could = [{"pid": None, "command": "", "uses": "the look at the processes failed: " + str(exc)}], []
+            candidates += [c for c in could if c not in candidates]
+            if using:
+                reasons.append("in use: " + "; ".join(
+                    (("PID " + str(u["pid"]) + " " + u["command"] + " ") if u["pid"] else "") + u["uses"] for u in using[:4]
+                ) + (" and " + str(len(using) - 4) + " more" if len(using) > 4 else ""))
+            try:
+                if kind == "worktree":
+                    reasons += worktree_faults(entry, main_branch, discard_ignored, recorded, refs)
+                elif kind in EMPTIED and os.path.isdir(path) and not os.path.islink(path):
+                    inside.update(repositories_in(path, refs))
+            except Unknown as exc:
+                reasons.append("it could not be looked at: " + str(exc))
+            inside = {top: why for top, why in inside.items() if top not in going}
+            for top, reason in protected.items():
+                if top != path and under(top, path) and os.path.lexists(top):
+                    inside[top] = reason
+        if reasons:
+            judged.append({**one, "action": "keep", "reason": "; ".join(reasons)})
+        elif kind == "checkout":
+            if inside:
+                judged.append({**one, "action": "keep", "reason": "it contains " + "; ".join(top + " (" + why + ")" for top, why in sorted(inside.items()))})
+            else:
+                judged.append({**one, "action": "remove checkout", "branch": entry.get("branch"), "repo": entry.get("repo")})
+        elif inside and kind == "worktree":
+            judged.append({**one, "action": "keep", "reason": "it contains " + "; ".join(top + " (" + why + ")" for top, why in sorted(inside.items()))})
+        elif inside:
+            judged.append({**one, "action": "empty", "around": [{"path": top, "reason": why, "bytes": size(top)} for top, why in sorted(inside.items())]})
+        else:
+            judged.append({**one, "action": "remove worktree" if kind == "worktree" else "delete", **({"repo": entry.get("repo"), "branch": entry.get("branch")} if kind == "worktree" else {})})
+        if judged[-1]["action"] in ("delete", "remove worktree"):
+            going.add(path)
+        if judged[-1]["action"] == "keep" and kind == "worktree":
+            judged[-1].update(repo=entry.get("repo"), branch=entry.get("branch"))
+    return {"item": item, "paths": judged, "helpers_you_could_name": candidates, "notes": users.notes if not users.failed else [users.failed]}
+
+
+def guard_faults(guard):
+    """The last look before a host's checkout is deleted: say why it must stay after all.
+
+    ``guard`` is what ``look`` judged: the item, the path, and the options of that look.
+    """
+    try:
+        again = look(
+            guard["item"], guard.get("idle_sessions", ()), guard.get("helpers", ()), guard.get("discard_ignored", False),
+            guard.get("main_branch", "main"), only=guard["path"],
+        )
+    except (Unknown, Refused, OSError) as exc:
+        return ["the last look failed: " + str(exc)]
+    paths = again["paths"]
+    if len(paths) != 1 or paths[0]["action"] != "remove checkout":
+        return [paths[0].get("reason", "it is not recorded as this item's checkout any more") if paths else "it is not recorded for this item any more"]
+    return []
+
+
+def delete_whole(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    else:
+        os.unlink(path)
+
+
+def empty_around(top, stay):
+    """Delete what is in a folder except the paths that stay, and the folders that lead to them."""
+    def needed(path):
+        return any(under(keep_path, path) for keep_path in stay)
+
+    for name in sorted(os.listdir(top)):
+        path = os.path.join(top, name)
+        if any(under(path, keep_path) for keep_path in stay):
+            continue  # the path that stays itself, with all that is below it
+        if needed(path) and os.path.isdir(path) and not os.path.islink(path):
+            empty_around(path, stay)
+        else:
+            delete_whole(path)
+
+
+def clean(item, idle_sessions=(), helpers=(), discard_ignored=False, main_branch="main", dry_run=False, herdr="herdr"):
+    """Delete what the item has recorded and nothing protects; say what was deleted and what stays, with sizes."""
+    options = {"idle_sessions": list(idle_sessions), "helpers": list(helpers), "discard_ignored": discard_ignored, "main_branch": main_branch}
+    plan = look(item, herdr=herdr, **options)
+    deleted, kept, checkouts = [], [], []
+    for one in plan["paths"]:
+        path, action = one["path"], one["action"]
+        if action == "gone":
+            continue
+        if action == "keep":
+            stays = {"path": path, "kind": one["kind"], "bytes": one["bytes"], "reason": one["reason"]}
+            if one["kind"] == "worktree" and not dry_run:
+                stays.update(hand_over(item, one, main_branch))
+            kept.append(stays)
+            continue
+        if action == "remove checkout":
+            # Its removal belongs to the machine that has the repository: it is handed the guard for the last look.
+            checkouts.append({"path": path, "kind": "checkout", "bytes": one["bytes"], "repo": one.get("repo"), "branch": one.get("branch"), "guard": {"item": item, "path": path, **options}})
+            continue
+        if dry_run:
+            would = {"path": path, "kind": one["kind"], "bytes": one["bytes"] - sum(a["bytes"] for a in one.get("around", [])), "would": action}
+            deleted.append(would)
+            kept += [{"path": a["path"], "kind": "inside " + one["kind"], "bytes": a["bytes"], "reason": a["reason"]} for a in one.get("around", [])]
+            continue
+        # The second look, right before the deletion: the same judgment, or the path stays.
+        try:
+            again = look(item, herdr=herdr, only=path, **options)["paths"]
+        except (Unknown, Refused, OSError) as exc:
+            again = [{"action": "keep", "reason": "the second look failed: " + str(exc)}]
+        second = again[0] if again else {"action": "keep", "reason": "it is not recorded any more"}
+        if second["action"] != action or [a["path"] for a in second.get("around", [])] != [a["path"] for a in one.get("around", [])]:
+            kept.append({"path": path, "kind": one["kind"], "bytes": one["bytes"], "reason": "it changed between the look and the deletion: " + str(second.get("reason") or second["action"]) + "; run the command again"})
+            continue
+        try:
+            if action == "delete":
+                delete_whole(path)
+                deleted.append({"path": path, "kind": one["kind"], "bytes": one["bytes"]})
+            elif action == "empty":
+                stay = [a["path"] for a in one["around"]]
+                empty_around(path, stay)
+                deleted.append({"path": path, "kind": one["kind"], "bytes": one["bytes"] - size(path), "emptied": True})
+                kept += [{"path": a["path"], "kind": "inside " + one["kind"], "bytes": a["bytes"], "reason": a["reason"]} for a in one["around"]]
+            elif action == "remove worktree":
+                done = run(["git", "-C", one["repo"], "worktree", "remove", path])
+                if done.returncode != 0:
+                    kept.append({"path": path, "kind": "worktree", "bytes": one["bytes"], "reason": "git did not remove it: " + (done.stderr or done.stdout).strip()})
+                    continue
+                gone = {"path": path, "kind": "worktree", "bytes": one["bytes"]}
+                branch = run(["git", "-C", one["repo"], "branch", "-d", one["branch"]])
+                gone["branch_deleted" if branch.returncode == 0 else "branch_kept_because"] = True if branch.returncode == 0 else (branch.stderr or branch.stdout).strip()
+                deleted.append(gone)
+        except OSError as exc:
+            kept.append({"path": path, "kind": one["kind"], "bytes": size(path), "reason": "the deletion stopped: " + str(exc)})
+    result = {
+        "item": item, "dry_run": dry_run, "deleted": deleted, "kept": kept, "checkouts": checkouts,
+        "freed_bytes": sum(d["bytes"] for d in deleted), "helpers_you_could_name": plan["helpers_you_could_name"], "notes": plan["notes"],
+    }
+    if not dry_run:
+        result.update(finish(item))
+    else:
+        result["item_folder"] = folder_left(item, would_go=[d["path"] for d in deleted] + [c["path"] for c in checkouts])
+    return result
+
+
+def hand_over(item, one, main_branch):
+    """A worktree's folder stays because other work stands in it now: delete the item's own branch, if it is merged.
+
+    The folder is then no longer this item's, and its record goes, so that the other work's cleanup can take it.
+    """
+    repo, branch, path = one.get("repo"), one.get("branch"), one["path"]
+    if not repo or not branch or not os.path.isdir(repo) or not os.path.isfile(os.path.join(path, ".git")):
+        return {}
+    try:
+        on = git(path, "symbolic-ref", "--short", "--quiet", "HEAD", nothing=(1,)).strip()
+    except Unknown:
+        return {}
+    if on == branch:
+        return {}  # the folder is still on the item's branch: it stays for another reason, and so does the branch
+    if run(["git", "-C", repo, "merge-base", "--is-ancestor", "refs/heads/" + branch, "refs/heads/" + main_branch]).returncode != 0:
+        return {}
+    done = run(["git", "-C", repo, "branch", "-d", branch])
+    if done.returncode != 0:
+        return {"branch_kept_because": (done.stderr or done.stdout).strip()}
+    mine = read_record(item)
+    mine["paths"] = [entry for entry in mine["paths"] if entry["path"] != path]
+    write_record(mine)
+    return {"branch_deleted": branch, "record_dropped": "the folder is on " + (on or "no branch") + " now and is other work's"}
+
+
+def folder_left(item, would_go=()):
+    """What lies in the item's folder without a record, and whether the folder is empty."""
+    folder = os.path.join(home(), "worktrees", item)
+    if not os.path.isdir(folder) or os.path.islink(folder):
+        return {"path": folder, "there": os.path.lexists(folder), "not_recorded": []}
+    recorded = [entry["path"] for entry in read_record(item)["paths"]]
+    left = []
+    for name in sorted(os.listdir(folder)):
+        path = os.path.join(folder, name)
+        if path in would_go:
+            continue
+        if not any(under(path, one) or under(one, path) for one in recorded):
+            left.append({"path": path, "bytes": size(path)})
+    return {"path": folder, "there": True, "not_recorded": left}
+
+
+def finish(item):
+    """After the deletions: forget the records of what is gone, and remove the item's folder if nothing is in it."""
+    mine = read_record(item)
+    mine["paths"] = [entry for entry in mine["paths"] if os.path.lexists(entry["path"])]
+    mine["kept"] = [entry for entry in mine["kept"] if os.path.lexists(entry["path"])]
+    mine.setdefault("cleaned", []).append(now())
+    write_record(mine)
+    left = folder_left(item)
+    folder = left["path"]
+    if left["there"] and not os.path.islink(folder) and not os.listdir(folder):
+        os.rmdir(folder)
+        left["there"] = False
+        left["removed"] = True
+    return {"item_folder": left, "still_recorded": [{"path": entry["path"], "kind": entry["kind"]} for entry in mine["paths"]]}
+
+
+ACTIONS = {"record": record, "keep": keep, "list": listing, "look": look, "clean": clean, "finish": finish}
+
+
+def main():
+    """Run one action that was sent as JSON in the first argument, and print its result or its refusal as JSON."""
+    request = json.loads(sys.argv[1])
+    try:
+        result = ACTIONS[request["action"]](**request.get("arguments", {}))
+    except Refused as exc:
+        result = {"refused": str(exc)}
+    except (Unknown, OSError) as exc:
+        result = {"unknown": str(exc)}
+    print(json.dumps(result, ensure_ascii=False))

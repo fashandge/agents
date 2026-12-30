@@ -27,6 +27,7 @@ from typing import Any
 
 from agents.orchestration import handoff
 from agents.orchestration import handoff_launcher
+from agents.orchestration import item_cleanup_host
 
 
 ITEM = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -109,6 +110,12 @@ if action == "delete":
     if seen != json.loads(sys.argv[4]):
         print(json.dumps({"deleted": False, "now": seen}))
         sys.exit(0)
+    if len(sys.argv) > 5:
+        # The cleanup's own last look, in the run that deletes: the same object, nothing protected in it, nobody using it.
+        faults = guard_faults(json.loads(sys.argv[5]))
+        if faults:
+            print(json.dumps({"deleted": False, "guard": faults}))
+            sys.exit(0)
     shutil.rmtree(path)
     left = sorted(os.listdir(folder))
     if not left:
@@ -157,9 +164,11 @@ def _is_in(repo: Path, commit: str, branch: str) -> bool:
     return _run(["git", "-C", str(repo), "merge-base", "--is-ancestor", commit, f"refs/heads/{branch}"]).returncode == 0
 
 
-def _host_script(host: str, *arguments: str) -> dict[str, Any]:
+def _host_script(host: str, *arguments: str, checks: str = "") -> dict[str, Any]:
+    """Run the host's script.  ``checks`` is source that defines ``guard_faults``; it gets a namespace of its own."""
+    prelude = f"CHECKS = {checks!r}\nchecks = {{'__name__': 'checks'}}\nexec(CHECKS, checks)\nguard_faults = checks['guard_faults']\n" if checks else ""
     # Looking at a large checkout and deleting it can take minutes, and a deletion that is under way is not to be left.
-    seen = json.loads(_on_host(host, ["python3", "-c", HOST_SCRIPT, *arguments], timeout=TRANSFER_SECONDS))
+    seen = json.loads(_on_host(host, ["python3", "-c", prelude + HOST_SCRIPT, *arguments], timeout=TRANSFER_SECONDS))
     if "unknown" in seen:
         raise refuse(f"stopped on {host}, and nothing was deleted: {seen['unknown']}")
     return seen
@@ -232,7 +241,16 @@ def fetch(host: str, repo: Path, item: str, branch: str) -> dict[str, Any]:
     }
 
 
-def remove(host: str, repo: Path, item: str, branch: str, main_branch: str, discard_ignored: bool) -> dict[str, Any]:
+def remove(
+    host: str, repo: Path, item: str, branch: str, main_branch: str, discard_ignored: bool,
+    guard: dict[str, Any] | None = None, dry_run: bool = False,
+) -> dict[str, Any]:
+    """Delete an item's checkout on a host and this machine's branch, if everything in it is in this machine's main.
+
+    ``guard`` is the cleanup's judgment of the checkout (``item_cleanup``): the host's script then looks once more,
+    in the run that deletes, whether the path is still the recorded object, holds nothing protected and is used by
+    nobody.  ``dry_run`` makes every check and deletes nothing.
+    """
     seen = _own(_host_script(host, "inspect", item, repo.name), item, repo.name, branch)
     faults = []
     if seen["head_branch"] != branch:
@@ -257,7 +275,17 @@ def remove(host: str, repo: Path, item: str, branch: str, main_branch: str, disc
             faults.append(f"{branch} is checked out in a worktree of {repo}")
     if faults:
         raise refuse(f"nothing was deleted, {seen['path']} on {host} has: " + "; ".join(faults))
-    result = _host_script(host, "delete", item, repo.name, json.dumps(seen))
+    if dry_run:
+        return {"would_remove": seen["path"]}
+    if guard is None:
+        result = _host_script(host, "delete", item, repo.name, json.dumps(seen))
+    else:
+        result = _host_script(
+            host, "delete", item, repo.name, json.dumps(seen), json.dumps(guard),
+            checks=Path(item_cleanup_host.__file__).read_text(encoding="utf-8"),
+        )
+    if result.get("guard"):
+        raise refuse(f"nothing was deleted: {seen['path']} on {host} must stay: " + "; ".join(result["guard"]))
     if not result["deleted"]:
         raise refuse(f"nothing was deleted: {seen['path']} on {host} changed during the check, run the command again")
     outcome = {"removed": seen["path"], "left_in_item_folder": result["left_in_item_folder"], "branch_deleted": False}

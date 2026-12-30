@@ -25,7 +25,12 @@ class World:
 
     def __init__(self, monkeypatch):
         self.checks, self.jobs, self.screen, self.now = [], [None], [], 0.0
+        self.pids, self.panes = {}, set()  # pane -> the PID of its agent, if not 1; panes that herdr still has
         monkeypatch.setattr(wait_worker, "list_agents", self.list_agents)
+        self.pid_checks = []  # the agent's PID at each check, if it changes
+        monkeypatch.setattr(wait_worker, "agent_pid", lambda machine, pane: self.next(self.pid_checks) if self.pid_checks else self.pids.get(pane, 1))
+        monkeypatch.setattr(wait_worker, "process_start", lambda machine, pid: f"start of {pid}")
+        monkeypatch.setattr(wait_worker, "pane_exists", lambda machine, pane: pane in self.panes)
         monkeypatch.setattr(wait_worker, "waits_for", lambda agent, machine: self.next(self.jobs))
         monkeypatch.setattr(wait_worker, "read_screen", lambda machine, pane, source="visible": self.screen)
 
@@ -133,6 +138,76 @@ def test_blocked_returns_at_once(world):
     world.checks = [[agent(status="blocked")]]
     result = world.wait()
     assert (result["reason"], result["waited_seconds"]) == ("blocked", 0)
+
+
+SESSION = {"agent_session": {"value": "s1"}}
+
+
+def test_a_worker_resumed_in_a_new_terminal_is_restarted_not_gone(world):
+    """herdr gives a restored pane a new terminal; the wait finds the worker again by its session and folder."""
+    world.checks = [[agent(status="working", **SESSION)], [agent(status="idle", terminal_id="term_new", **SESSION)]]
+    result = world.wait()
+    assert (result["reason"], result["handle"], result["session"]) == ("restarted", "w1:p1", "s1")
+    assert result["waited_seconds"] == 15  # before the first idle check, and without the settle time
+
+
+def test_a_worker_resumed_in_another_pane_is_reported_with_its_new_handle(world):
+    world.checks = [[agent(**SESSION)], [agent("w1:p7", status="working", cwd="/work/item", **SESSION)]]
+    result = world.wait()
+    assert (result["reason"], result["handle"]) == ("restarted", "w1:p7")
+
+
+@pytest.mark.parametrize("status", ["working", "idle"])
+def test_a_new_process_in_the_same_terminal_is_restarted_at_work_or_idle(world, status):
+    world.checks = [[agent(status="working", **SESSION)], [agent(status=status, **SESSION)]]
+    world.pid_checks = [10, 20]
+    assert world.wait()["reason"] == "restarted"
+
+
+def test_another_session_in_the_terminal_is_gone_and_says_what_it_saw(world):
+    world.checks = [[agent(status="working", **SESSION)], [agent(status="idle", agent_session={"value": "s2"})]]
+    world.pid_checks = [10, 20]
+    result = world.wait()
+    assert result["reason"] == "gone" and "another process now: claude with session s2" in result["saw"]
+    assert "send no message there" in result["meaning"]
+
+
+def test_another_agent_in_the_terminal_is_gone(world):
+    world.checks = [[agent(status="working", **SESSION)], [agent(status="idle", kind="codex", **SESSION)]]
+    world.pid_checks = [10, 20]
+    assert world.wait()["reason"] == "gone"
+
+
+def test_a_worker_whose_session_was_never_known_is_not_restarted(world):
+    world.checks = [[agent(status="working")], [agent(status="idle")]]
+    world.pid_checks = [10, 20]
+    result = world.wait()
+    assert result["reason"] == "gone" and "the worker was claude with session None" in result["saw"]
+
+
+def test_a_session_in_two_panes_or_another_folder_is_gone_and_nothing_is_guessed(world):
+    two = [agent("w1:p7", **SESSION), agent("w1:p8", **SESSION)]
+    world.checks = [[agent(**SESSION)], two]
+    result = world.wait()
+    assert result["reason"] == "gone" and "its session s1 is in w1:p7 (claude, /work/item), w1:p8" in result["saw"]
+    world.checks = [[agent(**SESSION)], [agent("w1:p7", cwd="/work/other", **SESSION)]]
+    assert "w1:p7 (claude, /work/other)" in world.wait()["saw"]
+
+
+def test_a_pane_that_is_still_there_gets_time_for_the_restore(world):
+    """Between the server's start and the resume the pane is a shell: that is not gone yet."""
+    world.panes = {"w1:p1"}
+    world.checks = [[agent(**SESSION)]] + [[]] * 10 + [[agent(terminal_id="term_new", **SESSION)]]
+    result = world.wait()
+    assert (result["reason"], result["waited_seconds"]) == ("restarted", 11 * 15)
+    world.checks = [[agent(**SESSION)], []]
+    result = world.wait()
+    assert (result["reason"], result["waited_seconds"]) == ("gone", 15 + wait_worker.RESTORE_SECONDS)
+
+
+def test_a_pane_that_is_closed_is_gone_after_three_checks_as_before(world):
+    world.checks = [[agent(**SESSION)], []]
+    assert world.wait()["waited_seconds"] == 3 * 15
 
 
 def test_gone_needs_several_checks(world):
