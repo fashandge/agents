@@ -381,33 +381,72 @@ def forget(item, path):
         return {"forgotten": path, "changed": True}
 
 
-def moved_here(top, records):
-    """Find, inside a folder that would be deleted, what a record protects under another path: path -> reason.
+def protected_objects(item, mine, others):
+    """Which objects a record protects, by device and inode: (dev, ino) -> why.
 
-    A backup or a kept path can be moved after it was recorded, alone or with the folder around it.  Its record still
-    names the old place; the object is known by its device and inode.  Wherever it lies now, it stays.
+    A backup, a kept path, and whatever another item has recorded can be moved after the record was made, alone or
+    with a folder around it.  The record still names the old place; the object is the same.  Wherever it lies
+    now, it stays: inside a folder of this item, as that folder itself, or around it.
     """
     wanted = {}
-    for one in records:
-        for entry in one["paths"]:
-            if entry["kind"] == "backup" and "ino" in entry:
-                wanted[(entry["dev"], entry["ino"])] = "the backup that item " + one["item"] + " recorded as " + entry["path"] + ", moved here: the user's to delete"
+    for one in [mine] + others:
+        whose = "this item" if one["item"] == item else "item " + one["item"]
         for entry in one["kept"]:
             if "ino" in entry:
-                wanted[(entry["dev"], entry["ino"])] = "kept by item " + one["item"] + " as " + entry["path"] + ", moved here: " + entry["because"]
+                wanted[(entry["dev"], entry["ino"])] = "kept by " + whose + " as " + entry["path"] + ": " + entry["because"]
+        for entry in one["paths"]:
+            if "ino" not in entry:
+                continue
+            if entry["kind"] == "backup":
+                wanted[(entry["dev"], entry["ino"])] = "the backup that " + whose + " recorded as " + entry["path"] + ": the user's to delete"
+            elif one["item"] != item:
+                wanted.setdefault((entry["dev"], entry["ino"]), "item " + one["item"] + " recorded it as " + entry["path"])
+    return wanted
+
+
+def moved_here(top, wanted):
+    """Find what a record protects under another path, in, at or around a folder that would be deleted: path -> reason.
+
+    The folder itself and each folder above it are looked at, and everything below it.  What cannot be looked at
+    is not taken for nothing: a folder or a file that cannot be read stays, with what is in it.
+    """
     found = {}
-    if not wanted or not os.path.isdir(top) or os.path.islink(top):
+    if not wanted:
         return found
-    for root, folders, files in os.walk(top, followlinks=False):
+    above = top
+    while True:  # the path itself and the folders around it
+        try:
+            seen = os.lstat(above)
+            why = wanted.get((seen.st_dev, seen.st_ino))
+            if why:
+                found[above] = why + (", which was moved here" if above != top else ", which is this path now")
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError as exc:
+            found[above] = "it could not be looked at: " + str(exc)
+        parent = os.path.dirname(above)
+        if parent == above:
+            break
+        above = parent
+    if not os.path.isdir(top) or os.path.islink(top):
+        return found
+
+    def unreadable(error):
+        found[error.filename or top] = "it could not be read, so what is in it is not known: " + str(error)
+
+    for root, folders, files in os.walk(top, followlinks=False, onerror=unreadable):
         for name in folders + files:
             path = os.path.join(root, name)
             try:
                 seen = os.lstat(path)
-            except OSError:
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError as exc:
+                found[path] = "it could not be looked at: " + str(exc)
                 continue
             why = wanted.get((seen.st_dev, seen.st_ino))
             if why:
-                found[path] = why
+                found[path] = why + ", which was moved here"
         folders[:] = [name for name in folders if os.path.join(root, name) not in found]
     return found
 
@@ -663,7 +702,11 @@ def repositories_in(top, refs, own=None):
     """
     stay = {}
     own = device(top) if own is None else own
-    for root, folders, files in os.walk(top, followlinks=False):
+
+    def unreadable(error):
+        stay[error.filename or top] = "it could not be read, so what is in it is not known: " + str(error)
+
+    for root, folders, files in os.walk(top, followlinks=False, onerror=unreadable):
         if device(root) != own:
             stay[root] = "it is on another file system than " + top
             folders[:] = []
@@ -820,11 +863,13 @@ def look(item, idle_sessions=(), helpers=(), discard_ignored=False, main_branch=
             protected[path] = "a backup: the user's to delete"
         elif state not in ("there", "gone"):
             protected[path] = "it is " + state
-    # A backup or a kept path that was moved is protected where it lies now, by the object that was recorded.
+    # What a record protects is protected where it lies now, by the object that was recorded: a backup, a kept path
+    # or another item's thing that was moved into, onto or around one of this item's paths.
+    wanted = protected_objects(item, mine, others)
     for path, entry in recorded.items():
         if entry["kind"] != "backup" and state_of(entry) == "there":
-            for inside, why in moved_here(path, [mine] + others).items():
-                protected.setdefault(inside, why)
+            for where, why in moved_here(path, wanted).items():
+                protected.setdefault(where, why)
     candidates = []
     for path, entry in recorded.items():
         if path in protected or state_of(entry) != "there":

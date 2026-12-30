@@ -945,15 +945,15 @@ def test_a_backup_and_a_kept_file_stay_wherever_they_are_moved(mac):
     first = clean()
     assert (moved / "copy.db").exists() and str(moved) not in deleted(first)  # the moved folder has no record: nothing in it goes
     assert (scratch / "the-other-backup.db").read_text() == "the table before\n" and not (scratch / "prompt.txt").exists()
-    assert "moved here: the user's to delete" in kept(first)[str(scratch / "the-other-backup.db")]
+    assert "the user's to delete, which was moved here" in kept(first)[str(scratch / "the-other-backup.db")]
 
     # Its old record is gone with the old place; recorded anew, the folder is emptied around what the records protect.
     assert record("prices", moved, "trial-data")["changed"]
     second = clean()
     assert (moved / "table.before.db").read_text() == "a backup inside the trial copy\n"
     assert (moved / "needed.db").read_text() == "F7 needs this\n" and not (moved / "copy.db").exists()
-    assert "the backup that item prices recorded as" in kept(second)[str(moved / "table.before.db")]
-    assert "kept by item prices" in kept(second)[str(moved / "needed.db")]
+    assert "the backup that this item recorded as" in kept(second)[str(moved / "table.before.db")]
+    assert "kept by this item as" in kept(second)[str(moved / "needed.db")]
 
     # A backup's record goes only when somebody takes it out.
     states = {entry["path"]: entry["state"] for entry in call("list", "prices")["items"][0]["paths"]}
@@ -961,6 +961,50 @@ def test_a_backup_and_a_kept_file_stay_wherever_they_are_moved(mac):
     assert call("forget", "prices", inner)["changed"]
     status, said = call("forget", "prices", moved)
     assert status == 2 and "is not a backup on record" in said
+
+
+def test_a_kept_folder_that_was_moved_and_recorded_anew_is_still_kept(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    call("keep", "prices", trial, "--because", "F9 reads the whole copy")
+    moved = mac.live / "prices_trial_moved"
+    trial.rename(moved)
+    clean()  # the trial copy's own record goes with its old place; the keep stays, and names the object
+    assert record("prices", moved, "trial-data")["changed"]
+    inner = moved / "part.db"
+    inner.mkdir()
+    (inner / "rows").write_text("x")
+    assert record("prices", inner, "trial-data")["changed"]
+    result = clean()
+    assert (moved / "copy.db").exists() and (inner / "rows").exists()
+    assert "kept by this item as" in kept(result)[str(moved)] and "which is this path now" in kept(result)[str(moved)]
+    assert f"it lies inside {moved}, which is protected" in kept(result)[str(inner)]
+
+
+def test_another_items_thing_that_was_moved_into_this_items_folder_stays(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    theirs = mac.live / "dates_trial"
+    theirs.mkdir()
+    (theirs / "rows.db").write_text("the other item's rows\n")
+    assert record("dates", theirs, "trial-data")["changed"]
+    theirs.rename(scratch / "dates_trial")
+    result = clean()
+    assert (scratch / "dates_trial" / "rows.db").read_text() == "the other item's rows\n" and not (scratch / "prompt.txt").exists()
+    assert "item dates recorded it as" in kept(result)[str(scratch / "dates_trial")]
+
+
+def test_a_folder_that_cannot_be_read_is_not_searched_past(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    closed = scratch / "closed"
+    closed.mkdir()
+    backup.rename(closed / "table.before.db")  # the item's backup, moved where nobody can look
+    closed.chmod(0)
+    try:
+        result = clean()
+        assert closed.exists() and not (scratch / "prompt.txt").exists()
+        assert "it could not be read" in kept(result)[str(closed)]
+    finally:
+        closed.chmod(0o755)
+    assert (closed / "table.before.db").read_text() == "the table before\n"
 
 
 def test_a_path_that_cannot_be_looked_at_now_is_not_gone(mac, monkeypatch):

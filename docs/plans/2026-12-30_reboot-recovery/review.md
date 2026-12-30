@@ -254,3 +254,11 @@ item 1 step 3 at 13:28:16
 From me after the start: nothing into the orchestrator's or the workers' panes. From the user in a real run: opening herdr.
 
 What the rehearsal's orchestrator said the skill got wrong: the restart message has one line about `/tmp` that is false after a restart of herdr alone, and the skill says to send the message unchanged (fixed in the skill, back to its reviewer); each worker needed a second round to land its last log (the landing list's point 6 writes after the push: a finding for the roadmap, not this item's to change); the trust dialog (the finding above).
+
+## Code, round 6 — gpt-6.3-astra (high), 2026-12-30 13:36
+
+Commit `b0ec0d8`. **VERDICT: REVISE**, three blockers, all in the search for moved objects that round 5 added. All fixed, with tests.
+
+1. [blocker] A kept folder that was moved and recorded anew could itself be deleted. **FIXED.** The search looks at the path itself and at each folder above it, not only below.
+2. [blocker] Another item's recorded thing, moved into this item's folder, was deleted with it. **FIXED.** The search covers every object that another item has recorded, of any kind.
+3. [blocker] A folder or file that cannot be read was skipped. **FIXED.** It stays, with what is in it, in this search and in the search for repositories.
