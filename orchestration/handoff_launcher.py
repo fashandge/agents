@@ -361,16 +361,17 @@ def _run(argv: list[str], *, check: bool = True) -> subprocess.CompletedProcess[
     return result
 
 
-def _herdr_result(argv: list[str]) -> dict[str, Any]:
+def _herdr_result(argv: list[str], run: Any = None) -> dict[str, Any]:
     """Run a herdr CLI command and return its ``result`` payload.
 
     herdr answers control commands with one JSON object on stdout and reports
     server errors as JSON on stderr with exit status 1, so ``_run`` already
     raises for a failed command; this only has to reject a zero exit that
     carried nothing parsable.  Read identifiers out of the returned payload
-    rather than predicting them: herdr's IDs are opaque.
+    rather than predicting them: herdr's IDs are opaque.  ``run`` takes the place
+    of ``_run`` for a herdr on another machine; it must raise as ``_run`` does.
     """
-    result = _run(argv)
+    result = (run or _run)(argv)
     try:
         payload = json.loads(result.stdout)
     except (json.JSONDecodeError, TypeError) as exc:

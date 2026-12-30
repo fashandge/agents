@@ -135,6 +135,8 @@ def exec_from_config(config_path: str | None = None) -> None:
 def _agent_argv(config: dict[str, Any], process_env: dict[str, str]) -> list[str]:
     if config["agent"] == "muse":
         return _muse_argv(config, process_env)
+    if config["agent"] == "codex":
+        return _codex_argv(config, process_env)
     if config["agent"] != "dsh":
         return handoff_launcher._agent_argv(config, process_env)  # noqa: SLF001
     executable = shutil.which("dsh", path=process_env.get("PATH"))
@@ -147,6 +149,18 @@ def _agent_argv(config: dict[str, Any], process_env: dict[str, str]) -> list[str
         prompt = " " + prompt
     return [executable, "--profile", DSH_PROFILE,
             "--patch", str(Path(config["private_dir"]) / "dsh.patch.yml"), prompt]
+
+
+def _codex_argv(config: dict[str, Any], process_env: dict[str, str]) -> list[str]:
+    """Trust the folder of the launch for this run, so that Codex does not stop at its trust dialog.
+
+    The rescue in the launcher knows the dialog of older versions; 0.180 has another.  This says the same as answering
+    it, but saves nothing in Codex's config file, which may be tracked in a dotfiles repository.  Codex splits the key
+    of ``-c`` at every dot, so the path has to stand in an inline table and not in the key.
+    """
+    argv = handoff_launcher._agent_argv(config, process_env)  # noqa: SLF001
+    folder = json.dumps(str(config["cwd"]), ensure_ascii=False)
+    return [argv[0], "-c", f'projects={{{folder}={{trust_level="trusted"}}}}', *argv[1:]]
 
 
 def _muse_argv(config: dict[str, Any], process_env: dict[str, str]) -> list[str]:

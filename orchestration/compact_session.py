@@ -143,6 +143,7 @@ def compact(
 ) -> dict[str, Any]:
     """Wait until the session is idle, type the command if its input line is empty, and wait for the compaction."""
     session = context_size.session_of(binary, handle)
+    machine = wait_worker.Machine(binary)
     session_id = session["agent_session"]["value"]
     transcript = context_size.transcript_of(session_id)
     started = clock()
@@ -154,7 +155,7 @@ def compact(
         }
 
     def screen() -> list[str]:
-        return wait_worker.read_screen(binary, session["pane_id"])
+        return wait_worker.read_screen(machine, session["pane_id"])
 
     def shown() -> dict[str, Any]:
         above = screen_above_input(screen())
@@ -170,7 +171,7 @@ def compact(
         _, offset = context_size.count_compactions(transcript)
         idle = missing = 0
         while idle < IDLE_CHECKS:
-            found = wait_worker.find_agent(wait_worker.list_agents(binary), handle, session.get("terminal_id"))
+            found = wait_worker.find_agent(wait_worker.list_agents(machine), handle, session.get("terminal_id"))
             if found is None:
                 missing += 1
                 if missing >= wait_worker.MISSING_CHECKS:
@@ -196,7 +197,7 @@ def compact(
             return outcome("input_not_found")
         if text:
             return outcome("input_not_empty")
-        send_error = wait_worker.send_message(binary, session["pane_id"], line)
+        send_error = wait_worker.send_message(machine, session["pane_id"], line)
         if send_error == "agent_blocked":
             return outcome("blocked", **shown())
         typed = clock()
