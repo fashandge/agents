@@ -3,6 +3,10 @@
 Item 17 of the roadmap `complete-history`. Two repos: `agents` (scripts) and `skills` (text). Paths below are relative
 to the worktrees `~/worktrees/roadmap-remote-workers/{agents,skills}`.
 
+**As built** (after the reviews of the commits and the trial): `review.md` has what differs. Above all: the copy of the roadmap
+lies in the checkout's `.git/roadmap.md`, `spawn_worker.sh` gives Codex the trust for the launch folder, and a git command
+that fails on the host ends `remove`.
+
 ## Goal
 
 An item's worker can run on `oci-box` while the roadmap, the orchestrator, the merge and the push stay on the Mac.
@@ -20,7 +24,7 @@ any change of the box's nightly run or its watchdog.
   `HERDR_PANE_ID`.
 - Pane IDs of the two herdr servers can be the same (`w5:p2` on both). `ssh oci-box herdr agent list`: 1.2 s.
 - `ps -Ao pid=,ppid=,pgid=,etime=,command=` works on both systems. The box has `flock`, no `lockf`.
-- **Idle stop** (`investment/src/scripts/oci_idle_watchdog.sh`, every 5 minutes): the box stops itself after 6 idle
+- **Idle stop** (the box's `oci_idle_watchdog.sh`, every 5 minutes): the box stops itself after 6 idle
   checks. An agent counts only while its turn runs, and agent activity alone at most 8 hours. A worker that waits
   for an answer is idle: the box stops about 30 to 45 minutes later, and every pane goes with it. Polls over SSH
   without a terminal do not count as activity.
@@ -29,7 +33,7 @@ any change of the box's nightly run or its watchdog.
   Not seen yet with a worker; the trial shows it.
 - **Night**: start 23:50 Monday to Friday, cron 00:05 Tuesday to Saturday: `pull-all-repos` updates every checkout in
   `~/projects`, `~/skills` and `~/dotfiles`; `codex update`; the pipeline (writes `stocks.duckdb`; half of the memory);
-  a repair agent may commit and push in `~/projects/investment`. Usually over by 01:30, but with a late vendor file it
+  a repair agent may commit and push in the pipeline's checkout. Usually over by 01:30, but with a late vendor file it
   tries again every 20 minutes **until 14:00**. A process that holds `stocks.duckdb` open, also read-only, keeps an
   attempt from opening it, and an attempt that fails for another reason than the missing file ends the retries: one read
   at the wrong moment loses the build. So the end of the run is a fact of the process, not of the clock. **The night
