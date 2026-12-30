@@ -112,9 +112,18 @@ if action == "delete":
         sys.exit(0)
     if len(sys.argv) > 5:
         # The cleanup's own last look, in the run that deletes: the same object, nothing protected in it, nobody using it.
-        # The item's lock is held from that look until the folder is gone, so that no record or keep can come between.
+        # The cleanup's lock is held from here until the folder is gone, so that no record or keep can come between;
+        # and what git says of the checkout is asked once more under it, because the wait for the lock took time.
         guard = json.loads(sys.argv[5])
         with checks["locked"](guard["item"]):
+            try:
+                again = inspect()
+            except (OSError, Unknown) as exc:
+                print(json.dumps({"unknown": str(exc)}))
+                sys.exit(0)
+            if again != seen:
+                print(json.dumps({"deleted": False, "now": again}))
+                sys.exit(0)
             faults = guard_faults(guard) if guard.get("path") == path else ["the cleanup judged " + str(guard.get("path")) + ", not " + path]
             if faults:
                 print(json.dumps({"deleted": False, "guard": faults}))

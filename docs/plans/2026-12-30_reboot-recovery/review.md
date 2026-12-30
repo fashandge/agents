@@ -4,7 +4,7 @@
 
 NEEDS: nothing
 
-**State (2026-12-30 12:58):** built on `reboot-recovery` in both worktrees. Astra's review of the commits is in round 3 of 8: round 1 and round 2 were REVISE for the code (9, then 7 findings) and for the skill (6, then 3), all fixed and committed. 964 tests pass in `agents`. A first trial of rehearsal R1 went through: the run went on after the simulated restart, with each step once ("R1, trial" below). Not yet done: the rehearsals on the final commits (R1 to R4), "Going live", the merge. Nothing is installed, and nothing live is changed.
+**State (2026-12-30 13:09):** built on `reboot-recovery` in both worktrees. Astra's review of the commits is in round 4 of 8: three rounds of REVISE for the code (9, 7 and 6 findings, the later ones all edge cases of the deletion) and for the skill (6, 3 and 1), all fixed and committed. 971 tests pass in `agents`. A first trial of rehearsal R1 went through: the run went on after the simulated restart, with each step once ("R1, trial" below). Not yet done: the rehearsals on the final commits (R1 to R4), "Going live", the merge. Nothing is installed, and nothing live is changed.
 
 - **Reviewers (orchestrator's decision, 2026-12-30):** Astra alone, for the plan and the commits; Neon has no quota until 2027-01-02 23:40 UTC and joins only if rounds are left then. Where Q47 and section 22 say "reviewers", Astra's approval counts. The tests of the cleanup show it refusing each thing that it must not delete.
 - **The two questions, in short:** "The answer" below.
@@ -184,3 +184,20 @@ What it showed, and what I did about it:
 
 - **The cleanup kept both worktrees.** An idle Claude worker has six helper processes of its MCP servers in its own process group and a seventh, a watchdog, in a group of its own, all with the worktree as their working folder; the command offered only the six. **Fixed:** it now offers every process that descends from a named idle session's agent, and each is still named one by one.
 - The two findings for other items in the status above.
+
+## Code, round 3 — gpt-6.3-astra (high), 2026-12-30 13:00
+
+Commit `ee59387`. **VERDICT: REVISE**, six blockers, all in the cleanup. All fixed, each with a test. The change for a session's helpers (every process that a named idle session's agent started, named one by one) drew no finding.
+
+1. [blocker] A worktree or checkout that stays for something in it can still lose another recorded folder in it. **FIXED.** Such a repository is itself protected, until nothing changes, so nothing in it goes.
+2. [blocker] The host's git inspection ran before the lock. **FIXED.** It is repeated under the lock, before the guard and the deletion.
+3. [blocker] After a rename that changed only its case, a second record of the path was accepted and decided. **FIXED.** `record` compares by the object and the present spelling; two records that are one path now delete nothing.
+4. [blocker] An ignored folder that is a mount point was walked as its own file system. **FIXED.** The file system is that of the recorded work tree.
+5. [blocker] A git failure read as "no repository here". **FIXED.** Whether a repository is around a path is seen in the folders above it; where one is and git fails, and where a folder looks like a bare repository that git cannot read, the path stays.
+6. [blocker] Another item's `record` could come between a judgment and a deletion. **FIXED.** One lock for the machine, held by `record`, `keep`, `clean`, `finish` and the host's removal of a checkout.
+
+## Skill, round 3 — gpt-6.3-astra (high), 2026-12-30 13:00
+
+Commit `2c9708d`. **VERDICT: REVISE**, one major. Taken.
+
+1. [major] Landing the log once more leaves it changed again (point 6 of the worker's list, and the line about the step's check). **FIXED.** The log's last commit is an exception to both: the worker makes the status final before the commit and writes nothing after the push; the orchestrator sees the commit on `origin/main` and writes it into the roadmap.

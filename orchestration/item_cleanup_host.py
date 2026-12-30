@@ -76,10 +76,14 @@ def home():
 
 @contextlib.contextmanager
 def locked(item):
-    """Hold the item's lock while its record is read, changed and written: two calls at once must not lose an entry."""
-    path = record_file(item)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path[:-5] + ".lock", "a", encoding="utf-8") as lock:
+    """Hold this machine's one lock of the cleanup while a record is changed or anything is judged and deleted.
+
+    It is one lock for all items, not one for each: a cleanup judges its paths against every other item's record,
+    so another item's ``record`` or ``keep`` must not come between that judgment and the deletion.
+    """
+    record_file(item)  # refuses a name that is no item's
+    os.makedirs(state_dir(), exist_ok=True)
+    with open(os.path.join(state_dir(), "cleanup.lock"), "a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
@@ -242,13 +246,13 @@ def _record(item, path, kind, repo, branch, note):
         )
     mine = read_record(item)
     for entry in mine["paths"]:
-        if entry["path"] == path:
+        if same_path(entry, path):
             if entry["kind"] != kind or (kind in ("worktree", "checkout") and entry.get("branch") != branch):
                 raise Refused(path + " is recorded for this item as " + entry["kind"] + (" on " + str(entry.get("branch")) if entry.get("branch") else "") + ": one path has one record")
             return {"recorded": path, "kind": kind, "changed": False}
     for other in other_records(item):
         for entry in other["paths"]:
-            if entry["path"] == path and not (kind == entry["kind"] == "worktree" and entry.get("branch") != branch):
+            if same_path(entry, path) and not (kind == entry["kind"] == "worktree" and entry.get("branch") != branch):
                 raise Refused(
                     path + " is recorded for item " + other["item"] + " as " + entry["kind"]
                     + ": only a worktree can be two items', each with its own branch"
@@ -271,6 +275,21 @@ def _record(item, path, kind, repo, branch, note):
     mine["paths"].append(entry)
     write_record(mine)
     return result
+
+
+def same_path(entry, path):
+    """Say whether a record's path is this path, also where a rename changed only its case since it was recorded."""
+    if entry["path"] == path:
+        return True
+    try:
+        there = os.lstat(path)
+    except OSError:
+        return False
+    recorded = entry["path"]
+    return (
+        (there.st_dev, there.st_ino) == (entry.get("dev"), entry.get("ino"))
+        or (os.path.lexists(recorded) and os.path.realpath(recorded) == recorded and canonical(recorded) == path)
+    )
 
 
 def keep(item, path, because=None, no_longer=False):
@@ -524,20 +543,24 @@ def repository_work(path, refs, bare=False):
 
 
 def is_bare_repository(path, names):
+    """Say whether a folder is a repository without a work tree.  One that looks like it and that git cannot read stays."""
     if not {"HEAD", "objects", "refs"} <= set(names):
         return False
     done = run(["git", "-C", path, "rev-parse", "--is-bare-repository"])
-    return done.returncode == 0 and done.stdout.strip() == "true"
+    if done.returncode:
+        raise Unknown("it looks like a bare repository, and git cannot read it: " + done.stderr.strip())
+    return done.stdout.strip() == "true"
 
 
-def repositories_in(top, refs):
+def repositories_in(top, refs, own=None):
     """Walk a folder that would be deleted with what is in it, and return what must stay: path -> reason.
 
     A repository in each of its forms, if it holds work of its own, and a folder on another file system.  No link is
-    followed.  The walk does not go into a repository: what is in it is judged by its own git.
+    followed.  The walk does not go into a repository: what is in it is judged by its own git.  ``own`` is the file
+    system of the recorded path that the walk is made for; without it, that of ``top``, which is then that path.
     """
     stay = {}
-    own = device(top)
+    own = device(top) if own is None else own
     for root, folders, files in os.walk(top, followlinks=False):
         if device(root) != own:
             stay[root] = "it is on another file system than " + top
@@ -573,12 +596,17 @@ def ignored_in(path, caches=False):
 
 
 def ignored_repositories(path, refs):
-    """Repositories with work of their own among what git ignores in a work tree: path -> reason."""
+    """What must stay among the folders that git ignores in a work tree: path -> reason.
+
+    Repositories with work of their own, and folders on another file system than the work tree: an ignored folder
+    can be where another disk is mounted.
+    """
     stay = {}
+    own = device(path)
     for name in ignored_in(path, caches=True):
         whole = os.path.join(path, name)
         if os.path.isdir(whole) and not os.path.islink(whole):
-            stay.update(repositories_in(whole, refs))
+            stay.update(repositories_in(whole, refs, own))
     return stay
 
 
@@ -625,11 +653,17 @@ def work_of_a_repository(path):
     repository's work, and deleting it would lose a change that nobody committed.
     """
     where = path if os.path.isdir(path) and not os.path.islink(path) else os.path.dirname(path)
+    # Whether a repository is around it is seen in the folders above, not asked of git: git also fails where a
+    # repository is, with an owner or a state that it does not like, and that must not read as "none".
+    above = where
+    while not os.path.lexists(os.path.join(above, ".git")):
+        parent = os.path.dirname(above)
+        if parent == above:
+            return []  # no work tree around it
+        above = parent
     done = run(["git", "-C", where, "rev-parse", "--show-toplevel"])
-    if done.returncode == 128:
-        return []  # no work tree around it
     if done.returncode:
-        raise Unknown("git rev-parse failed in " + where + ": " + done.stderr.strip())
+        raise Unknown("there is a .git in " + above + ", and git does not say which repository " + where + " belongs to: " + done.stderr.strip())
     top = canonical(done.stdout.strip())
     if top == path:
         return []
@@ -711,6 +745,24 @@ def look(item, idle_sessions=(), helpers=(), discard_ignored=False, main_branch=
             reasons.append("it could not be looked at: " + str(exc))
         if reasons:
             protected[path] = "; ".join(reasons)
+    # A worktree or checkout leaves only whole.  If it contains anything protected it stays, and then it is protected
+    # itself, with everything in it: until nothing changes, because one such repository can lie in another's folder.
+    changed = True
+    while changed:
+        changed = False
+        for path, entry in recorded.items():
+            if entry["kind"] in ("worktree", "checkout") and path not in protected:
+                inside = sorted(top for top in protected if top != path and under(top, path) and os.path.lexists(top))
+                if inside:
+                    protected[path] = "it contains " + "; ".join(top + " (" + protected[top] + ")" for top in inside[:4])
+                    changed = True
+    # Two records that are one path now, after a rename that changed only its case, must not decide differently.
+    spellings = {}
+    for entry in mine["paths"]:
+        spellings.setdefault(spelled(entry["path"]), []).append(entry)
+    for path, entries in spellings.items():
+        if len(entries) > 1:
+            protected[path] = "two records name this path (" + ", ".join(e["kind"] + " " + e["path"] for e in entries) + "): nothing is deleted until one is taken out"
 
     judged = []
     for path, entry in sorted(recorded.items(), key=lambda one: (-len(one[0]), one[0])):  # what lies inside comes first
@@ -926,6 +978,8 @@ def _finish(item):
     mine.setdefault("cleaned", []).append(now())
     write_record(mine)
     left = folder_left(item)
+    if not mine["paths"] and not mine["kept"]:
+        os.unlink(record_file(item))  # nothing is recorded any more: the item is done here
     folder = left["path"]
     if left["there"] and not os.path.islink(folder) and not os.listdir(folder):
         os.rmdir(folder)

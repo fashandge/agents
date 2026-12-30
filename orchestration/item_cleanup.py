@@ -156,11 +156,9 @@ def as_text(action: str, result: dict[str, Any]) -> str:
         lines.append(f"the item's folder {folder['path']} is removed")
     for left in folder.get("not_recorded", []):
         lines.append(f"not recorded, and so not touched: {left['path']}  {human(left['bytes'])}")
-    for could in result.get("helpers_you_could_name", []):
-        lines.append(
-            f"a process that a named session's agent started sits there; if it is that session's helper and no job, name it: "
-            f"--helper {could['helper']}  ({could['command']})"
-        )
+    if result.get("helpers_you_could_name"):
+        lines.append("processes that a named session's agent started sit there. Name each that is the session's helper, and no job of the worker:")
+        lines += [f"  --helper {could['helper']}   {could['command']}" for could in result["helpers_you_could_name"]]
     lines += [f"note: {note}" for note in result.get("notes", [])]
     return "\n".join(lines)
 

@@ -799,6 +799,97 @@ def test_a_backup_that_was_renamed_only_in_its_case_stays(mac):
     assert kept(result)[str(scratch / "before.db")] == "a backup: the user's to delete"
 
 
+def test_a_worktree_that_stays_for_something_in_it_keeps_everything_in_it(mac):
+    """A repository leaves only whole: a recorded folder beside the kept one stays too."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    (worktree / "result.db").write_text("ignored by git, and needed\n")
+    call("keep", "prices", worktree / "result.db", "--because", "F3")
+    sibling = worktree / "cache.db"
+    sibling.mkdir()
+    (sibling / "rows").write_text("x")
+    record("prices", sibling, "trial-data")
+    result = clean("prices", "--discard-ignored")
+    assert (sibling / "rows").exists() and (worktree / "result.db").exists()
+    assert kept(result)[str(worktree)].startswith(f"it contains {worktree / 'result.db'} (kept: F3)")
+    assert f"it lies inside {worktree}, which is protected" in kept(result)[str(sibling)]
+
+
+def test_a_second_record_for_a_path_that_was_renamed_only_in_its_case_is_refused(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    inner = mac.live / "Before.db"
+    inner.write_text("a backup\n")
+    record("prices", inner, "backup")
+    inner.rename(mac.live / "before.db")
+    if not inner.exists():
+        pytest.skip("this file system tells the two spellings apart")
+    status, said = record("prices", mac.live / "before.db", "trial-data")
+    assert status == 2 and "is recorded for this item as backup" in said
+    status, said = record("dates", mac.live / "before.db", "trial-data")
+    assert status == 2 and "is recorded for item prices as backup" in said
+    clean()
+    assert (mac.live / "before.db").read_text() == "a backup\n"
+
+
+def test_two_records_that_are_one_path_now_delete_nothing(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    one = host_part.read_record("prices")
+    twin = {**next(e for e in one["paths"] if e["kind"] == "backup"), "kind": "trial-data"}  # as an older version might have left it
+    one["paths"].append(twin)
+    host_part.write_record(one)
+    result = clean()
+    assert backup.read_text() == "the table before\n" and "two records name this path" in kept(result)[str(backup)]
+
+
+def test_an_ignored_folder_where_another_disk_is_mounted_keeps_the_worktree(mac, monkeypatch):
+    folder, worktree, scratch, trial, backup = mac.item()
+    mounted = worktree / "mount.db"  # ignored by its name
+    mounted.mkdir()
+    (mounted / "theirs.txt").write_text("on another disk\n")
+    real = host_part.device
+    monkeypatch.setattr(host_part, "device", lambda path: 99 if host_part.under(path, str(mounted)) else real(path))
+    result = clean("prices", "--discard-ignored")
+    assert (mounted / "theirs.txt").exists() and f"{mounted} among the ignored files is it is on another file system" in kept(result)[str(worktree)]
+
+
+def test_a_repository_that_git_cannot_read_is_never_taken_for_none(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    broken = scratch / "broken"
+    (broken / "sub").mkdir(parents=True)
+    (broken / ".git").write_text("gitdir: /nowhere/at/all\n")
+    bare = scratch / "half.git"
+    for name in ("objects", "refs"):
+        (bare / name).mkdir(parents=True)
+    (bare / "HEAD").write_text("not a ref\n")
+    result = clean()
+    assert (broken / "sub").exists() and (bare / "HEAD").exists() and not (scratch / "prompt.txt").exists()
+    assert "a worktree of another repository" in kept(result)[str(broken)]  # a .git file: it stays, whatever it points at
+    assert "it could not be looked at" in kept(result)[str(bare)]
+
+    inside = broken / "sub"
+    assert record("prices", inside, "trial-data")["changed"]
+    again = clean()
+    assert inside.exists()  # a folder inside something that looks like a repository and cannot be read
+
+
+def test_a_record_of_another_item_waits_while_a_cleanup_holds_the_lock(mac):
+    import fcntl
+    import threading
+
+    folder, worktree, scratch, trial, backup = mac.item()
+    other = mac.live / "dates-backup.db"
+    other.write_text("x")
+    done = []
+    with open(os.path.join(host_part.state_dir(), "cleanup.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        thread = threading.Thread(target=lambda: done.append(host_part.record("dates", str(other), "backup")))
+        thread.start()
+        time.sleep(0.5)
+        assert not done  # the other item's record does not come between a judgment and a deletion
+        fcntl.flock(lock, fcntl.LOCK_UN)
+    thread.join()
+    assert done and done[0]["changed"]
+
+
 # ---- the command
 
 
@@ -894,7 +985,7 @@ def test_the_checkouts_removal_holds_the_items_lock_from_its_last_look_to_the_de
     def hold_the_lock_first(host, action, *arguments, **options):
         if action != "delete":
             return script(host, action, *arguments, **options)
-        with open(box / ".local/state/agents/item_cleanup/prices.lock", "a") as lock:
+        with open(box / ".local/state/agents/item_cleanup/cleanup.lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             threading.Timer(1.5, lambda: fcntl.flock(lock, fcntl.LOCK_UN)).start()
             started = time.monotonic()
@@ -905,6 +996,32 @@ def test_the_checkouts_removal_holds_the_items_lock_from_its_last_look_to_the_de
     monkeypatch.setattr(remote_worktree, "_host_script", hold_the_lock_first)
     result = clean("prices", "--remote-host", "oci-box")
     assert waited and waited[0][0] >= 1.4 and str(checkout) in deleted(result)
+
+
+def test_a_file_written_into_the_checkout_while_its_removal_waits_for_the_lock_stops_it(hosted, box, monkeypatch):
+    """What git says of the checkout is asked once more under the lock."""
+    import fcntl
+    import threading
+
+    repo, folder, checkout, scratch, trial, backup = hosted
+    script = remote_worktree._host_script
+
+    def write_while_it_waits(host, action, *arguments, **options):
+        if action != "delete":
+            return script(host, action, *arguments, **options)
+        with open(box / ".local/state/agents/item_cleanup/cleanup.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+
+            def write_and_release():
+                (checkout / "late.txt").write_text("written while the removal waited\n")
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+            threading.Timer(1.0, write_and_release).start()
+            return script(host, action, *arguments, **options)
+
+    monkeypatch.setattr(remote_worktree, "_host_script", write_while_it_waits)
+    result = clean("prices", "--remote-host", "oci-box")
+    assert (checkout / "late.txt").exists() and "changed during the check" in kept(result)[str(checkout)]
 
 
 def test_a_folder_with_tracked_files_inside_a_checkout_is_not_deleted_before_the_checkout_is_judged(hosted):
