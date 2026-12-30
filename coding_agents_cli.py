@@ -896,8 +896,9 @@ def _codex_needs_node(codex_path: str) -> bool:
 # A web_only run of Codex switches these off. The read-only sandbox does not reach them: with it alone, Codex 0.180.0 still
 # offered the tools of the connected account (mail, Drive, wallet) on 2026-12-29.
 CODEX_FEATURES_BEYOND_THE_WEB = (
-    "apps", "plugins", "shell_tool", "unified_exec", "computer_use", "browser_use", "browser_use_external",
-    "browser_use_full_cdp_access", "multi_agent", "image_generation", "goals", "hooks", "tool_suggest",
+    "apps", "plugins", "remote_plugin", "shell_tool", "unified_exec", "view_image", "computer_use", "browser_use",
+    "browser_use_external", "browser_use_full_cdp_access", "in_app_browser", "in_app_local_automation", "multi_agent",
+    "image_generation", "goals", "hooks", "tool_suggest",
 )
 
 
@@ -935,7 +936,8 @@ def build_codex_command(
     )
 
     if config.web_only:
-        command.extend(["--sandbox", "read-only", "--ephemeral", "--ignore-user-config", "--json", "-c", 'web_search="live"'])
+        command.extend(["--sandbox", "read-only", "--ephemeral", "--ignore-user-config", "--ignore-rules",
+                        "--no-subagents", "--no-read-memories", "--json", "-c", 'web_search="live"'])
         for feature in CODEX_FEATURES_BEYOND_THE_WEB:
             command.extend(["--disable", feature])
     elif config.auto_mode:

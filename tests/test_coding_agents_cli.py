@@ -592,7 +592,8 @@ def test_web_only_codex_runs_without_shell_and_account_tools(monkeypatch):
     command = seen["command"]
     assert command[command.index("--sandbox") + 1] == "read-only" and "--dangerously-bypass-approvals-and-sandbox" not in command
     off = {value for flag, value in zip(command, command[1:]) if flag == "--disable"}
-    assert {"apps", "plugins", "shell_tool", "unified_exec", "computer_use"} <= off
+    assert {"apps", "plugins", "remote_plugin", "shell_tool", "unified_exec", "view_image", "computer_use", "in_app_browser"} <= off
+    assert {"--no-subagents", "--no-read-memories", "--ignore-rules", "--ignore-user-config"} <= set(command)
     assert (result.output, result.events) == ("answer", '{"type":"turn.completed"}')
 
 
