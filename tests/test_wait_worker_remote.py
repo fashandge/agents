@@ -171,7 +171,7 @@ def test_an_agent_of_another_item_gets_no_message(run, host, message):
     assert status == 2 and "worktrees/prices-2/package" in error and host.sent() == []
 
 
-@pytest.mark.parametrize("change", [{"cwd": "/home/opc/worktrees/other/package"}, {"agent_session": {"value": "session-2"}}])
+@pytest.mark.parametrize("change", [{"cwd": "/home/opc/worktrees/other/package"}, {"agent_session": {"value": "session-2"}}, {"agent_session": None}, {"agent": "claude"}])
 def test_an_agent_that_took_the_terminal_meanwhile_gets_no_message(run, host, message, monkeypatch, change):
     take_lock = wait_worker.take_lock
 

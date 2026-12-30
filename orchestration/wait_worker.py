@@ -701,11 +701,14 @@ def no_agent(handle: str, agents: list[dict[str, Any]]) -> handoff.HandoffError:
 
 
 def check_same_session(before: dict[str, Any], now: dict[str, Any]) -> None:
-    """Refuse a terminal in which another session has started since it was looked up."""
-    old, new = ((record.get("agent_session") or {}).get("value") for record in (before, now))
-    if old and new and old != new:
+    """Refuse a terminal in which another agent or session has started since it was looked up.
+
+    A session that was known and is not any more counts as another one: a new agent has none at first.
+    """
+    old, new = ((record.get("agent"), (record.get("agent_session") or {}).get("value")) for record in (before, now))
+    if old[0] != new[0] or (old[1] and old[1] != new[1]):
         raise handoff.HandoffError(
-            f"nothing was sent: session {old} in {now['pane_id']} has given way to {new} meanwhile", 2,
+            f"nothing was sent: {now['pane_id']} had {old[0]} with session {old[1]}, and has {new[0]} with session {new[1]} now", 2,
         )
 
 
