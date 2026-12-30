@@ -29,7 +29,8 @@ class World:
         monkeypatch.setattr(wait_worker, "list_agents", self.list_agents)
         self.pid_checks = []  # the agent's PID at each check, if it changes
         monkeypatch.setattr(wait_worker, "agent_pid", lambda machine, pane: self.next(self.pid_checks) if self.pid_checks else self.pids.get(pane, 1))
-        monkeypatch.setattr(wait_worker, "process_start", lambda machine, pid: f"start of {pid}")
+        self.start_checks = []  # the start time of the agent's process at each check, if it changes
+        monkeypatch.setattr(wait_worker, "process_start", lambda machine, pid: self.next(self.start_checks) if self.start_checks else f"start of {pid}")
         monkeypatch.setattr(wait_worker, "pane_exists", lambda machine, pane: pane in self.panes)
         monkeypatch.setattr(wait_worker, "waits_for", lambda agent, machine: self.next(self.jobs))
         monkeypatch.setattr(wait_worker, "read_screen", lambda machine, pane, source="visible": self.screen)
@@ -176,6 +177,19 @@ def test_another_agent_in_the_terminal_is_gone(world):
     world.checks = [[agent(status="working", **SESSION)], [agent(status="idle", kind="codex", **SESSION)]]
     world.pid_checks = [10, 20]
     assert world.wait()["reason"] == "gone"
+
+
+def test_a_pid_that_another_process_has_by_now_is_not_the_same_process(world):
+    world.checks = [[agent(status="working", **SESSION)], [agent(status="idle", **SESSION)]]
+    world.start_checks = ["Wed Dec 30 11:00:00 2026", "Wed Dec 30 12:00:00 2026"]  # the PID stays 1
+    assert world.wait()["reason"] == "restarted"
+
+
+def test_another_session_in_the_same_process_is_not_a_normal_stop(world):
+    """After /clear the process is the same and the conversation is another one."""
+    world.checks = [[agent(status="working", **SESSION)], [agent(status="idle", agent_session={"value": "s2"})]]
+    result = world.wait()
+    assert result["reason"] == "gone" and "the pane's process is the same, but it holds claude with session s2 now" in result["saw"]
 
 
 def test_a_worker_whose_session_was_never_known_is_not_restarted(world):

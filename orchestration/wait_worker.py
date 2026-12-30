@@ -813,9 +813,9 @@ def wait(
             found = find_agent(agents, handle, worker and worker.get("terminal_id"))
             process = pane_there = None
             if found is not None:
+                # The start time is asked for at every check: a PID alone can be another process by now.
                 pid = agent_pid(machine, found["pane_id"])
-                same = known is not None and known["process"] is not None and known["process"]["pid"] == pid
-                process = known["process"] if same else {"pid": pid, "started_at": process_start(machine, pid)}
+                process = {"pid": pid, "started_at": process_start(machine, pid)}
             elif worker is not None:
                 pane_there = pane_exists(machine, worker["pane_id"])
             idle = found is not None and found.get("agent_status") in ("idle", "done")
@@ -875,6 +875,14 @@ def wait(
                 **outcome("gone"),
                 "saw": f"the pane has another process now: {found.get('agent')} with session {_session(found)} in "
                        f"{found.get('cwd')}; the worker was {known['agent']} with session {known['session']} in {known['cwd']}",
+            }
+        elif known["session"] and (found.get("agent"), _session(found)) != (known["agent"], known["session"]):
+            # The same process, and another agent or conversation in it: after /clear, say.  Not the worker any more.
+            worker = found
+            return {
+                **outcome("gone"),
+                "saw": f"the pane's process is the same, but it holds {found.get('agent')} with session {_session(found)} now; "
+                       f"the worker was {known['agent']} with session {known['session']}",
             }
         if known["session"] is None:
             known["session"] = _session(found)  # a new agent has none until its first turn

@@ -19,6 +19,8 @@ A look that fails protects: what cannot be seen is never taken for nothing.
 Every path is looked at twice: once for the plan, which a dry run prints, and again right before it is deleted.
 """
 
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -48,8 +50,38 @@ class Unknown(Exception):
     """Something could not be looked at.  It is never taken for nothing: what it concerns is protected."""
 
 
+def canonical(path):
+    """The path as the file system itself spells it: links resolved, and where the file system ignores case, the true case.
+
+    Two spellings of one path must not be taken for two paths: a record under one and a deletion under another.
+    """
+    path = os.path.realpath(path)
+    if hasattr(fcntl, "F_GETPATH"):  # macOS, whose file systems usually ignore case
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            return path
+        try:
+            return os.fsdecode(fcntl.fcntl(descriptor, fcntl.F_GETPATH, bytes(1024)).split(b"\0")[0]) or path
+        except OSError:
+            return path
+        finally:
+            os.close(descriptor)
+    return path
+
+
 def home():
-    return os.path.realpath(os.path.expanduser("~"))
+    return canonical(os.path.expanduser("~"))
+
+
+@contextlib.contextmanager
+def locked(item):
+    """Hold the item's lock while its record is read, changed and written: two calls at once must not lose an entry."""
+    path = record_file(item)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path[:-5] + ".lock", "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def state_dir():
@@ -128,6 +160,8 @@ def read_record(item):
         raise Unknown("the record " + path + " cannot be read: " + str(exc))
     if not isinstance(record, dict) or record.get("version") != VERSION:
         raise Unknown("the record " + path + " is not one of this command's (version " + str(VERSION) + ")")
+    if record.get("item") != item:  # a file system that ignores case finds "Prices" for "prices"
+        raise Refused("the item is recorded as " + repr(record.get("item")) + ", not " + repr(item) + ": write its name as it is recorded")
     return record
 
 
@@ -164,6 +198,7 @@ def checked_path(path):
         raise Refused(path + " does not exist: record a thing when it is there")
     if os.path.realpath(path) != path:
         raise Refused(path + " is reached through a link, it is really " + os.path.realpath(path) + ": record the real path")
+    path = canonical(path)  # as the file system spells it, whatever case the caller wrote
     if ".git" in path.split(os.sep):
         raise Refused(path + " lies inside a .git folder")
     own = home()
@@ -179,6 +214,11 @@ def checked_path(path):
 
 def record(item, path, kind, repo=None, branch=None, note=None):
     """Note that the item made this path.  The same call a second time changes nothing."""
+    with locked(item):
+        return _record(item, path, kind, repo, branch, note)
+
+
+def _record(item, path, kind, repo, branch, note):
     if kind not in KINDS:
         raise Refused("the kind " + repr(kind) + " is not one of " + ", ".join(KINDS))
     path = checked_path(path)
@@ -190,9 +230,9 @@ def record(item, path, kind, repo=None, branch=None, note=None):
         raise Refused(path + " is not a git worktree (git worktree add): its .git is not a file")
     if kind == "worktree":
         common = os.path.realpath(os.path.join(path, git(path, "rev-parse", "--git-common-dir").strip()))
-        if common != os.path.join(os.path.realpath(os.path.expanduser(repo)), ".git"):
+        if canonical(common) != os.path.join(canonical(os.path.expanduser(repo)), ".git"):
             raise Refused(path + " is a worktree of " + os.path.dirname(common) + ", not of " + repo)
-        repo = os.path.realpath(os.path.expanduser(repo))
+        repo = canonical(os.path.expanduser(repo))
     if kind == "checkout" and not is_clone:
         raise Refused(path + " is not a repository of its own (remote_worktree.sh create)")
     if kind in EMPTIED and (is_clone or is_worktree):
@@ -235,7 +275,14 @@ def record(item, path, kind, repo=None, branch=None, note=None):
 
 def keep(item, path, because=None, no_longer=False):
     """Mark a path as still needed, or take that back."""
+    with locked(item):
+        return _keep(item, path, because, no_longer)
+
+
+def _keep(item, path, because, no_longer):
     path = os.path.normpath(os.path.expanduser(path))
+    if os.path.lexists(path) and os.path.realpath(path) == path:
+        path = canonical(path)
     mine = read_record(item)
     before = [entry for entry in mine["kept"] if entry["path"] == path]
     if no_longer:
@@ -446,6 +493,10 @@ def repository_work(path, refs, bare=False):
         stashes = len(git(path, "stash", "list").splitlines())
         if stashes:
             work.append(str(stashes) + " stash(es)")
+        # What git ignores here it does not report, and a folder among it can be a repository with work of its own.
+        nested = ignored_repositories(path, refs)
+        if nested:
+            work.append("among its ignored files: " + "; ".join(inside + " (" + why + ")" for inside, why in sorted(nested.items())))
     if git(path, "worktree", "list", "--porcelain").count("worktree ") > 1:
         work.append("worktrees of its own (git worktree list)")
     names = {}
@@ -501,13 +552,23 @@ def repositories_in(top, refs):
 # ---- the look at one item
 
 
-def ignored_in(path):
-    """The entries that git ignores in a worktree, without caches."""
+def ignored_in(path, caches=False):
+    """The entries that git ignores in a work tree; without Python's caches, unless they are asked for."""
     entries = [e for e in git(path, "status", "--porcelain", "-z", "--ignored", "--untracked-files=normal", "--no-renames").split("\0") if e]
     return [
         e[3:].rstrip("/") for e in entries
-        if e.startswith("!!") and os.path.basename(e[3:].rstrip("/")) not in CACHES and not e.endswith(".pyc")
+        if e.startswith("!!") and (caches or (os.path.basename(e[3:].rstrip("/")) not in CACHES and not e.endswith(".pyc")))
     ]
+
+
+def ignored_repositories(path, refs):
+    """Repositories with work of their own among what git ignores in a work tree: path -> reason."""
+    stay = {}
+    for name in ignored_in(path, caches=True):
+        whole = os.path.join(path, name)
+        if os.path.isdir(whole) and not os.path.islink(whole):
+            stay.update(repositories_in(whole, refs))
+    return stay
 
 
 def worktree_faults(entry, main_branch, discard_ignored, recorded, refs):
@@ -539,26 +600,27 @@ def worktree_faults(entry, main_branch, discard_ignored, recorded, refs):
             "files that git ignores, which --discard-ignored would delete: "
             + ", ".join(name + " (" + str(size(os.path.join(path, name))) + " bytes)" for name in ignored[:8])
         )
-    for name in ignored if discard_ignored else []:
-        whole = os.path.join(path, name)
-        if os.path.isdir(whole) and not os.path.islink(whole):
-            for inside, reason in repositories_in(whole, refs).items():
-                faults.append(inside + " among the ignored files is " + reason)
+    if discard_ignored:
+        for inside, reason in sorted(ignored_repositories(path, refs).items()):
+            faults.append(inside + " among the ignored files is " + reason)
     return faults
 
 
 def look(item, idle_sessions=(), helpers=(), discard_ignored=False, main_branch="main", herdr="herdr", only=None):
     """Judge every recorded path of an item: what would be deleted, and what stays and why.  Deletes nothing.
 
-    ``only`` judges one path alone, for the second look right before its deletion.
+    First everything that is protected is found, for all of the item's paths: what the records say, and what only a
+    look shows, such as a process in a folder or a repository with work in it.  Then each path is judged against
+    all of it: a path inside a protected one stays, whatever its own record, and a folder around one is emptied
+    around it.  ``only`` returns the judgment of one path, for the second look right before its deletion; it is
+    made from the same whole picture.
     """
     mine = read_record(item)
     others = other_records(item)
-    recorded = [entry["path"] for entry in mine["paths"]]
+    recorded = {entry["path"]: entry for entry in mine["paths"]}
     refs = main_refs(mine["paths"], main_branch)
     users = Users(idle_sessions, helpers, herdr)
-    # What is protected whatever lies around it: path -> reason.
-    protected = {}
+    protected = {}  # path -> reason; nothing at or below such a path is deleted
     for entry in mine["kept"]:
         protected[entry["path"]] = "kept: " + entry["because"]
     for other in others:
@@ -567,67 +629,78 @@ def look(item, idle_sessions=(), helpers=(), discard_ignored=False, main_branch=
                 protected.setdefault(entry["path"], "item " + other["item"] + " has recorded it")
         for entry in other["kept"]:
             protected.setdefault(entry["path"], "kept by item " + other["item"] + ": " + entry["because"])
-    for entry in mine["paths"]:
+    for path, entry in recorded.items():
         state = state_of(entry)
         if entry["kind"] == "backup":
-            protected[entry["path"]] = "a backup: the user's to delete"
+            protected[path] = "a backup: the user's to delete"
         elif state not in ("there", "gone"):
-            protected[entry["path"]] = "it is " + state
-    judged, candidates = [], []
-    going = set()  # recorded paths that this look lets go: a folder around one does not have to stay for it
-    for entry in sorted(mine["paths"], key=lambda e: (-len(e["path"]), e["path"])):  # what lies inside comes first
-        path, kind = entry["path"], entry["kind"]
+            protected[path] = "it is " + state
+    candidates = []
+    for path, entry in recorded.items():
+        if path in protected or state_of(entry) != "there":
+            continue
+        kind, reasons = entry["kind"], []
+        try:
+            using, could = users.of(path)
+        except Unknown as exc:
+            using, could = [{"pid": None, "command": "", "uses": "the look at the processes failed: " + str(exc)}], []
+        candidates += [c for c in could if c not in candidates]
+        if using:
+            reasons.append("in use: " + "; ".join(
+                (("PID " + str(u["pid"]) + " " + u["command"] + " ") if u["pid"] else "") + u["uses"] for u in using[:4]
+            ) + (" and " + str(len(using) - 4) + " more" if len(using) > 4 else ""))
+        try:
+            if kind == "worktree":
+                reasons += worktree_faults(entry, main_branch, discard_ignored, list(recorded), refs)
+            elif kind == "checkout" and discard_ignored:
+                found = ignored_repositories(path, refs)
+            elif kind in EMPTIED and os.path.isdir(path) and not os.path.islink(path):
+                found = repositories_in(path, refs)
+            else:
+                found = {}
+            if kind != "worktree":
+                for inside, why in found.items():
+                    # A worktree or checkout that the item recorded is judged by its own record, below.
+                    if recorded.get(inside, {}).get("kind") not in ("worktree", "checkout"):
+                        protected.setdefault(inside, why)
+        except Unknown as exc:
+            reasons.append("it could not be looked at: " + str(exc))
+        if reasons:
+            protected[path] = "; ".join(reasons)
+
+    judged = []
+    for path, entry in sorted(recorded.items(), key=lambda one: (-len(one[0]), one[0])):  # what lies inside comes first
         if only is not None and path != only:
             continue
+        kind = entry["kind"]
         one = {"path": path, "kind": kind}
         if state_of(entry) == "gone":
             judged.append({**one, "action": "gone", "reason": "it is not there any more"})
             continue
-        one["bytes"] = size(path)
-        reasons, inside = [], {}
-        if path in protected:
-            reasons.append(protected[path])
+        if only is None:
+            one["bytes"] = size(path)
+        more = {"repo": entry.get("repo"), "branch": entry.get("branch")} if kind in ("worktree", "checkout") else {}
         around = [top for top in protected if top != path and under(path, top)]
-        if around and not reasons:
-            reasons.append("it lies inside " + around[0] + ", which is protected (" + protected[around[0]] + ")")
-        if not reasons:
-            try:
-                using, could = users.of(path)
-            except Unknown as exc:
-                using, could = [{"pid": None, "command": "", "uses": "the look at the processes failed: " + str(exc)}], []
-            candidates += [c for c in could if c not in candidates]
-            if using:
-                reasons.append("in use: " + "; ".join(
-                    (("PID " + str(u["pid"]) + " " + u["command"] + " ") if u["pid"] else "") + u["uses"] for u in using[:4]
-                ) + (" and " + str(len(using) - 4) + " more" if len(using) > 4 else ""))
-            try:
-                if kind == "worktree":
-                    reasons += worktree_faults(entry, main_branch, discard_ignored, recorded, refs)
-                elif kind in EMPTIED and os.path.isdir(path) and not os.path.islink(path):
-                    inside.update(repositories_in(path, refs))
-            except Unknown as exc:
-                reasons.append("it could not be looked at: " + str(exc))
-            inside = {top: why for top, why in inside.items() if top not in going}
-            for top, reason in protected.items():
-                if top != path and under(top, path) and os.path.lexists(top):
-                    inside[top] = reason
-        if reasons:
-            judged.append({**one, "action": "keep", "reason": "; ".join(reasons)})
-        elif kind == "checkout":
-            if inside:
-                judged.append({**one, "action": "keep", "reason": "it contains " + "; ".join(top + " (" + why + ")" for top, why in sorted(inside.items()))})
-            else:
-                judged.append({**one, "action": "remove checkout", "branch": entry.get("branch"), "repo": entry.get("repo")})
-        elif inside and kind == "worktree":
-            judged.append({**one, "action": "keep", "reason": "it contains " + "; ".join(top + " (" + why + ")" for top, why in sorted(inside.items()))})
+        inside = {top: why for top, why in protected.items() if top != path and under(top, path) and os.path.lexists(top)}
+        # A worktree or checkout of the item's own inside this path must be gone by the time this path goes: it
+        # leaves through git, never with the folder around it.  In the plan it counts if it stays; right before
+        # the deletion it counts if it is still there at all.
+        for child, its in recorded.items():
+            if child != path and under(child, path) and its["kind"] in ("worktree", "checkout") and os.path.lexists(child):
+                if only is not None:
+                    inside.setdefault(child, "the item's own " + its["kind"] + ", which is still there")
+        if path in protected:
+            judged.append({**one, **more, "action": "keep", "reason": protected[path]})
+        elif around:
+            judged.append({**one, **more, "action": "keep", "reason": "it lies inside " + around[0] + ", which is protected (" + protected[around[0]] + ")"})
+        elif inside and kind in ("worktree", "checkout"):
+            judged.append({**one, **more, "action": "keep", "reason": "it contains " + "; ".join(top + " (" + why + ")" for top, why in sorted(inside.items()))})
         elif inside:
             judged.append({**one, "action": "empty", "around": [{"path": top, "reason": why, "bytes": size(top)} for top, why in sorted(inside.items())]})
+        elif kind == "checkout":
+            judged.append({**one, **more, "action": "remove checkout"})
         else:
-            judged.append({**one, "action": "remove worktree" if kind == "worktree" else "delete", **({"repo": entry.get("repo"), "branch": entry.get("branch")} if kind == "worktree" else {})})
-        if judged[-1]["action"] in ("delete", "remove worktree"):
-            going.add(path)
-        if judged[-1]["action"] == "keep" and kind == "worktree":
-            judged[-1].update(repo=entry.get("repo"), branch=entry.get("branch"))
+            judged.append({**one, **more, "action": "remove worktree" if kind == "worktree" else "delete"})
     return {"item": item, "paths": judged, "helpers_you_could_name": candidates, "notes": users.notes if not users.failed else [users.failed]}
 
 
@@ -673,6 +746,11 @@ def empty_around(top, stay):
 
 def clean(item, idle_sessions=(), helpers=(), discard_ignored=False, main_branch="main", dry_run=False, herdr="herdr"):
     """Delete what the item has recorded and nothing protects; say what was deleted and what stays, with sizes."""
+    with locked(item):
+        return _clean(item, idle_sessions, helpers, discard_ignored, main_branch, dry_run, herdr)
+
+
+def _clean(item, idle_sessions, helpers, discard_ignored, main_branch, dry_run, herdr):
     options = {"idle_sessions": list(idle_sessions), "helpers": list(helpers), "discard_ignored": discard_ignored, "main_branch": main_branch}
     plan = look(item, herdr=herdr, **options)
     deleted, kept, checkouts = [], [], []
@@ -729,7 +807,7 @@ def clean(item, idle_sessions=(), helpers=(), discard_ignored=False, main_branch
         "freed_bytes": sum(d["bytes"] for d in deleted), "helpers_you_could_name": plan["helpers_you_could_name"], "notes": plan["notes"],
     }
     if not dry_run:
-        result.update(finish(item))
+        result.update(_finish(item))
     else:
         result["item_folder"] = folder_left(item, would_go=[d["path"] for d in deleted] + [c["path"] for c in checkouts])
     return result
@@ -778,6 +856,11 @@ def folder_left(item, would_go=()):
 
 def finish(item):
     """After the deletions: forget the records of what is gone, and remove the item's folder if nothing is in it."""
+    with locked(item):
+        return _finish(item)
+
+
+def _finish(item):
     mine = read_record(item)
     mine["paths"] = [entry for entry in mine["paths"] if os.path.lexists(entry["path"])]
     mine["kept"] = [entry for entry in mine["kept"] if os.path.lexists(entry["path"])]

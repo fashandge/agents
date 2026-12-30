@@ -4,7 +4,7 @@
 
 NEEDS: nothing
 
-**State (2026-12-30 12:23):** built and committed on `reboot-recovery` in both worktrees, as the plan says (approved by Astra in round 8); the commits are with Astra for review. 936 tests pass in `agents`. Not yet done: the rehearsals (R1 to R4), "Going live", the merge. Nothing is installed, and nothing live is changed.
+**State (2026-12-30 12:37):** built and committed on `reboot-recovery` in both worktrees; round 1 of Astra's reviews of the commits was REVISE for the code (5 blockers, 4 majors) and for the skill (2 blockers, 4 majors); all fifteen are fixed and committed, and round 2 runs. 952 tests pass in `agents`. Not yet done: the rehearsals (R1 to R4), "Going live", the merge. Nothing is installed, and nothing live is changed.
 
 - **Reviewers (orchestrator's decision, 2026-12-30):** Astra alone, for the plan and the commits; Neon has no quota until 2027-01-02 23:40 UTC and joins only if rounds are left then. Where Q47 and section 22 say "reviewers", Astra's approval counts. The tests of the cleanup show it refusing each thing that it must not delete.
 - **The two questions, in short:** "The answer" below.
@@ -12,7 +12,8 @@ NEEDS: nothing
 - **Rules taken 2026-12-30 11:39:** an `rm` with its path written out or its variables guarded, in a command of its own; a review runs up to eight rounds. The `rm` rule also goes into the skill (part of this item; no hook, Q50).
 - **Going live:** not written yet; nothing installed; not rehearsed. A merge alone changes nothing live.
 - **Made outside the worktrees:** `~/worktrees/reboot-recovery/scratch/` (my scripts) and `~/worktrees/reboot-recovery/rehearsal/` (throwaway folders); a herdr session of its own, `reboot-rehearsal` (`~/.config/herdr/sessions/reboot-rehearsal/`), running under a tmux server of the same name. All go when the item is closed.
-- **On the box now (11:28):** woken by me with `box up` for a read-only look; no agents, no worktrees, night check `free`. Nothing made there.
+- **The box (orchestrator, 2026-12-30):** item 25 (unindexed-returns) has its worker in the box's default herdr session, with long jobs. I never stop or restart the box or that server without the orchestrator's word; my rehearsals there stay in a herdr session of my own; heavy jobs share `flock /tmp/heavy-job.lock`. The real restart (Q48) is asked for with a `NEEDS (n)` first.
+- **On the box at 11:28:** woken by me with `box up` for a read-only look; no agents, no worktrees, night check `free`. Nothing made there.
 - **What was built:** `roadmap_run.sh` (who holds a run; the wake-up), `item_cleanup.sh` (record and clean up what an item made, here or on a host), the wait's reason `restarted`, the status view's form `- 8 (one-table): …` in `edit_roadmap_lines.sh`, a launchd job as a template (`scripts/launchd/`, `docs/roadmap-run-wake.md`), and the skill's text: "After a restart", the cleanup in "Worktrees", item names, the `rm` rule. "Built" below has the details and where it differs from the plan.
 - **The automatic permission check stopped one command of mine** (12:05): a first try of the cleanup on throwaway folders under `~/worktrees`. I did not repeat it; the tests run in pytest's temporary folders with a home of their own. The rehearsal R2 needs such a run on real throwaway folders: if the check stops it again, that is a `NEEDS (n)`.
 - **Leftovers:** (1) not covered by the cleanup, as the plan says: a session's own scratch folder under `/tmp`, and the small files of `spawn_worker` and `wait_worker` in `~/.local/state/agents` (5.6 MB). (2) Plain and on-call runs have no recovery after a restart: only roadmap mode has a session that owns the workers.
@@ -121,3 +122,28 @@ Where the code differs from the plan's words, for the reviewer:
 - **A bug that the tests found before the commit:** a worktree with a file that git ignores was removed without `--discard-ignored`, because the worktree's own record counted as "recorded inside it". Fixed, with a test.
 - **The wait is more patient with a pane that is still there without its agent**, or after a host did not answer: up to five minutes before `gone`, because herdr resumes a session only when a client has attached again. A pane that is closed is `gone` after three checks, as before.
 - **`remote_worktree.sh remove` has no new option.** Its function takes the guard; only `item_cleanup.sh clean --remote-host` passes one.
+
+## Code, round 1 — gpt-6.3-astra (high), 2026-12-30 12:26
+
+Commit `7c3ffc1` in `agents`, pane `w40:p2Y`. **VERDICT: REVISE**, five blockers and four majors. Each was read in the code and is fixed, with a test.
+
+1. [blocker] Remote cleanup can delete another checkout than the one it judged (`--repo` and `--branch` overrode every checkout's record). **FIXED.** The options are gone: each checkout is removed with its own record's repository and branch; a removal whose path is not the judged one is refused, on the Mac and in the host's script.
+2. [blocker] The search for repositories skips folders that are deleted: a checkout under `--discard-ignored`, and the ignored folders of a clean clone. **FIXED.** A clone is looked through among what git ignores in it; a checkout's ignored folders are walked when they may go.
+3. [blocker] A protected repository can lose a child with a record of its own (protection found by looking did not reach down). **FIXED.** The look now finds everything that is protected first, for all paths, and then judges each path against all of it; the second look before a deletion is made from the same whole picture.
+4. [blocker] Two spellings of one path are two paths on the Mac. **FIXED.** Paths are kept as the file system spells them (`F_GETPATH`), for the cleanup's records and for the run's record; an item's name in another case is refused.
+5. [blocker] Two calls at once can lose a record. **FIXED.** Every change of an item's record is made under its lock file.
+6. [major] The wake-up line can be typed again when the transcript grew by more than 2 MB. **FIXED.** The transcript is read whole from the byte where it ended when the note was written.
+7. [major] The last look before the typing misses a second copy of the session. **FIXED.** It asks for the session in exactly one pane, the same one.
+8. [major] A client of the server before can allow the automatic resume. **FIXED.** Only a connection after the socket was made counts.
+9. [major] A reused PID or another session in the same process reads as a normal stop. **FIXED.** The start time is asked for at every check, and another agent or session in the same process ends the wait with `gone` and what it saw.
+
+## Skill, round 1 — gpt-6.3-astra (high), 2026-12-30 12:25
+
+Commit `cead4f4` in `skills`, a second pane `w40:p31` (`22.astra-skill`, session `01a2c89f-3ba1-7153-ae8b-724412684b67`). **VERDICT: REVISE**, two blockers and four majors. All taken.
+
+1. [blocker] A copy of the orchestrator's conversation can act without a check. **FIXED.** `check` is the first command of every turn that a typed line starts.
+2. [blocker] Remote cleanup with one `--repo` for several checkouts. **FIXED** in the code (above); the skill's command has no `--repo` any more.
+3. [major] A take-over without a restart told the workers that their jobs were gone. **FIXED.** `claim` now says whether herdr's server is the same as at the last claim; only after another server do the workers get the restart message.
+4. [major] `restarted` on the box was sent through the look at the box's start time, which a restart of herdr alone does not change. **FIXED.** `restarted` settles it by itself.
+5. [major] A report that the orchestrator had not read before the restart could be lost. **FIXED.** A new step: read every open item's status before any message.
+6. [major] A replacement worker is not told that it takes over cut-off work. **FIXED.** Its first prompt says so, on the Mac and on the box.

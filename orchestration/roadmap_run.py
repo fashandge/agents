@@ -46,6 +46,7 @@ from agents.orchestration import context_size
 from agents.orchestration import handoff
 from agents.orchestration import handoff_launcher
 from agents.orchestration import handoff_watcher
+from agents.orchestration import item_cleanup_host
 from agents.orchestration import wait_worker
 
 
@@ -58,7 +59,6 @@ CLIENT_SECONDS = 60  # herdr resumes its agents when a client attaches; this lon
 RESUME_SECONDS = 300  # a session that this command resumed is in a pane by then, or it failed
 UNCLAIMED_SECONDS = 900  # a session that was woken has claimed its run by then, or the user is told
 DRAFT_SECONDS = 600  # a draft in the input line is the user's; after this long the user is told
-TRANSCRIPT_TAIL = 2_000_000
 LOG_TAIL = 2_000_000
 CLIENT_LINE = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?)Z\s.*\bclient connected\b")
 RESUME_COMMANDS = {"claude": "claude --resume {session}"}
@@ -106,10 +106,11 @@ def record_path(roadmap: Path) -> Path:
 
 
 def resolved(roadmap: str) -> Path:
+    """The roadmap's path as the file system spells it: two spellings of one file must not make two records."""
     path = Path(roadmap).expanduser().resolve()
     if not path.is_file():
         raise refuse(f"no roadmap file at {path}: give the path of the run's roadmap")
-    return path
+    return Path(item_cleanup_host.canonical(str(path)))
 
 
 def stamp(seconds: float) -> str:
@@ -205,16 +206,32 @@ class World:
             found = CLIENT_LINE.match(line)
             if found:
                 at = datetime.datetime.fromisoformat(found[1]).replace(tzinfo=datetime.timezone.utc).timestamp()
-                if at >= server["socket_made"] - 5:
+                # Only a client of this server counts: one that connected before this socket was made was the last server's.
+                if at >= server["socket_made"]:
                     return at
         return None
 
-    def transcript_has(self, session: str, token: str) -> bool:
-        """Whether the session's transcript has the token of a wake-up line.  Raises HandoffError without a transcript."""
+    def transcript_size(self, session: str) -> int:
+        """How long the session's transcript is now.  Raises HandoffError without a transcript."""
+        return context_size.transcript_of(session).stat().st_size
+
+    def transcript_has(self, session: str, token: str, since: int = 0) -> bool:
+        """Whether the session's transcript has the token of a wake-up line, anywhere after the byte ``since``.
+
+        All of it is read from there on, however much the session has written since: a line that arrived must
+        never be taken for one that did not.  Raises HandoffError without a transcript.
+        """
         transcript = context_size.transcript_of(session)
+        wanted, tail = token.encode(), b""
         with transcript.open("rb") as lines:
-            lines.seek(max(0, transcript.stat().st_size - TRANSCRIPT_TAIL))
-            return token.encode() in lines.read()
+            lines.seek(max(0, since - len(wanted)))
+            while True:
+                block = lines.read(1 << 20)
+                if not block:
+                    return False
+                if wanted in tail + block:
+                    return True
+                tail = block[-len(wanted):]
 
     def new_tab(self, label: str, cwd: str, workspace: str, command: str) -> str:
         return handoff_launcher.HerdrAdapter(self.binary).launch(label, Path(cwd), command, workspace)
@@ -345,7 +362,20 @@ def claim(roadmap: Path, *, take_over: bool = False, world: World | None = None)
             "claimed_at": stamp(world.now()), "earlier": earlier,
         }
         write(path, new)
-    return {"done": how, "roadmap": str(roadmap), "holder": holding(me), "record": str(path)}
+    result = {"done": how, "roadmap": str(roadmap), "holder": holding(me), "record": str(path)}
+    if record is not None:
+        # Whether the other sessions of this herdr restarted too: a new server resumed every one of them.
+        before = record["server"]
+        if before["socket"] != me["server"]["socket"]:
+            result["herdr_server"] = f"another server ({me['server']['socket']}): the run was held in {before['socket']}"
+        elif me["server"]["socket_made"] > before["socket_made"]:
+            result["herdr_server"] = (
+                f"another one: herdr's server started again at {stamp(me['server']['socket_made'])}, so every session in it "
+                "was resumed in a new process: the workers get the restart message"
+            )
+        else:
+            result["herdr_server"] = "the same: the other sessions in it did not restart, and their jobs still run: no restart message"
+    return result
 
 
 def check(roadmap: Path, *, world: World | None = None) -> dict[str, Any]:
@@ -470,7 +500,7 @@ def wake_one(path: Path, world: World, *, dry_run: bool, notify: bool) -> dict[s
         return done("nothing: woken already", since=stamp(wake["at"]))
     if wake.get("state") == "sending":
         try:
-            arrived = world.transcript_has(holder["session"], wake["token"])
+            arrived = world.transcript_has(holder["session"], wake["token"], wake.get("transcript_size", 0))
         except (OSError, handoff.HandoffError) as exc:
             return tell(
                 f"no transcript:{process['pid']}",
@@ -504,12 +534,18 @@ def wake_one(path: Path, world: World, *, dry_run: bool, notify: bool) -> dict[s
     line = wake_line(record, token, process)
     if dry_run:
         return done("woken", dry_run=True, line=line)
-    record["wake"] = {"state": "sending", "token": token, "process": process, "pane": pane, "at": world.now()}
+    try:
+        # A later call looks for the token from here on, so that nothing the session writes meanwhile can hide it.
+        size = wake.get("transcript_size") if wake.get("token") else world.transcript_size(holder["session"])
+    except (OSError, handoff.HandoffError):
+        size = 0
+    record["wake"] = {"state": "sending", "token": token, "process": process, "pane": pane, "at": world.now(), "transcript_size": size or 0}
     save()
-    # Nothing stands between this second look and the typing.
-    again = [a for a in world.agents() if a.get("pane_id") == pane]
+    # Nothing stands between this second look and the typing: the session is in this pane alone, the same process,
+    # idle, with an empty input line.
+    again = [a for a in world.agents() if ((a.get("agent_session") or {}).get("value")) == holder["session"]]
     if (
-        len(again) != 1 or ((again[0].get("agent_session") or {}).get("value")) != holder["session"]
+        len(again) != 1 or again[0].get("pane_id") != pane
         or again[0].get("agent_status") not in ("idle", "done") or not same_process(world.process_of(pane), process)
         or compact_session.input_text(world.screen(pane)) != ""
     ):
@@ -619,6 +655,8 @@ def as_text(result: dict[str, Any]) -> str:
         lines += [f"{key}: {result[key]}" for key in ("tab", "pane", "session", "process", "claimed_at") if result.get(key)]
         return "\n".join(lines)
     lines = [f"{result['done']}: {result['roadmap']}"]
+    if result.get("herdr_server"):
+        lines.append(f"herdr_server: {result['herdr_server']}")
     if "holder" in result:
         holder = result["holder"]
         lines.append(f"holder: {where(holder)}, process {holder['process']['pid']} started {holder['process']['started_at']}")
@@ -663,7 +701,9 @@ def build_parser() -> argparse.ArgumentParser:
         "Make the session that runs this the run's holder. Allowed with no record, for the holder itself, and for the\n"
         "holder's session in a new process when the recorded one is gone (after a restart: the first thing to do).\n"
         "Everything else is refused, and the refusal names the holder's tab.\n"
-        "fields: done (claimed | already yours | taken up again after a resume | taken over), roadmap, holder, record",
+        "fields: done (claimed | already yours | taken up again after a resume | taken over), roadmap, holder, record;\n"
+        "with an earlier record also herdr_server: whether herdr's server is the same as at the last claim, or another one,\n"
+        "which means that every session in it was resumed in a new process",
     )
     claimed.add_argument(
         "--take-over", action="store_true",

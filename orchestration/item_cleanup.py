@@ -67,11 +67,14 @@ def on_machine(host: str | None, action: str, **arguments: Any) -> dict[str, Any
 
 
 def clean(
-    item: str, *, host: str | None = None, repo: Path | None = None, branch: str | None = None,
-    idle_sessions: list[str] | None = None, helpers: list[str] | None = None, discard_ignored: bool = False,
-    main_branch: str = "main", dry_run: bool = False,
+    item: str, *, host: str | None = None, idle_sessions: list[str] | None = None, helpers: list[str] | None = None,
+    discard_ignored: bool = False, main_branch: str = "main", dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Delete what the item has recorded on one machine; a host's checkout goes through ``remote_worktree``."""
+    """Delete what the item has recorded on one machine; a host's checkout goes through ``remote_worktree``.
+
+    Each checkout is removed with the repository and the branch of its own record, and the removal is of the very
+    path that the cleanup judged: an item can have several checkouts, and one's judgment must not delete another.
+    """
     result = on_machine(
         host, "clean", item=item, idle_sessions=idle_sessions or [], helpers=helpers or [],
         discard_ignored=discard_ignored, main_branch=main_branch, dry_run=dry_run,
@@ -79,12 +82,12 @@ def clean(
     removed = False
     for checkout in result.pop("checkouts"):
         entry = {key: checkout[key] for key in ("path", "kind", "bytes")}
-        its_repo = repo or (Path(checkout["repo"]).expanduser() if checkout.get("repo") else None)
-        its_branch = branch or checkout.get("branch")
+        its_repo = Path(checkout["repo"]).expanduser() if checkout.get("repo") else None
+        its_branch = checkout.get("branch")
         if host is None:
             result["kept"].append({**entry, "reason": "a checkout is on a host: clean it from the machine that has its repository, with --remote-host"})
         elif its_repo is None or not its_repo.is_dir() or not its_branch:
-            result["kept"].append({**entry, "reason": f"this machine's repository of it is not at {its_repo}: give --repo and --branch"})
+            result["kept"].append({**entry, "reason": f"this machine's repository of it is not at {its_repo}, as its record says: record the checkout again with --repo and --branch"})
         else:
             try:
                 outcome = remote_worktree.remove(
@@ -184,7 +187,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  item_cleanup.sh record prices ~/worktrees/prices/shop --kind worktree --repo ~/projects/shop --branch roadmap/prices\n"
             "  item_cleanup.sh record prices ~/worktrees/prices/scratch --kind scratch\n"
             "  item_cleanup.sh clean prices --idle-session 2bc1c8c5-3e6f-4d32-883e-0b78e4bc3b2a --dry-run --text\n"
-            "  item_cleanup.sh clean prices --remote-host oci-box --repo ~/projects/shop --branch roadmap/prices --text\n"
+            "  item_cleanup.sh clean prices --remote-host oci-box --idle-session <ID> --text    (each checkout with its record's repo and branch)\n"
         ),
     )
     actions = parser.add_subparsers(dest="action", required=True, metavar="{record,keep,list,clean}")
@@ -237,8 +240,6 @@ def build_parser() -> argparse.ArgumentParser:
     cleaned.add_argument("--dry-run", action="store_true", help="delete nothing; print what a call would delete and keep")
     cleaned.add_argument("--discard-ignored", action="store_true", help="a worktree or checkout may go with the files that git ignores in it")
     cleaned.add_argument("--main-branch", default="main", help="the branch that must have every commit (default: main)")
-    cleaned.add_argument("--repo", type=Path, help="with --remote-host: this machine's repository of the item's checkout; default: the one recorded")
-    cleaned.add_argument("--branch", help="with --remote-host: the item's branch; default: the one recorded")
     return parser
 
 
@@ -257,8 +258,7 @@ def main(argv: list[str] | None = None) -> int:
             result = on_machine(host, "list", item=args.item, sizes=args.sizes)
         else:
             result = clean(
-                args.item, host=host, repo=args.repo.expanduser() if args.repo else None, branch=args.branch,
-                idle_sessions=args.idle_session, helpers=args.helper, discard_ignored=args.discard_ignored,
+                args.item, host=host, idle_sessions=args.idle_session, helpers=args.helper, discard_ignored=args.discard_ignored,
                 main_branch=args.main_branch, dry_run=args.dry_run,
             )
         if host and "host" not in result:

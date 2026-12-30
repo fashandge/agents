@@ -80,8 +80,11 @@ class Fake(roadmap_run.World):
             raise self.connected
         return self.connected
 
-    def transcript_has(self, session, token):
-        return token in self.transcript
+    def transcript_size(self, session):
+        return len(self.transcript)
+
+    def transcript_has(self, session, token, since=0):
+        return token in self.transcript[max(0, since - len(token)):]
 
     def new_tab(self, label, cwd, workspace, command):
         self.tabs.append((label, cwd, workspace, command))
@@ -494,6 +497,78 @@ def test_the_servers_log_says_when_a_client_connected(tmp_path):
     log.unlink()
     with pytest.raises(OSError):
         roadmap_run.World().client_connected(server)
+
+
+def test_a_token_is_found_however_much_the_session_wrote_after_it(tmp_path, monkeypatch):
+    transcript = tmp_path / "session.jsonl"
+    monkeypatch.setattr(roadmap_run.context_size, "transcript_of", lambda session: transcript)
+    transcript.write_text("earlier lines\n" * 1000)
+    world = roadmap_run.World()
+    size = world.transcript_size(SESSION)
+    with transcript.open("a") as lines:
+        lines.write("[roadmap_run wake abcd1234, typed by a program]\n")
+        lines.write(("x" * 1023 + "\n") * 5000)  # five megabytes of tool output after it
+    assert world.transcript_has(SESSION, "abcd1234", size)
+    assert not world.transcript_has(SESSION, "ffff0000", size)
+    assert not world.transcript_has(SESSION, "abcd1234", transcript.stat().st_size)  # only what came after the note counts
+
+
+def test_a_line_that_arrived_before_a_long_turn_is_not_typed_again(run):
+    world, roadmap = run
+    roadmap_run.claim(roadmap, world=world)
+    restart(world, pid=200)
+    world.transcript = "old " * 10
+    world.send_error = "agent_prompt_stalled"
+    woken(world)
+    world.transcript += world.typed[0][1] + "tool output " * 500_000
+    world.send_error = None
+    assert woken(world)["settled_from"] == "the transcript" and len(world.typed) == 1
+
+
+def test_a_second_copy_of_the_session_that_appears_before_the_typing_stops_it(run):
+    world, roadmap = run
+    roadmap_run.claim(roadmap, world=world)
+    restart(world, pid=200)
+    first = world.agents()
+    answers = iter([first, [*first, {**first[0], "pane_id": "w1:p2"}]])
+    world.agents = lambda: next(answers)
+    assert woken(world)["action"] == "nothing: the pane changed"
+    assert world.typed == []
+
+
+def test_a_client_of_the_server_before_does_not_count(tmp_path):
+    import datetime
+
+    socket = tmp_path / "herdr.sock"
+    socket.write_text("")
+    made = socket.stat().st_mtime
+    at = datetime.datetime.fromtimestamp(made - 1, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")
+    (tmp_path / "herdr-server.log").write_text(f"{at}Z  INFO herdr::server::headless: client connected client_id=7\n")
+    assert roadmap_run.World().client_connected({"socket": str(socket), "socket_made": made}) is None
+
+
+def test_claim_says_whether_herdrs_server_is_the_same_as_at_the_last_claim(run, monkeypatch):
+    world, roadmap = run
+    assert "herdr_server" not in roadmap_run.claim(roadmap, world=world)
+    assert roadmap_run.claim(roadmap, world=world)["herdr_server"].startswith("the same: ")
+    restart(world, pid=200)
+    again = roadmap_run.claim(roadmap, world=world)
+    assert again["done"] == "taken up again after a resume" and again["herdr_server"].startswith("another one: herdr's server started again at ")
+    # The orchestrator alone ended, under the same server: a fresh session in its pane takes over, and the workers did not restart.
+    world.alive[200] = "dead"
+    world.panes.clear()
+    take_over_from(world, monkeypatch, pane="w1:p1")
+    taken = roadmap_run.claim(roadmap, take_over=True, world=world)
+    assert taken["done"] == "taken over" and taken["herdr_server"].startswith("the same: ")
+
+
+def test_two_spellings_of_one_roadmap_are_one_run(run, tmp_path):
+    world, roadmap = run
+    other = roadmap.parent / roadmap.name.upper()
+    if not other.exists():
+        pytest.skip("this file system tells the two spellings apart")
+    assert roadmap_run.resolved(str(other)) == roadmap_run.resolved(str(roadmap)) == roadmap
+    assert roadmap_run.record_path(roadmap_run.resolved(str(other))) == roadmap_run.record_path(roadmap)
 
 
 def test_the_command_line_prints_refusals_on_standard_error(run, capsys, monkeypatch):

@@ -112,7 +112,8 @@ if action == "delete":
         sys.exit(0)
     if len(sys.argv) > 5:
         # The cleanup's own last look, in the run that deletes: the same object, nothing protected in it, nobody using it.
-        faults = guard_faults(json.loads(sys.argv[5]))
+        guard = json.loads(sys.argv[5])
+        faults = guard_faults(guard) if guard.get("path") == path else ["the cleanup judged " + str(guard.get("path")) + ", not " + path]
         if faults:
             print(json.dumps({"deleted": False, "guard": faults}))
             sys.exit(0)
@@ -275,6 +276,8 @@ def remove(
             faults.append(f"{branch} is checked out in a worktree of {repo}")
     if faults:
         raise refuse(f"nothing was deleted, {seen['path']} on {host} has: " + "; ".join(faults))
+    if guard is not None and guard.get("path") != seen["path"]:
+        raise refuse(f"nothing was deleted: the cleanup judged {guard.get('path')}, and this removal is of {seen['path']} on {host}")
     if dry_run:
         return {"would_remove": seen["path"]}
     if guard is None:

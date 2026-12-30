@@ -616,6 +616,81 @@ def test_a_second_process_beside_a_named_helper_still_keeps_the_folder(mac):
     assert str(scratch) in deleted(both) and not scratch.exists()
 
 
+def test_a_repository_in_an_ignored_folder_of_a_clean_clone_keeps_that_clone(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    clone = clone_in(mac, scratch)  # nothing of its own, by git status
+    hidden = clone / "cache.db"  # a folder that the clone's .gitignore hides, with a repository in it
+    hidden.mkdir()
+    git(hidden, "init", "--quiet", "--initial-branch", "main")
+    commit(hidden, "work.txt")
+    result = clean()
+    assert (hidden / "work.txt").exists() and not (scratch / "prompt.txt").exists()
+    assert "among its ignored files" in kept(result)[str(clone)] and str(hidden) in kept(result)[str(clone)]
+
+
+def test_a_recorded_folder_inside_a_repository_that_must_stay_is_not_deleted(mac):
+    """Protection that only a look finds reaches down too: here a clone with a changed file."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    clone = clone_in(mac, scratch)
+    (clone / "one").write_text("changed\n")
+    inner = clone / "trial.db"
+    inner.mkdir()
+    (inner / "rows").write_text("x")
+    assert record("prices", inner, "trial-data")["changed"]
+    result = clean()
+    assert (inner / "rows").exists() and (clone / "one").read_text() == "changed\n"
+    assert f"it lies inside {clone}, which is protected" in kept(result)[str(inner)]
+
+
+def test_a_recorded_folder_inside_a_folder_that_a_process_uses_is_not_deleted(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    inner = scratch / "inner"
+    inner.mkdir()
+    (inner / "rows").write_text("x")
+    record("prices", inner, "trial-data")
+    (scratch / "elsewhere").mkdir()
+    mac.process("import time; print('ready', flush=True); time.sleep(60)", cwd=scratch / "elsewhere").stdout.readline()
+    result = clean()
+    assert (inner / "rows").exists() and "in use: PID" in kept(result)[str(scratch)]
+    assert f"it lies inside {scratch}, which is protected" in kept(result)[str(inner)]
+
+
+def test_a_path_spelled_in_another_case_is_the_same_path(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    shouted = scratch.parent / "SCRATCH"
+    if not shouted.exists():
+        pytest.skip("this file system tells the two spellings apart")
+    (scratch / "Old-Table.db").write_text("a backup\n")
+    said = record("prices", shouted / "old-table.DB", "backup")
+    assert said["recorded"] == str(scratch / "Old-Table.db") and "misplaced" in said
+    status, refused = record("dates", shouted, "scratch")
+    assert status == 2 and "is recorded for item prices" in refused
+    status, refused = call("list", "PRICES")
+    assert status == 2 and "the item is recorded as 'prices'" in refused
+    result = clean()
+    assert (scratch / "Old-Table.db").read_text() == "a backup\n" and not (scratch / "prompt.txt").exists()
+
+
+def test_records_made_at_the_same_time_all_stay(mac):
+    import threading
+
+    folder, worktree, scratch, trial, backup = mac.item()
+    paths = []
+    for number in range(12):
+        path = mac.live / f"backup-{number}.db"
+        path.write_text("x")
+        paths.append(path)
+    threads = [threading.Thread(target=host_part.record, args=("prices", str(path), "backup")) for path in paths]
+    threads += [threading.Thread(target=host_part.keep, args=("prices", str(scratch / "prompt.txt"), "F1"))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    listed = call("list", "prices")["items"][0]
+    assert {str(path) for path in paths} <= {entry["path"] for entry in listed["paths"]}
+    assert [entry["path"] for entry in listed["kept"]] == [str(scratch / "prompt.txt")]
+
+
 # ---- the command
 
 
@@ -697,6 +772,47 @@ def test_a_backup_or_a_kept_file_inside_a_checkout_keeps_it(hosted):
     assert call("keep", "prices", checkout / "result.db", "--because", "F5", "--remote-host", "oci-box")["changed"]
     result = clean("prices", "--remote-host", "oci-box", "--discard-ignored")
     assert (checkout / "result.db").exists() and "it contains" in kept(result)[str(checkout)] and "kept: F5" in kept(result)[str(checkout)]
+
+
+def second_checkout(hosted, box, tmp_path):
+    """A second repository of the same item on the host, as for a package that the item imports."""
+    library = tmp_path / "mac" / "library"
+    library.mkdir()
+    git(library, "init", "--quiet", "--initial-branch", "main")
+    commit(library, "lib")
+    assert remote_worktree.main(["create", "prices", "--repo", str(library), "--branch", "roadmap/prices-lib", "--remote-host", "oci-box"]) == 0
+    there = box / "worktrees" / "prices" / "library"
+    assert record("prices", there, "checkout", "--repo", library, "--branch", "roadmap/prices-lib", "--remote-host", "oci-box")["changed"]
+    return library, there
+
+
+def test_each_checkout_of_an_item_is_removed_by_its_own_record(hosted, box, tmp_path):
+    repo, folder, checkout, scratch, trial, backup = hosted
+    library, there = second_checkout(hosted, box, tmp_path)
+    commit(checkout, "three")  # the package has work that this machine lacks; the library has none
+    result = clean("prices", "--remote-host", "oci-box")
+    assert (checkout / "three").exists() and "is not in main" in kept(result)[str(checkout)]
+    assert not there.exists() and str(there) in deleted(result)
+    assert "roadmap/prices-lib" not in git(library, "branch") and "roadmap/prices" in git(repo, "branch")
+
+
+def test_a_removal_of_another_path_than_the_one_judged_is_refused(hosted, box, tmp_path, capsys):
+    repo, folder, checkout, scratch, trial, backup = hosted
+    library, there = second_checkout(hosted, box, tmp_path)
+    guard = {"item": "prices", "path": str(there)}  # the cleanup's judgment of the library
+    with pytest.raises(Exception, match="the cleanup judged .*library, and this removal is of .*package"):
+        remote_worktree.remove("oci-box", repo, "prices", "roadmap/prices", "main", False, guard=guard)
+    assert (checkout / "two").exists() and there.exists()
+
+
+def test_a_clone_with_work_among_a_checkouts_ignored_files_keeps_it_also_when_they_may_go(hosted):
+    repo, folder, checkout, scratch, trial, backup = hosted
+    hidden = checkout / "trial.db"
+    hidden.mkdir()
+    git(hidden, "init", "--quiet", "--initial-branch", "main")
+    commit(hidden, "work.txt")
+    result = clean("prices", "--remote-host", "oci-box", "--discard-ignored")
+    assert (hidden / "work.txt").exists() and "a repository with work of its own" in kept(result)[str(checkout)]
 
 
 def test_a_process_that_opens_the_checkout_between_the_two_stages_stops_its_removal(hosted, monkeypatch):
