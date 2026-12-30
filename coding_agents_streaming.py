@@ -63,6 +63,14 @@ def build_gemini_env(config: coding_agents_cli.AgentConfig) -> dict[str, str]:
     return coding_agents_cli.build_gemini_env(str(config.model))
 
 
+BLOCKING_RUNNER_ONLY = "web_only and claude_output_schema are not supported when streaming; use run_with_config"
+
+
+def _is_for_the_blocking_runner(config: coding_agents_cli.AgentConfig) -> bool:
+    """Streaming would drop these options, and without web_only's flags the agent has all its tools."""
+    return config.web_only or config.claude_output_schema is not None
+
+
 def stream_with_config(
     prompt: str,
     config: coding_agents_cli.AgentConfig,
@@ -70,12 +78,8 @@ def stream_with_config(
     timeout: float | None = DEFAULT_TIMEOUT_SECONDS,
 ) -> Iterator[AgentStreamEvent]:
     """Stream one configured agent run."""
-    if config.web_only or config.claude_output_schema is not None:
-        # Only the blocking runner applies these. Without web_only's flags the agent would have all its tools.
-        yield AgentStreamEvent(
-            kind="error",
-            payload={"message": "web_only and claude_output_schema are not supported when streaming; use run_with_config"},
-        )
+    if _is_for_the_blocking_runner(config):
+        yield AgentStreamEvent(kind="error", payload={"message": BLOCKING_RUNNER_ONLY})
         return
     if config.agent == coding_agents_cli.AgentType.CODEX:
         yield from _stream_codex(prompt, config, timeout=timeout)
@@ -101,6 +105,10 @@ def stream_with_config_and_fallback(
         configs = coding_agents_cli.DEFAULT_AGENT_FALLBACK_ORDER
     if not configs:
         yield AgentStreamEvent(kind="error", payload={"message": "configs must not be empty"})
+        return
+
+    if any(map(_is_for_the_blocking_runner, configs)):
+        yield AgentStreamEvent(kind="error", payload={"message": BLOCKING_RUNNER_ONLY})  # not a failure to fall back from
         return
 
     if isinstance(prompt, str):

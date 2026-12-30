@@ -423,3 +423,12 @@ def test_streaming_refuses_options_that_only_the_blocking_runner_applies(monkeyp
     monkeypatch.setattr(streaming, "_stream_codex", lambda *a, **k: pytest.fail("started"))
     event, = streaming.stream_with_config("look it up", coding_agents_cli.AgentConfig(**options))
     assert event.kind == "error" and "run_with_config" in event.payload["message"]
+
+
+def test_a_fallback_chain_with_such_an_option_does_not_start(monkeypatch):
+    """The next agent of the chain could have no limits."""
+    monkeypatch.setattr(streaming, "_stream_codex", lambda *a, **k: pytest.fail("started"))
+    chain = [_config("codex"), _config("claude", web_only=True)]
+    for configs in (chain, chain[::-1]):
+        event, = streaming.stream_with_config_and_fallback("look it up", configs)
+        assert event.kind == "error" and "run_with_config" in event.payload["message"]
