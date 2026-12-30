@@ -354,3 +354,22 @@ Commit `5cbf4ef`. **VERDICT: REVISE**, one blocker and one major, both about `fo
 
 1. [blocker] **Forgetting one backup can take the protection from another.** The skill says to `forget` when the user confirms that a backup is gone; `forget` takes out every record at that path, also the record of an earlier backup that stood there and was moved into scratch.
 2. [major] **"Record it where it is" can leave the cleanup blocked for good.** If the backup was saved anew before it was moved, the new record names another object and the old record still blocks; the test for it does both steps (record the new place, forget the old record), the skill names only the first.
+
+## After round 8: the deleting made narrower (2026-12-30 14:55 to 15:45)
+
+The user's decision on `NEEDS (2)` (Q57): "A, continue More rounds of reviews if necessary". Code commit `a885071`, 1,002 tests pass; skill commit `438b718`. Sent as the code's round 9 and the skill's round 6.
+
+**The four rules, each a refusal in place of a search:**
+
+1. **A backup or kept path that is not at its place stops every deletion on that machine** (`not_settled`): of any item, in the plan, in the second look, in the last look before a host's checkout is deleted, and for the item's empty folder. One record names one object. A call settles it: `record` or `keep` on the thing where it lies (the record follows its object), or `forget` / `keep --no-longer`. Meets findings 2 and 3 of round 8.
+2. **`forget` and `keep --no-longer` take out one thing's record per call** (`taken_out`): first the records whose object is neither at the path nor in a recorded folder; never the record of an object that lies in a recorded folder; the record of the object that stands at the path only when the call took out no other. Meets the skill's round-5 findings.
+3. **The time when an object was made is read with its fraction on Linux** (`stat -c %.9W`), and "the same object" has three answers: where a recorded time cannot be compared, the path is not deleted, and for a protection it counts as the recorded object. Meets finding 1.
+4. **A repository that has or had submodules is never removed** (`submodules`): a `.gitmodules`, or anything in its git folder's `modules`. Meets finding 4.
+
+**Taken out, because rule 1 makes it unnecessary:** `refresh_identities` (taking a new object at a backup's path for the backup), the further identities of a record (`also`), the search for moved backups and kept paths (`protected_objects` now holds only other items' recorded folders), `record`'s refusal of a moved folder with records inside its old place, and the clause in `_finish` that held a record back for that refusal. `item_cleanup_host.py`: 189 lines in, 144 out.
+
+**What it costs:** a backup that the user deletes by hand stops the next cleanup of every item on that machine until `forget` is called for it; the skill says to call it in the turn in which the user says so. A kept file that a tool saves anew needs `keep` again and `keep --no-longer` for the old mark.
+
+**Tests:** the eight tests that asserted the old behaviour are rewritten to the new rule; 19 new ones (round 8's four scenarios, `forget` on a path used twice in both orders, `keep --no-longer`, a host's checkout with another item's backup moved into it and with a leftover `.git/modules`, the fraction, the three answers). Each of the four rules was switched off once: 7, 3, 1 and 2 of the new tests then fail.
+
+**Where this differs from the plan** (`plan.md`, approved in the plan's round 8): the plan had a backup protected "wherever it lies"; the command now protects it at its recorded place and stops when it is not there.
