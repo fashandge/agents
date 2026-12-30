@@ -30,7 +30,7 @@ class World:
         self.pid_checks = []  # the agent's PID at each check, if it changes
         monkeypatch.setattr(wait_worker, "agent_pid", lambda machine, pane: self.next(self.pid_checks) if self.pid_checks else self.pids.get(pane, 1))
         self.start_checks = []  # the start time of the agent's process at each check, if it changes
-        monkeypatch.setattr(wait_worker, "process_start", lambda machine, pid: self.next(self.start_checks) if self.start_checks else f"start of {pid}")
+        monkeypatch.setattr(wait_worker, "process_start", self.process_start)
         monkeypatch.setattr(wait_worker, "pane_exists", lambda machine, pane: pane in self.panes)
         monkeypatch.setattr(wait_worker, "waits_for", lambda agent, machine: self.next(self.jobs))
         monkeypatch.setattr(wait_worker, "read_screen", lambda machine, pane, source="visible": self.screen)
@@ -38,6 +38,12 @@ class World:
     @staticmethod
     def next(values):
         return values.pop(0) if len(values) > 1 else values[0]
+
+    def process_start(self, machine, pid):
+        started = self.next(self.start_checks) if self.start_checks else f"start of {pid}"
+        if isinstance(started, Exception):
+            raise started
+        return started
 
     def list_agents(self, machine):
         current = self.next(self.checks)
@@ -183,6 +189,21 @@ def test_a_pid_that_another_process_has_by_now_is_not_the_same_process(world):
     world.checks = [[agent(status="working", **SESSION)], [agent(status="idle", **SESSION)]]
     world.start_checks = ["Wed Dec 30 11:00:00 2026", "Wed Dec 30 12:00:00 2026"]  # the PID stays 1
     assert world.wait()["reason"] == "restarted"
+
+
+def test_a_look_at_the_process_that_fails_is_no_restart(world):
+    world.checks = [[agent(status="working", **SESSION)], [agent(status="idle", **SESSION)]]
+    failed = handoff_launcher.AdapterError("ps did not say when process 1 started")
+    world.start_checks = ["start", failed, failed, "start"]
+    result = world.wait()
+    assert result["reason"] == "stopped"  # the two failed looks were waited out, and nothing was concluded from them
+
+
+def test_a_new_process_with_the_session_in_two_panes_is_not_restarted(world):
+    world.checks = [[agent(status="working", **SESSION)], [agent(status="idle", **SESSION), agent("w1:p9", **SESSION)]]
+    world.pid_checks = [10, 20]
+    result = world.wait()
+    assert result["reason"] == "gone" and "is in several panes: w1:p1, w1:p9" in result["saw"]
 
 
 def test_another_session_in_the_same_process_is_not_a_normal_stop(world):

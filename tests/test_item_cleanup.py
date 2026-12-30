@@ -357,16 +357,38 @@ def test_a_named_idle_agent_is_passed_over_but_its_job_and_its_unnamed_helper_ar
     reason = kept(result)[str(worktree)]
     assert worktree.exists() and f"PID {agent.pid} " not in reason
     assert f"PID {helper} " in reason and f"PID {job} " in reason
-    could = result["helpers_you_could_name"]
-    assert [one["pid"] for one in could] == [helper] and could[0]["helper"].startswith(f"{helper}@20")
+    # Both are offered: a helper may have a process group of its own, as the watchdog of an MCP server has. Which of
+    # them is a helper is the caller's to say, one by one, from the command.
+    could = {one["pid"]: one["helper"] for one in result["helpers_you_could_name"]}
+    assert set(could) == {helper, job} and could[helper].startswith(f"{helper}@20")
 
-    named = clean("prices", "--idle-session", SESSION, "--helper", could[0]["helper"])
+    named = clean("prices", "--idle-session", SESSION, "--helper", could[helper])
     reason = kept(named)[str(worktree)]
-    assert f"PID {job} " in reason and f"PID {helper} " not in reason and worktree.exists()  # the job alone keeps it
+    assert f"PID {job} " in reason and f"PID {helper} " not in reason and worktree.exists()  # the job, not named, keeps it
 
     os.kill(job, signal.SIGKILL)
     time.sleep(0.3)
-    gone = clean("prices", "--idle-session", SESSION, "--helper", could[0]["helper"])
+    gone = clean("prices", "--idle-session", SESSION, "--helper", could[helper])
+    assert str(worktree) in deleted(gone) and not worktree.exists()
+
+
+def test_a_helper_in_a_process_group_of_its_own_can_be_named_and_a_strangers_process_cannot(mac):
+    """An MCP server's watchdog has a group of its own; it still descends from the agent, and a stranger does not."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    agent, helper, watchdog = agent_in(mac, worktree)
+    stranger = mac.process("import time; print('ready', flush=True); time.sleep(60)", cwd=worktree, start_new_session=True)
+    stranger.stdout.readline()
+    seen = clean("prices", "--idle-session", SESSION, "--dry-run")
+    could = {one["pid"]: one["helper"] for one in seen["helpers_you_could_name"]}
+    assert set(could) == {helper, watchdog}  # the stranger is not offered
+    word = f"{stranger.pid}@{host_part.processes()[stranger.pid]['started']}"
+    result = clean("prices", "--idle-session", SESSION, "--helper", could[helper], "--helper", could[watchdog], "--helper", word)
+    assert worktree.exists() and f"PID {stranger.pid} " in kept(result)[str(worktree)]
+    assert any("was not started by a named idle session's agent" in note for note in result["notes"])
+    stranger.kill()
+    stranger.wait()
+    time.sleep(0.3)
+    gone = clean("prices", "--idle-session", SESSION, "--helper", could[helper], "--helper", could[watchdog])
     assert str(worktree) in deleted(gone) and not worktree.exists()
 
 
@@ -378,7 +400,7 @@ def test_a_helper_is_the_process_with_that_pid_and_that_start_and_nothing_else(m
     for word, why in (
         (f"{helper}@2020-01-01T00:00:00", "no process with that PID and that start is there now"),
         (f"{helper}", "is not <PID>@<start>"),
-        (f"{os.getpid()}@{host_part.processes()[os.getpid()]['started']}", "is not in the process group of a named idle session"),
+        (f"{os.getpid()}@{host_part.processes()[os.getpid()]['started']}", "was not started by a named idle session's agent"),
     ):
         result = clean("prices", "--idle-session", SESSION, "--helper", word)
         assert worktree.exists() and any(why in note for note in result["notes"]), result["notes"]
@@ -691,6 +713,92 @@ def test_records_made_at_the_same_time_all_stay(mac):
     assert [entry["path"] for entry in listed["kept"]] == [str(scratch / "prompt.txt")]
 
 
+def test_a_recorded_folder_with_files_that_git_tracks_is_the_repositorys_work(mac):
+    """Inside a work tree a folder is disposable only if git ignores all of it."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    tracked = worktree / "fixtures"
+    tracked.mkdir()
+    commit(worktree, "fixtures/rows.txt")
+    git(mac.repo, "merge", "--quiet", "--ff-only", "roadmap/prices")
+    (tracked / "rows.txt").write_text("changed and not committed\n")
+    loose = worktree / "notes"
+    loose.mkdir()
+    (loose / "todo.txt").write_text("git neither tracks nor ignores this\n")
+    ignored = worktree / "cache.db"
+    ignored.mkdir()
+    (ignored / "rows").write_text("x")
+    for path in (tracked, loose, ignored):
+        assert record("prices", path, "trial-data")["changed"]
+    result = clean("prices", "--discard-ignored")
+    assert (tracked / "rows.txt").read_text() == "changed and not committed\n" and (loose / "todo.txt").exists()
+    assert "1 file(s) in it that git tracks" in kept(result)[str(tracked)]
+    assert "git neither tracks nor ignores" in kept(result)[str(loose)]
+    # The worktree itself stays for its uncommitted work, and then nothing inside it goes, also not what git ignores.
+    assert worktree.exists() and (ignored / "rows").exists()
+    assert f"it lies inside {worktree}, which is protected" in kept(result)[str(ignored)]
+
+
+def test_a_recorded_folder_that_git_ignores_goes_before_its_clean_worktree(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    ignored = worktree / "cache.db"
+    ignored.mkdir()
+    (ignored / "rows").write_text("x")
+    assert record("prices", ignored, "trial-data")["changed"]
+    result = clean()
+    assert deleted(result).index(str(ignored)) < deleted(result).index(str(worktree)) and not worktree.exists()
+
+
+def test_a_folder_that_is_swapped_while_it_is_looked_at_stays(mac, monkeypatch):
+    folder, worktree, scratch, trial, backup = mac.item()
+    walk = host_part.repositories_in
+    swapped = []
+
+    def swap_then_walk(top, refs):
+        found = walk(top, refs)
+        if top == str(trial) and not swapped:
+            trial.rename(mac.live / "moved-away")
+            trial.mkdir()
+            (trial / "live.db").write_text("somebody put live data here\n")
+            swapped.append(top)
+        return found
+
+    monkeypatch.setattr(host_part, "repositories_in", swap_then_walk)
+    result = clean()
+    assert swapped and (trial / "live.db").exists()
+    assert kept(result)[str(trial)] == "it is another object than the one recorded"
+
+
+def test_a_clone_with_work_inside_a_cache_folder_keeps_the_worktree_without_any_option(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    hidden = worktree / "__pycache__" / "clone"
+    hidden.mkdir(parents=True)
+    git(hidden, "init", "--quiet", "--initial-branch", "main")
+    commit(hidden, "work.txt")
+    result = clean()
+    assert (hidden / "work.txt").exists() and "a repository with work of its own" in kept(result)[str(worktree)]
+
+
+def test_a_recorded_folder_around_a_worktree_does_not_excuse_its_ignored_files(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    (worktree / "result.db").write_text("ignored by git\n")
+    assert record("prices", folder, "scratch")["changed"]  # the whole item folder, around the worktree
+    result = clean()
+    assert (worktree / "result.db").exists() and "files that git ignores, which --discard-ignored would delete: result.db" in kept(result)[str(worktree)]
+
+
+def test_a_backup_that_was_renamed_only_in_its_case_stays(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    inner = scratch / "Before.db"
+    inner.write_text("a backup\n")
+    record("prices", inner, "backup")
+    inner.rename(scratch / "before.db")
+    if not inner.exists():
+        pytest.skip("this file system tells the two spellings apart")
+    result = clean()
+    assert (scratch / "before.db").read_text() == "a backup\n" and not (scratch / "prompt.txt").exists()
+    assert kept(result)[str(scratch / "before.db")] == "a backup: the user's to delete"
+
+
 # ---- the command
 
 
@@ -772,6 +880,53 @@ def test_a_backup_or_a_kept_file_inside_a_checkout_keeps_it(hosted):
     assert call("keep", "prices", checkout / "result.db", "--because", "F5", "--remote-host", "oci-box")["changed"]
     result = clean("prices", "--remote-host", "oci-box", "--discard-ignored")
     assert (checkout / "result.db").exists() and "it contains" in kept(result)[str(checkout)] and "kept: F5" in kept(result)[str(checkout)]
+
+
+def test_the_checkouts_removal_holds_the_items_lock_from_its_last_look_to_the_deletion(hosted, box, monkeypatch):
+    """A keep or a record waits for the removal, and the removal for them: none can come between the look and the deletion."""
+    import fcntl
+    import threading
+
+    repo, folder, checkout, scratch, trial, backup = hosted
+    script = remote_worktree._host_script
+    waited = []
+
+    def hold_the_lock_first(host, action, *arguments, **options):
+        if action != "delete":
+            return script(host, action, *arguments, **options)
+        with open(box / ".local/state/agents/item_cleanup/prices.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            threading.Timer(1.5, lambda: fcntl.flock(lock, fcntl.LOCK_UN)).start()
+            started = time.monotonic()
+            result = script(host, action, *arguments, **options)
+            waited.append((time.monotonic() - started, checkout.exists()))
+            return result
+
+    monkeypatch.setattr(remote_worktree, "_host_script", hold_the_lock_first)
+    result = clean("prices", "--remote-host", "oci-box")
+    assert waited and waited[0][0] >= 1.4 and str(checkout) in deleted(result)
+
+
+def test_a_folder_with_tracked_files_inside_a_checkout_is_not_deleted_before_the_checkout_is_judged(hosted):
+    repo, folder, checkout, scratch, trial, backup = hosted
+    inner = checkout / "fixtures"
+    inner.mkdir()
+    (inner / "rows.txt").write_text("x")
+    git(checkout, "add", "fixtures/rows.txt")
+    assert record("prices", inner, "trial-data", "--remote-host", "oci-box")["changed"]
+    result = clean("prices", "--remote-host", "oci-box")
+    assert (inner / "rows.txt").exists() and "file(s) in it that git tracks" in kept(result)[str(inner)]
+    assert checkout.exists()
+
+
+def test_a_clone_with_work_inside_a_checkouts_cache_folder_keeps_it(hosted):
+    repo, folder, checkout, scratch, trial, backup = hosted
+    hidden = checkout / "__pycache__" / "clone"
+    hidden.mkdir(parents=True)
+    git(hidden, "init", "--quiet", "--initial-branch", "main")
+    commit(hidden, "work.txt")
+    result = clean("prices", "--remote-host", "oci-box")
+    assert (hidden / "work.txt").exists() and "a repository with work of its own" in kept(result)[str(checkout)]
 
 
 def second_checkout(hosted, box, tmp_path):

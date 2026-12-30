@@ -4,7 +4,7 @@
 
 NEEDS: nothing
 
-**State (2026-12-30 12:37):** built and committed on `reboot-recovery` in both worktrees; round 1 of Astra's reviews of the commits was REVISE for the code (5 blockers, 4 majors) and for the skill (2 blockers, 4 majors); all fifteen are fixed and committed, and round 2 runs. 952 tests pass in `agents`. Not yet done: the rehearsals (R1 to R4), "Going live", the merge. Nothing is installed, and nothing live is changed.
+**State (2026-12-30 12:58):** built on `reboot-recovery` in both worktrees. Astra's review of the commits is in round 3 of 8: round 1 and round 2 were REVISE for the code (9, then 7 findings) and for the skill (6, then 3), all fixed and committed. 964 tests pass in `agents`. A first trial of rehearsal R1 went through: the run went on after the simulated restart, with each step once ("R1, trial" below). Not yet done: the rehearsals on the final commits (R1 to R4), "Going live", the merge. Nothing is installed, and nothing live is changed.
 
 - **Reviewers (orchestrator's decision, 2026-12-30):** Astra alone, for the plan and the commits; Neon has no quota until 2027-01-02 23:40 UTC and joins only if rounds are left then. Where Q47 and section 22 say "reviewers", Astra's approval counts. The tests of the cleanup show it refusing each thing that it must not delete.
 - **The two questions, in short:** "The answer" below.
@@ -16,6 +16,7 @@ NEEDS: nothing
 - **On the box at 11:28:** woken by me with `box up` for a read-only look; no agents, no worktrees, night check `free`. Nothing made there.
 - **What was built:** `roadmap_run.sh` (who holds a run; the wake-up), `item_cleanup.sh` (record and clean up what an item made, here or on a host), the wait's reason `restarted`, the status view's form `- 8 (one-table): …` in `edit_roadmap_lines.sh`, a launchd job as a template (`scripts/launchd/`, `docs/roadmap-run-wake.md`), and the skill's text: "After a restart", the cleanup in "Worktrees", item names, the `rm` rule. "Built" below has the details and where it differs from the plan.
 - **The automatic permission check stopped one command of mine** (12:05): a first try of the cleanup on throwaway folders under `~/worktrees`. I did not repeat it; the tests run in pytest's temporary folders with a home of their own. The rehearsal R2 needs such a run on real throwaway folders: if the check stops it again, that is a `NEEDS (n)`.
+- **Findings for other items** (from the trial of R1): (1) `spawn_worker.sh` does not rescue Claude Code's dialog "Trust this repository?", which a worktree of a repository that is not yet trusted raises: both rehearsal workers stood there `blocked` until the orchestrator answered. Unattended, a run stalls there. Not part of this item. (2) A worker writes its last status after its push, so its log is left uncommitted and keeps its worktree from being removed until the worker lands it once more.
 - **Leftovers:** (1) not covered by the cleanup, as the plan says: a session's own scratch folder under `/tmp`, and the small files of `spawn_worker` and `wait_worker` in `~/.local/state/agents` (5.6 MB). (2) Plain and on-call runs have no recovery after a restart: only roadmap mode has a session that owns the workers.
 
 ## The answer
@@ -147,3 +148,39 @@ Commit `cead4f4` in `skills`, a second pane `w40:p31` (`22.astra-skill`, session
 4. [major] `restarted` on the box was sent through the look at the box's start time, which a restart of herdr alone does not change. **FIXED.** `restarted` settles it by itself.
 5. [major] A report that the orchestrator had not read before the restart could be lost. **FIXED.** A new step: read every open item's status before any message.
 6. [major] A replacement worker is not told that it takes over cut-off work. **FIXED.** Its first prompt says so, on the Mac and on the box.
+
+## Code, round 2 — gpt-6.3-astra (high), 2026-12-30 12:39
+
+Commit `f6b524c`. **VERDICT: REVISE**, five blockers and two majors. All fixed, each with a test.
+
+1. [blocker] A checkout or worktree that stays can still lose a recorded folder inside it that holds tracked files. **FIXED.** A recorded folder inside a work tree is deleted only if git ignores all of it there; and nothing inside a path that stays is deleted.
+2. [blocker] A folder swapped during the look is judged as before. **FIXED.** The recorded object is checked again when the path is judged, and once more right before the deletion.
+3. [blocker] A clone inside an ignored cache folder; a recorded folder around a worktree excused its ignored files. **FIXED.** What git ignores is always searched for repositories, caches too; only what is recorded inside the worktree is excused.
+4. [blocker] A backup renamed only in its case is deleted with the folder around it. **FIXED.** Every look spells each path as the file system does now.
+5. [blocker] The checkout's deletion ran outside the item's lock. **FIXED.** The host's script holds the lock from its last look to the deletion.
+6. [major] A failed look at a process reads as a restart. **FIXED.** It raises, and the wait looks again.
+7. [major] A new process with the session in two panes reads as restarted. **FIXED.** `gone`, with what it saw.
+
+## Skill, round 2 — gpt-6.3-astra (high), 2026-12-30 12:39
+
+Commit `b96c2f5`. **VERDICT: REVISE**, three majors. All taken.
+
+1. [major] A second claim loses what the first one said of herdr's server. **FIXED.** The take-over's claim is step 1; one claim, and its answer goes into the roadmap at once.
+2. [major] Ordinary instructions could reach a worker before the restart message. **FIXED.** Statuses are read and taken into the roadmap first; nothing is sent or started before the restart message.
+3. [major] A replacement after `gone` was not told of cut-off work. **FIXED.** "Owning the items", step 3, says it for every replacement.
+
+## R1, trial (2026-12-30 12:39 to 12:52)
+
+A first run of rehearsal R1, on the commits of round 1, to find what the text and the commands get wrong before the run that counts. herdr session `reboot-rehearsal` (its own socket, its own config with non-login shells, its own state folder, `PYTHONPATH` on this worktree); a roadmap with two items of three ledger steps each; orchestrator Claude Opus high, workers Opus medium.
+
+- 12:39:14 the orchestrator starts, claims the run at 12:39:35, spawns both workers.
+- 12:41:23 **the cut**: `herdr session stop reboot-rehearsal`, at the moment when worker 1 was in step 1 before its line and worker 2 in step 1 after its line (`item 2 step 1 at 12:41:22`). All step processes were gone. The sessions' folders under `/private/tmp/claude-501/` were deleted.
+- 12:45:30 the session is started again; the three sessions are back, idle, with their session IDs and pane IDs.
+- 12:45:54 `roadmap_run.sh wake`, in launchd's bare environment (`env -i`, zsh), types the line into the orchestrator's pane. The five calls after it, two minutes apart: "the holder is alive" three times, then no record. The transcript has the line once.
+- The orchestrator claimed, read the statuses, sent both workers the restart message and started its waits again. Worker 2 found its line in the ledger and went on with step 2; worker 1 did step 1.
+- 12:52 both items are on `origin/main`, the run is released. **The ledger has each of the six steps once.** Nothing was typed by me after the start.
+
+What it showed, and what I did about it:
+
+- **The cleanup kept both worktrees.** An idle Claude worker has six helper processes of its MCP servers in its own process group and a seventh, a watchdog, in a group of its own, all with the worktree as their working folder; the command offered only the six. **Fixed:** it now offers every process that descends from a named idle session's agent, and each is still named one by one.
+- The two findings for other items in the status above.

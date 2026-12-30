@@ -415,13 +415,15 @@ class Users:
             return
         # Passed over, if they only have their working folder in a path: a named idle agent and its pane's shell ...
         self.passed = set()
-        groups = set()
+        self.agents = set()
         for pid in agents.values():
             process = self.processes.get(pid)
             if process is not None:
                 self.passed |= {pid, process["parent"]}
-                groups.add(process["group"])
-        # ... and a process that the caller named as a helper, if it is that process and in such an agent's group.
+                self.agents.add(pid)
+        # ... and a process that the caller named as a helper, if it is that process and such an agent started it,
+        # itself or through its children.  A session's helpers are not all in its process group: the watchdog of an
+        # MCP server makes a group of its own.
         for word in helpers:
             match = HELPER.fullmatch(word)
             process = self.processes.get(int(match[1])) if match else None
@@ -429,11 +431,20 @@ class Users:
                 self.notes.append("--helper " + word + " is not <PID>@<start> as the dry run prints it: not passed over")
             elif process is None or process["started"] != match[2]:
                 self.notes.append("--helper " + word + ": no process with that PID and that start is there now: not passed over")
-            elif process["group"] not in groups:
-                self.notes.append("--helper " + word + " is not in the process group of a named idle session: not passed over")
+            elif not self.started_by_a_named_agent(int(match[1])):
+                self.notes.append("--helper " + word + " was not started by a named idle session's agent: not passed over")
             else:
                 self.passed.add(int(match[1]))
-        self.groups = groups
+
+    def started_by_a_named_agent(self, pid):
+        """Say whether a process descends from the agent of a named idle session."""
+        seen = set()
+        while pid in self.processes and pid not in seen:
+            seen.add(pid)
+            pid = self.processes[pid]["parent"]
+            if pid in self.agents:
+                return True
+        return False
 
     def of(self, path):
         """Return the processes that use a path, and those of a named agent's group that the caller could name as helpers."""
@@ -450,7 +461,7 @@ class Users:
             elif files["cwd"] and under(files["cwd"], path) and pid not in self.passed:
                 one = {"pid": pid, "command": process["command"][:160], "uses": "has its working folder in " + files["cwd"]}
                 users.append(one)
-                if process["group"] in self.groups:
+                if self.started_by_a_named_agent(pid):
                     candidates.append({**one, "helper": str(pid) + "@" + process["started"]})
         return users, candidates
 
@@ -593,16 +604,42 @@ def worktree_faults(entry, main_branch, discard_ignored, recorded, refs):
     # What the item recorded inside the worktree, such as a trial copy, is judged by its own record.
     ignored = [
         name for name in ignored_in(path)
-        if not any(other != path and under(os.path.join(path, name), other) for other in recorded)
+        if not any(other != path and under(other, path) and under(os.path.join(path, name), other) for other in recorded)
     ]
     if ignored and not discard_ignored:
         faults.append(
             "files that git ignores, which --discard-ignored would delete: "
             + ", ".join(name + " (" + str(size(os.path.join(path, name))) + " bytes)" for name in ignored[:8])
         )
-    if discard_ignored:
-        for inside, reason in sorted(ignored_repositories(path, refs).items()):
-            faults.append(inside + " among the ignored files is " + reason)
+    # git removes a worktree with everything that it ignores there, caches too: a repository among it must hold nothing.
+    for inside, reason in sorted(ignored_repositories(path, refs).items()):
+        faults.append(inside + " among the ignored files is " + reason)
+    return faults
+
+
+def work_of_a_repository(path):
+    """Say why a recorded folder is part of the work of the repository around it; an empty list if git ignores all of it.
+
+    A scratch folder or trial copy may lie inside a work tree, as a copy of data does in a project's data folder.
+    It is disposable there only if git ignores it: a file in it that git tracks, or does not ignore, is that
+    repository's work, and deleting it would lose a change that nobody committed.
+    """
+    where = path if os.path.isdir(path) and not os.path.islink(path) else os.path.dirname(path)
+    done = run(["git", "-C", where, "rev-parse", "--show-toplevel"])
+    if done.returncode == 128:
+        return []  # no work tree around it
+    if done.returncode:
+        raise Unknown("git rev-parse failed in " + where + ": " + done.stderr.strip())
+    top = canonical(done.stdout.strip())
+    if top == path:
+        return []
+    faults = []
+    tracked = [name for name in git(top, "ls-files", "-z", "--", path).split("\0") if name]
+    if tracked:
+        faults.append(str(len(tracked)) + " file(s) in it that git tracks in " + top + ": " + ", ".join(tracked[:3]))
+    loose = [e for e in git(top, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames", "--", path).split("\0") if e]
+    if loose:
+        faults.append(str(len(loose)) + " file(s) in it that git neither tracks nor ignores in " + top + ": " + ", ".join(e[3:] for e in loose[:3]))
     return faults
 
 
@@ -615,20 +652,25 @@ def look(item, idle_sessions=(), helpers=(), discard_ignored=False, main_branch=
     around it.  ``only`` returns the judgment of one path, for the second look right before its deletion; it is
     made from the same whole picture.
     """
+    def spelled(path):
+        """The path as the file system spells it now: a file renamed only in its case is still the recorded one."""
+        return canonical(path) if os.path.lexists(path) and os.path.realpath(path) == path else path
+
     mine = read_record(item)
     others = other_records(item)
-    recorded = {entry["path"]: entry for entry in mine["paths"]}
+    recorded = {spelled(entry["path"]): entry for entry in mine["paths"]}
     refs = main_refs(mine["paths"], main_branch)
     users = Users(idle_sessions, helpers, herdr)
     protected = {}  # path -> reason; nothing at or below such a path is deleted
     for entry in mine["kept"]:
-        protected[entry["path"]] = "kept: " + entry["because"]
+        protected[spelled(entry["path"])] = "kept: " + entry["because"]
     for other in others:
         for entry in other["paths"]:
-            if os.path.lexists(entry["path"]) and any(under(entry["path"], path) or under(path, entry["path"]) for path in recorded):
-                protected.setdefault(entry["path"], "item " + other["item"] + " has recorded it")
+            theirs = spelled(entry["path"])
+            if os.path.lexists(theirs) and any(under(theirs, path) or under(path, theirs) for path in recorded):
+                protected.setdefault(theirs, "item " + other["item"] + " has recorded it")
         for entry in other["kept"]:
-            protected.setdefault(entry["path"], "kept by item " + other["item"] + ": " + entry["because"])
+            protected.setdefault(spelled(entry["path"]), "kept by item " + other["item"] + ": " + entry["because"])
     for path, entry in recorded.items():
         state = state_of(entry)
         if entry["kind"] == "backup":
@@ -651,11 +693,13 @@ def look(item, idle_sessions=(), helpers=(), discard_ignored=False, main_branch=
             ) + (" and " + str(len(using) - 4) + " more" if len(using) > 4 else ""))
         try:
             if kind == "worktree":
-                reasons += worktree_faults(entry, main_branch, discard_ignored, list(recorded), refs)
-            elif kind == "checkout" and discard_ignored:
+                reasons += worktree_faults({**entry, "path": path}, main_branch, discard_ignored, list(recorded), refs)
+            elif kind == "checkout":
+                # Its removal deletes what git ignores in it, caches always: a repository among that must hold nothing.
                 found = ignored_repositories(path, refs)
-            elif kind in EMPTIED and os.path.isdir(path) and not os.path.islink(path):
-                found = repositories_in(path, refs)
+            elif kind in EMPTIED:
+                reasons += work_of_a_repository(path)
+                found = repositories_in(path, refs) if os.path.isdir(path) and not os.path.islink(path) else {}
             else:
                 found = {}
             if kind != "worktree":
@@ -674,11 +718,15 @@ def look(item, idle_sessions=(), helpers=(), discard_ignored=False, main_branch=
             continue
         kind = entry["kind"]
         one = {"path": path, "kind": kind}
-        if state_of(entry) == "gone":
+        state = state_of(entry)  # once more: the looks above took time, and somebody may have put another thing there
+        if state == "gone":
             judged.append({**one, "action": "gone", "reason": "it is not there any more"})
             continue
         if only is None:
             one["bytes"] = size(path)
+        if state != "there":
+            judged.append({**one, "action": "keep", "reason": "it is " + state})
+            continue
         more = {"repo": entry.get("repo"), "branch": entry.get("branch")} if kind in ("worktree", "checkout") else {}
         around = [top for top in protected if top != path and under(path, top)]
         inside = {top: why for top, why in protected.items() if top != path and under(top, path) and os.path.lexists(top)}
@@ -720,6 +768,14 @@ def guard_faults(guard):
     if len(paths) != 1 or paths[0]["action"] != "remove checkout":
         return [paths[0].get("reason", "it is not recorded as this item's checkout any more") if paths else "it is not recorded for this item any more"]
     return []
+
+
+def still_recorded_object(item, path):
+    """Say whether a path is, at this moment, the object that the item recorded under it."""
+    for entry in read_record(item)["paths"]:
+        if os.path.lexists(entry["path"]) and os.path.realpath(entry["path"]) == entry["path"] and canonical(entry["path"]) == path:
+            return state_of(entry) == "there"
+    return False
 
 
 def delete_whole(path):
@@ -781,6 +837,9 @@ def _clean(item, idle_sessions, helpers, discard_ignored, main_branch, dry_run, 
         second = again[0] if again else {"action": "keep", "reason": "it is not recorded any more"}
         if second["action"] != action or [a["path"] for a in second.get("around", [])] != [a["path"] for a in one.get("around", [])]:
             kept.append({"path": path, "kind": one["kind"], "bytes": one["bytes"], "reason": "it changed between the look and the deletion: " + str(second.get("reason") or second["action"]) + "; run the command again"})
+            continue
+        if not still_recorded_object(item, path):  # nothing stands between this and the deletion
+            kept.append({"path": path, "kind": one["kind"], "bytes": one["bytes"], "reason": "it is not the recorded object any more; run the command again"})
             continue
         try:
             if action == "delete":

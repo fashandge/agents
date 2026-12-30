@@ -112,12 +112,16 @@ if action == "delete":
         sys.exit(0)
     if len(sys.argv) > 5:
         # The cleanup's own last look, in the run that deletes: the same object, nothing protected in it, nobody using it.
+        # The item's lock is held from that look until the folder is gone, so that no record or keep can come between.
         guard = json.loads(sys.argv[5])
-        faults = guard_faults(guard) if guard.get("path") == path else ["the cleanup judged " + str(guard.get("path")) + ", not " + path]
-        if faults:
-            print(json.dumps({"deleted": False, "guard": faults}))
-            sys.exit(0)
-    shutil.rmtree(path)
+        with checks["locked"](guard["item"]):
+            faults = guard_faults(guard) if guard.get("path") == path else ["the cleanup judged " + str(guard.get("path")) + ", not " + path]
+            if faults:
+                print(json.dumps({"deleted": False, "guard": faults}))
+                sys.exit(0)
+            shutil.rmtree(path)
+    else:
+        shutil.rmtree(path)
     left = sorted(os.listdir(folder))
     if not left:
         os.rmdir(folder)

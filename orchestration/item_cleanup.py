@@ -158,7 +158,7 @@ def as_text(action: str, result: dict[str, Any]) -> str:
         lines.append(f"not recorded, and so not touched: {left['path']}  {human(left['bytes'])}")
     for could in result.get("helpers_you_could_name", []):
         lines.append(
-            f"a process of a named session's own group sits there; if it is that session's helper, name it: "
+            f"a process that a named session's agent started sits there; if it is that session's helper and no job, name it: "
             f"--helper {could['helper']}  ({could['command']})"
         )
     lines += [f"note: {note}" for note in result.get("notes", [])]
@@ -235,7 +235,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     cleaned.add_argument(
         "--helper", action="append", default=[], metavar="PID@START",
-        help="a helper process of such a session (an MCP server), as --dry-run prints it; any other process keeps its folder. Repeatable",
+        help=(
+            "a helper process that such a session's agent started (an MCP server, its watchdog), as --dry-run prints it; "
+            "never a command that the worker runs for a task. Any other process keeps its folder. Repeatable"
+        ),
     )
     cleaned.add_argument("--dry-run", action="store_true", help="delete nothing; print what a call would delete and keep")
     cleaned.add_argument("--discard-ignored", action="store_true", help="a worktree or checkout may go with the files that git ignores in it")

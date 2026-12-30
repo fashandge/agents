@@ -405,9 +405,16 @@ def agent_pid(machine: Machine, pane_id: str) -> int:
 
 
 def process_start(machine: Machine, pid: int) -> str:
-    """Return the start time of a process on that machine as ``ps`` prints it; with the PID it names one process."""
+    """Return the start time of a process on that machine as ``ps`` prints it; with the PID it names one process.
+
+    A look that fails says nothing: it raises, and the wait looks again, where an empty answer would read as another
+    process and so as a restart.
+    """
     result = machine.run(["ps", "-o", "lstart=", "-p", str(pid)], check=False)
-    return " ".join(result.stdout.split())
+    started = " ".join(result.stdout.split())
+    if result.returncode != 0 or not started:
+        raise handoff_launcher.AdapterError(f"ps did not say when process {pid} started: {result.stderr.strip() or 'no such process'}")
+    return started
 
 
 def pane_exists(machine: Machine, pane_id: str) -> bool:
@@ -869,7 +876,11 @@ def wait(
             known["process"] = process
         elif process != known["process"]:
             worker = found
-            if known["session"] and (found.get("agent"), _session(found), found.get("cwd")) == (known["agent"], known["session"], known["cwd"]):
+            same = known["session"] and (found.get("agent"), _session(found), found.get("cwd")) == (known["agent"], known["session"], known["cwd"])
+            copies = [a["pane_id"] for a in agents if known["session"] and _session(a) == known["session"]]
+            if same and len(copies) > 1:
+                return {**outcome("gone"), "saw": f"the pane has another process now, and the worker's session {known['session']} is in several panes: {', '.join(copies)}"}
+            if same:
                 return outcome("restarted")
             return {
                 **outcome("gone"),
