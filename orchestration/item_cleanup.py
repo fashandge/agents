@@ -126,9 +126,11 @@ def as_text(action: str, result: dict[str, Any]) -> str:
             line += f"\nalso on record: {result['also_on_record']}"
         return line + (f"\nmisplaced: {result['misplaced']}" if result.get("misplaced") else "")
     if action == "keep":
-        return f"{'kept no longer' if result.get('no_longer') else 'kept'}{where}: {result['kept']}" + (f" ({result['because']})" if result.get("because") else "")
+        stays = "".join(f"\nstill kept: {why}" for why in result.get("stays", []))
+        return f"{'kept no longer' if result.get('no_longer') else 'kept'}{where}: {result['kept']}" + (f" ({result['because']})" if result.get("because") else "") + stays + (f"\nalso kept: {result['also_kept']}" if result.get("also_kept") else "")
     if action == "forget":
-        return f"forgotten{where}: {result['forgotten']}"
+        stays = "".join(f"\nstill on record: {why}" for why in result.get("stays", []))
+        return f"forgotten{where}: {result['forgotten']} ({', '.join(result['kinds'])})" + stays
     if action == "list":
         lines = []
         for item in result["items"]:
@@ -138,7 +140,7 @@ def as_text(action: str, result: dict[str, Any]) -> str:
                 + (f"  on {path['branch']}" if path.get("branch") else "")
                 for path in item["paths"]
             ]
-            lines += [f"  kept       {kept['path']}  ({kept['because']})" for kept in item["kept"]]
+            lines += [f"  kept       {kept['path']}  {kept['state']}  ({kept['because']})" for kept in item["kept"]]
         return "\n".join(lines) or f"nothing is recorded{where}"
     dry = result["dry_run"]
     lines = [f"{'dry run, nothing is deleted' if dry else 'cleaned'}: item {result['item']}{where}"]
@@ -185,8 +187,13 @@ def build_parser() -> argparse.ArgumentParser:
             + "\n\nclean deletes only what a record names, and keeps what is protected: a backup; a path marked with keep; a\n"
             "path that is another object than the one recorded; a path of another item; a path that a process uses; a\n"
             "worktree with work that is not committed or not merged; a repository inside a deleted folder that holds\n"
-            "work of its own. A folder that contains something protected is emptied around it. What is kept is listed\n"
-            "with its size and the reason. Run it with --dry-run first and read what it says.\n"
+            "work of its own; a repository that has or had submodules. A folder that contains something protected is\n"
+            "emptied around it. What is kept is listed with its size and the reason. Run it with --dry-run first and\n"
+            "read what it says.\n"
+            "\nclean deletes nothing at all while a backup or a kept path on record, of any item on the machine, is not at\n"
+            "its recorded place as the recorded object: it does not search for one that was moved. It names each; settle\n"
+            "it by record or keep on the thing where it lies now, or, once the user has said that it is gone, by forget\n"
+            "or keep --no-longer.\n"
             "\nexit status: 0 with a result, also when paths were kept; 2 for a refusal or a wrong argument, with the\n"
             "reason on standard error; 6 if a look failed (then nothing more was deleted).\n"
             "\nexamples:\n"
@@ -220,7 +227,12 @@ def build_parser() -> argparse.ArgumentParser:
     record.add_argument("--note", help="a word for a later reader, such as what it is a copy of")
     keep = action(
         "keep",
-        "Mark a path inside something recorded as still needed; clean leaves it and says why.\nfields: kept, because, changed",
+        "Mark a path inside something recorded as still needed; clean leaves it and says why. The mark names the\n"
+        "object that stands there. While a kept path is not at its place as that object, nothing is deleted on the\n"
+        "machine: keep it again where it lies now, or take the mark back with --no-longer once it is not needed.\n"
+        "--no-longer follows the same rule as forget where a path has several marks.\n"
+        "fields: kept, because, changed; also_kept if an earlier mark at the path names another object; stays for\n"
+        "marks that --no-longer left, each with its reason",
     )
     keep.add_argument("path")
     needed = keep.add_mutually_exclusive_group(required=True)
@@ -228,10 +240,15 @@ def build_parser() -> argparse.ArgumentParser:
     needed.add_argument("--no-longer", action="store_true", help="take the mark back")
     forgotten = action(
         "forget",
-        "Take every record of a path out. For a backup that the user has deleted or no longer wants protected: a\n"
-        "backup's record never goes by itself, also not when its path is empty, because the backup may have been moved\n"
-        "and the record protects it wherever it lies on the same disk. And for a path where another thing stands now\n"
-        "than what was recorded: record it again afterwards if it is the item's.\nfields: forgotten, kinds, changed",
+        "Take a record of a path out. For a backup that the user has deleted or no longer wants protected: a\n"
+        "backup's record never goes by itself, and while a backup is not at its recorded place, nothing is deleted on\n"
+        "the machine. And for a path where another thing stands now than what was recorded: record it again\n"
+        "afterwards if it is the item's. One record names one object, and a path that was used again has several:\n"
+        "first go the records whose object is neither at the path nor in any recorded folder; the record of an\n"
+        "object that lies in a recorded folder never goes (record it there: the record follows it); the record of\n"
+        "the object that stands at the path goes only when the call took out no other, so call it once more for that.\n"
+        "Before the call, the user has said that the thing is gone: a backup that was saved anew and then moved is\n"
+        "known to no record.\nfields: forgotten, kinds, changed; stays for records that the call left, each with its reason",
     )
     forgotten.add_argument("path", help="the path as list shows it")
     listed = action("list", "Print what is recorded, for one item or for all.\nfields: items, each with item, paths (path, kind, state, ...), kept", item=False)

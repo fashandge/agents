@@ -144,6 +144,9 @@ def deleted(result):
     return [entry["path"] for entry in result["deleted"]]
 
 
+BLOCKED = "nothing is deleted on this machine while a backup or kept path on record is not at its place"
+
+
 # ---- what goes
 
 
@@ -928,8 +931,8 @@ def test_the_items_empty_folder_stays_while_a_process_sits_in_it_or_another_item
     assert folder.exists() and f"item dates has {folder} on record" in again["item_folder"]["kept_because"]
 
 
-def test_a_backup_and_a_kept_file_stay_wherever_they_are_moved(mac):
-    """Their records name the object: moved with the folder around them, or alone into a folder that is emptied."""
+def test_a_backup_and_a_kept_file_that_were_moved_stop_every_deletion_until_they_are_recorded_where_they_lie(mac):
+    """Moved with the folder around them, or alone into a folder that is emptied: the cleanup does not search, it stops."""
     folder, worktree, scratch, trial, backup = mac.item()
     inner = trial / "table.before.db"
     inner.write_text("a backup inside the trial copy\n")
@@ -940,40 +943,45 @@ def test_a_backup_and_a_kept_file_stay_wherever_they_are_moved(mac):
     trial.rename(moved)
     backup.rename(scratch / "the-other-backup.db")  # and the item's other backup, alone, into the scratch folder
 
-    status, said = record("prices", moved, "trial-data")
-    assert status == 2 and "moved. These records name paths inside the old place" in said and str(inner) in said
     first = clean()
-    # The moved folder has no record, so nothing in it goes. And the backup and the kept file that went with it are
-    # not at their places and not found in the item's folders: until that is settled nothing of the item goes.
-    assert (moved / "copy.db").exists() and first["deleted"] == [] and (scratch / "prompt.txt").exists()
-    assert "is not at its place and was not found in the item's folders" in kept(first)[str(scratch)]
+    assert (moved / "copy.db").exists() and first["deleted"] == [] and (scratch / "prompt.txt").exists() and worktree.exists()
+    assert BLOCKED in kept(first)[str(scratch)] and BLOCKED in kept(first)[str(worktree)]
+    assert str(backup) in kept(first)[str(scratch)] and "record or keep it there" in kept(first)[str(scratch)]
     assert (scratch / "the-other-backup.db").read_text() == "the table before\n"
 
-    # The folder's old record stays while a backup's and a keep's record name paths inside its old place, so the
-    # folder is still refused at its new place: first those two are taken out, then the folder is recorded, then
-    # they are recorded and kept again where they are now.
-    status, said = record("prices", moved, "trial-data")
-    assert status == 2 and "Take each of them out" in said
-    assert call("forget", "prices", inner)["kinds"] == ["backup"]
-    assert call("keep", "prices", trial / "needed.db", "--no-longer")["changed"]
-    assert record("prices", moved, "trial-data")["moved_from"] == str(trial)
-    assert record("prices", moved / "table.before.db", "backup")["changed"]
+    # The backup that lies in the scratch folder keeps its record: forget refuses, and says where the backup is.
+    status, said = call("forget", "prices", backup)
+    assert status == 2 and "its object lies at " + str(scratch / "the-other-backup.db") in said and "record it there" in said
+    moved_record = record("prices", scratch / "the-other-backup.db", "backup")
+    assert moved_record["moved_from"] == str(backup) and "misplaced" in moved_record
+
+    # The folder's old record went with its old place, so nothing in the folder is the item's until it is recorded
+    # where it lies now.  The backup and the kept file inside it are still on record at their old places, so still
+    # nothing goes, and their records do not go either: they lie in a recorded folder.
+    assert record("prices", moved, "trial-data")["changed"]
+    still = clean()
+    assert still["deleted"] == [] and (moved / "copy.db").exists() and BLOCKED in kept(still)[str(moved)]
+    status, said = call("forget", "prices", inner)
+    assert status == 2 and "its object lies at " + str(moved / "table.before.db") in said
+    status, said = call("keep", "prices", trial / "needed.db", "--no-longer")
+    assert status == 2 and "its object lies at " + str(moved / "needed.db") in said
+    assert record("prices", moved / "table.before.db", "backup")["moved_from"] == str(inner)
     assert call("keep", "prices", moved / "needed.db", "--because", "F7")["changed"]
     second = clean()
     assert (moved / "table.before.db").read_text() == "a backup inside the trial copy\n"
     assert (moved / "needed.db").read_text() == "F7 needs this\n" and not (moved / "copy.db").exists()
     assert kept(second)[str(moved / "table.before.db")] == "a backup: the user's to delete"
     assert kept(second)[str(moved / "needed.db")] == "kept: F7"
-    assert not (scratch / "prompt.txt").exists() and "which was moved here" in kept(second)[str(scratch / "the-other-backup.db")]
+    assert not (scratch / "prompt.txt").exists() and kept(second)[str(scratch / "the-other-backup.db")] == "a backup: the user's to delete"
 
     # A backup's record goes only when somebody takes it out.
     states = {entry["path"]: entry["state"] for entry in call("list", "prices")["items"][0]["paths"]}
-    assert states[str(backup)] == "gone"
+    assert states[str(scratch / "the-other-backup.db")] == "there"
     status, said = call("forget", "prices", mac.live / "never-recorded")
     assert status == 2 and "is not on record for item prices" in said
 
 
-def test_a_kept_folder_that_was_moved_and_recorded_anew_is_still_kept(mac):
+def test_a_kept_folder_that_was_moved_and_recorded_anew_is_kept_again_where_it_lies(mac):
     folder, worktree, scratch, trial, backup = mac.item()
     call("keep", "prices", trial, "--because", "F9 reads the whole copy")
     moved = mac.live / "prices_trial_moved"
@@ -985,8 +993,14 @@ def test_a_kept_folder_that_was_moved_and_recorded_anew_is_still_kept(mac):
     (inner / "rows").write_text("x")
     assert record("prices", inner, "trial-data")["changed"]
     result = clean()
-    assert (moved / "copy.db").exists() and (inner / "rows").exists()
-    assert "kept by this item as" in kept(result)[str(moved)] and "which is this path now" in kept(result)[str(moved)]
+    assert (moved / "copy.db").exists() and (inner / "rows").exists() and (scratch / "prompt.txt").exists()
+    assert BLOCKED in kept(result)[str(moved)] and "the kept path " + str(trial) in kept(result)[str(moved)]
+    # Kept again where it lies: the mark follows the object, and the old place has none left.
+    assert call("keep", "prices", moved, "--because", "F9 reads the whole copy")["changed"]
+    assert [entry["path"] for entry in call("list", "prices")["items"][0]["kept"]] == [str(moved)]
+    result = clean()
+    assert (moved / "copy.db").exists() and (inner / "rows").exists() and not (scratch / "prompt.txt").exists()
+    assert kept(result)[str(moved)] == "kept: F9 reads the whole copy"
     assert f"it lies inside {moved}, which is protected" in kept(result)[str(inner)]
 
 
@@ -1010,34 +1024,48 @@ def test_a_folder_that_cannot_be_read_is_not_searched_past(mac):
     closed.chmod(0)
     try:
         result = clean()
-        # The folder that cannot be read stays; and the backup, which is not at its place and was not found, keeps
-        # everything else of the item too.
+        # The backup is not at its place: nothing goes.  And its record is not forgotten either, because the backup
+        # may be in the folder that cannot be read.
         assert closed.exists() and result["deleted"] == [] and (scratch / "prompt.txt").exists()
-        assert "is not at its place and was not found in the item's folders" in kept(result)[str(scratch)]
+        assert BLOCKED in kept(result)[str(scratch)]
+        status, said = call("forget", "prices", backup)
+        assert status == 2 and "its object lies at " + str(closed) in said
     finally:
         closed.chmod(0o755)
     assert (closed / "table.before.db").read_text() == "the table before\n"
-    again = clean()  # readable now: the backup is found where it lies, and the rest goes
-    assert "which was moved here" in kept(again)[str(closed / "table.before.db")] and not (scratch / "prompt.txt").exists()
+    assert record("prices", closed / "table.before.db", "backup")["moved_from"] == str(backup)
+    again = clean()  # recorded where it lies: it stays there, and the rest goes
+    assert kept(again)[str(closed / "table.before.db")] == "a backup: the user's to delete" and not (scratch / "prompt.txt").exists()
 
 
-def test_a_path_that_is_used_again_keeps_both_objects_on_record(mac):
-    """A kept file and a backup that were moved, and new ones at their old paths: all four stay."""
+def test_a_path_that_is_used_again_has_a_record_for_each_object(mac):
+    """A kept file and a backup that were moved, and new ones at their old paths: all four stay, and nothing goes until each is settled."""
     folder, worktree, scratch, trial, backup = mac.item()
     kept_one = trial / "needed.db"
     kept_one.write_text("the first kept file\n")
     call("keep", "prices", kept_one, "--because", "F7")
     kept_one.rename(scratch / "needed-moved.db")
     kept_one.write_text("its replacement at the old path\n")
-    assert call("keep", "prices", kept_one, "--because", "F8")["changed"]
+    assert "keep " + str(kept_one) + " --no-longer takes that mark out" in call("keep", "prices", kept_one, "--because", "F8")["also_kept"]
 
     backup.rename(scratch / "backup-moved.db")
     backup.write_text("a second backup at the old path\n")
-    record("prices", backup, "backup")  # the record now knows both objects: the one that was moved and the one that stands there
+    second = record("prices", backup, "backup")  # a record of its own; the first backup's record stays, and is not settled
+    assert second["changed"] and "Nothing is deleted on this machine until that record is settled" in second["also_on_record"]
     backup.rename(scratch / "second-backup-moved.db")
 
+    files = (("needed-moved.db", "the first kept file\n"), ("backup-moved.db", "the table before\n"), ("second-backup-moved.db", "a second backup at the old path\n"))
     result = clean()
-    for name, text in (("needed-moved.db", "the first kept file\n"), ("backup-moved.db", "the table before\n"), ("second-backup-moved.db", "a second backup at the old path\n")):
+    assert result["deleted"] == [] and (scratch / "prompt.txt").exists() and BLOCKED in kept(result)[str(scratch)]
+    for name, text in files:
+        assert (scratch / name).read_text() == text, name
+
+    # Each is recorded or kept where it lies: the record follows its object.
+    assert call("keep", "prices", scratch / "needed-moved.db", "--because", "F7")["changed"]
+    assert record("prices", scratch / "backup-moved.db", "backup")["moved_from"] == str(backup)
+    assert record("prices", scratch / "second-backup-moved.db", "backup")["moved_from"] == str(backup)
+    result = clean()
+    for name, text in files:
         assert (scratch / name).read_text() == text, name
     assert kept_one.read_text() == "its replacement at the old path\n" and not (scratch / "prompt.txt").exists()
     assert not (trial / "copy.db").exists() and "kept: F8" in kept(result)[str(kept_one)]
@@ -1076,9 +1104,14 @@ def test_a_restart_that_gives_the_disk_another_device_number_changes_nothing(mac
     for entry in one["paths"] + one["kept"]:
         entry["dev"] += 3  # as if all of it had been recorded before the restart
     host_part.write_record(one)
-    assert {entry["state"] for entry in call("list", "prices")["items"][0]["paths"]} == {"there"}
+    listed = call("list", "prices")["items"][0]
+    assert {entry["state"] for entry in listed["paths"] + listed["kept"]} == {"there"}
+    # A moved backup is still known as the recorded object, and a kept file too.
     backup.rename(scratch / "moved-backup.db")
+    assert record("prices", scratch / "moved-backup.db", "backup")["moved_from"] == str(backup)
     (scratch / "prompt.txt").rename(trial / "moved-prompt.db")
+    assert call("keep", "prices", trial / "moved-prompt.db", "--because", "F2")["changed"]
+    assert [entry["path"] for entry in call("list", "prices")["items"][0]["kept"]] == [str(trial / "moved-prompt.db")]
     result = clean()
     assert (scratch / "moved-backup.db").read_text() == "the table before\n" and (trial / "moved-prompt.db").exists()
     assert str(worktree) in deleted(result) and not (trial / "copy.db").exists()
@@ -1160,10 +1193,204 @@ def test_a_backup_that_is_gone_keeps_everything_until_its_record_is_taken_out(ma
     backup.rename(scratch / "moved.db")
     result = clean()
     assert (scratch / "moved.db").read_text() == "saved anew\n" and result["deleted"] == [] and worktree.exists()
-    assert "is not at its place and was not found" in kept(result)[str(scratch)] and "forget" in kept(result)[str(scratch)]
+    assert BLOCKED in kept(result)[str(scratch)] and "forget" in kept(result)[str(scratch)]
     assert record("prices", scratch / "moved.db", "backup")["changed"]  # it is found, and recorded where it is
     assert call("forget", "prices", backup)["changed"]
     assert str(worktree) in deleted(clean()) and (scratch / "moved.db").exists()
+
+
+# ---- round 8: the cleanup stops where it cannot know, and does not search
+
+
+def saved_anew(path, text):
+    """Save a file as an editor does: a new file in the old one's place, which is another object."""
+    new = path.with_suffix(".new")
+    new.write_text(text)
+    os.replace(new, path)
+
+
+def test_finding_an_older_backup_does_not_hide_that_a_newer_one_is_missing(mac):
+    """Two backups recorded at one path; the first moved into scratch, the second saved anew and moved there too."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    backup.rename(scratch / "first.db")
+    backup.write_text("the second backup\n")
+    assert record("prices", backup, "backup")["changed"]
+    saved_anew(backup, "the second backup, saved anew\n")  # no call of the command has seen this object
+    backup.rename(scratch / "second.db")
+    result = clean()
+    assert result["deleted"] == [] and BLOCKED in kept(result)[str(scratch)]
+    assert (scratch / "first.db").read_text() == "the table before\n"
+    assert (scratch / "second.db").read_text() == "the second backup, saved anew\n"
+    # Recording the first where it lies settles the first only: the second still stops everything.
+    assert record("prices", scratch / "first.db", "backup")["moved_from"] == str(backup)
+    result = clean()
+    assert result["deleted"] == [] and BLOCKED in kept(result)[str(scratch)] and (scratch / "second.db").exists()
+
+
+def test_another_items_backup_that_is_not_at_its_place_stops_this_items_cleanup(mac):
+    """Saved anew and moved into this item's scratch folder: no record knows the object, so nothing here is emptied."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    theirs = mac.live / "dates.before.db"
+    theirs.write_text("the other item's backup\n")
+    assert record("dates", theirs, "backup")["changed"]
+    saved_anew(theirs, "the other item's backup, saved anew\n")
+    theirs.rename(scratch / "dates.before.db")
+    result = clean()
+    assert result["deleted"] == [] and worktree.exists() and (scratch / "prompt.txt").exists()
+    assert BLOCKED in kept(result)[str(scratch)] and "item dates, the backup " + str(theirs) in kept(result)[str(scratch)]
+    assert (scratch / "dates.before.db").read_text() == "the other item's backup, saved anew\n"
+    # The other item records it where it lies; then this item's cleanup goes on, around it.
+    assert record("dates", scratch / "dates.before.db", "backup")["changed"]
+    assert call("forget", "dates", theirs)["changed"]
+    result = clean()
+    assert str(worktree) in deleted(result) and not (scratch / "prompt.txt").exists()
+    assert (scratch / "dates.before.db").read_text() == "the other item's backup, saved anew\n"
+
+
+def test_another_items_kept_path_that_is_not_at_its_place_stops_this_items_cleanup(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    theirs = mac.live / "dates_trial"
+    theirs.mkdir()
+    (theirs / "needed.db").write_text("F3 needs this\n")
+    record("dates", theirs, "trial-data")
+    call("keep", "dates", theirs / "needed.db", "--because", "F3")
+    (theirs / "needed.db").unlink()
+    result = clean()
+    assert result["deleted"] == [] and "item dates, the kept path " + str(theirs / "needed.db") + " (gone)" in kept(result)[str(scratch)]
+    assert call("keep", "dates", theirs / "needed.db", "--no-longer")["changed"]
+    assert str(worktree) in deleted(clean())
+
+
+def test_forget_takes_out_the_record_of_what_is_gone_and_leaves_the_backup_that_stands_there(mac):
+    """A path that was used again: the first backup was deleted by the user, the second stands there."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    backup.unlink()
+    backup.write_text("the second backup\n")
+    assert record("prices", backup, "backup")["changed"]
+    first = call("forget", "prices", backup)
+    assert first["kinds"] == ["backup"] and "its object stands at the path" in first["stays"][0]
+    states = [entry["state"] for entry in call("list", "prices")["items"][0]["paths"] if entry["kind"] == "backup"]
+    assert states == ["there"]  # one record is left, of the backup that stands there
+    result = clean()
+    assert backup.read_text() == "the second backup\n" and kept(result)[str(backup)] == "a backup: the user's to delete"
+    assert str(worktree) in deleted(result)
+    # Only the same call once more takes the record of the backup that stands there.
+    assert call("forget", "prices", backup) == {"forgotten": str(backup), "kinds": ["backup"], "changed": True}
+
+
+def test_forget_never_takes_the_record_of_a_backup_that_lies_in_a_recorded_folder(mac):
+    """A path that was used again: the first backup was moved into scratch, the second was deleted by the user."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    backup.rename(scratch / "first.db")
+    backup.write_text("the second backup\n")
+    assert record("prices", backup, "backup")["changed"]
+    backup.unlink()
+    forgotten = call("forget", "prices", backup)
+    assert forgotten["kinds"] == ["backup"] and str(scratch / "first.db") in forgotten["stays"][0] and "record it there" in forgotten["stays"][0]
+    # The first backup's record is still there, so the cleanup still stops; and a second forget is refused.
+    result = clean()
+    assert result["deleted"] == [] and BLOCKED in kept(result)[str(scratch)] and (scratch / "first.db").exists()
+    status, said = call("forget", "prices", backup)
+    assert status == 2 and "keeps its record" in said and str(scratch / "first.db") in said
+    assert record("prices", scratch / "first.db", "backup")["moved_from"] == str(backup)
+    result = clean()
+    assert (scratch / "first.db").read_text() == "the table before\n" and not (scratch / "prompt.txt").exists()
+
+
+def test_keep_no_longer_never_takes_the_mark_of_a_kept_file_that_lies_in_a_recorded_folder(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    needed = scratch / "needed.db"
+    needed.write_text("F7 needs this\n")
+    call("keep", "prices", needed, "--because", "F7")
+    needed.rename(trial / "needed-moved.db")
+    status, said = call("keep", "prices", needed, "--no-longer")
+    assert status == 2 and "keeps its mark" in said and str(trial / "needed-moved.db") in said
+    result = clean()
+    assert result["deleted"] == [] and (trial / "needed-moved.db").read_text() == "F7 needs this\n"
+
+
+class Seen:
+    """What os.lstat gives on Linux: no time of making."""
+    st_ino = 7
+
+
+def test_on_linux_the_time_an_object_was_made_is_read_with_its_fraction(monkeypatch):
+    asked = []
+
+    def stat(argv, **options):
+        asked.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout=answers.pop(0), stderr="")
+
+    monkeypatch.setattr(host_part.subprocess, "run", stat)
+    answers = ["1783562499.792000000\n", "1783562499.792000001\n", "0.000000000\n", "?\n"]
+    first, second = host_part.born("/x", Seen()), host_part.born("/x", Seen())
+    assert asked[0][:3] == ["stat", "-c", "%.9W"] and first == "1783562499.792000000" and second != first
+    assert host_part.born("/x", Seen()) is None and host_part.born("/x", Seen()) is None  # not known, and not readable
+    # An inode number that was handed out again within the same second is another object.
+    assert host_part.same_object({"dev": 1, "ino": 7, "born": first}, {"dev": 1, "ino": 7, "born": second}) is False
+    assert host_part.same_object({"dev": 1, "ino": 7, "born": first}, {"dev": 9, "ino": 7, "born": first}) is True
+
+
+def test_an_object_whose_time_of_making_cannot_be_read_now_is_not_deleted_and_is_still_protected(mac, monkeypatch):
+    """The record knows when the object was made; the question for it fails now.  That is not a yes for a deletion."""
+    assert host_part.same_object({"dev": 1, "ino": 7, "born": 5.0}, {"dev": 1, "ino": 7, "born": None}) is None
+    assert host_part.same_object({"dev": 1, "ino": 7, "born": None}, {"dev": 1, "ino": 7, "born": 5.0}) is None
+    assert host_part.same_object({"dev": 1, "ino": 7, "born": None}, {"dev": 1, "ino": 7, "born": None}) is True
+    folder, worktree, scratch, trial, backup = mac.item()
+    real = host_part.born
+    monkeypatch.setattr(host_part, "born", lambda path, seen: None if str(path) == str(trial) else real(path, seen))
+    result = clean()
+    assert (trial / "copy.db").exists() and "not known to be the recorded object" in kept(result)[str(trial)]
+    assert str(worktree) in deleted(result)  # the rest is known, and goes
+    # For a protection it counts as a yes: a backup that was moved, and whose time cannot be read where it lies.
+    folder, worktree, scratch, trial, backup = mac.item("dates")
+    moved = scratch / "moved.db"
+    backup.rename(moved)
+    monkeypatch.setattr(host_part, "born", lambda path, seen: None if str(path) == str(moved) else real(path, seen))
+    its_record = [entry for entry in host_part.read_record("dates")["paths"] if entry["kind"] == "backup"][0]
+    assert host_part.lies_now(its_record, [host_part.read_record("dates")]) == [str(moved)]
+    status, said = call("forget", "dates", backup)
+    assert status == 2 and "its object lies at " + str(moved) in said
+    assert clean("dates")["deleted"] == [] and moved.exists()
+
+
+def with_a_submodule(mac, clone):
+    library = mac.home / "library"
+    library.mkdir()
+    git(library, "init", "--quiet", "--initial-branch", "main")
+    commit(library, "lib.txt")
+    subprocess.run(
+        ["git", "-C", str(clone), "-c", "protocol.file.allow=always", "submodule", "add", "--quiet", str(library), "lib"],
+        check=True, capture_output=True,
+    )
+    git(clone, "commit", "--quiet", "-m", "a submodule")
+
+
+def test_a_clone_whose_submodule_was_emptied_still_has_the_submodules_repository_and_stays(mac):
+    """git submodule deinit leaves the submodule's repository in .git/modules, with its branches and stashes."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    clone = clone_in(mac, scratch)
+    with_a_submodule(mac, clone)
+    commit(clone / "lib", "work-in-the-submodule.txt")
+    git(clone / "lib", "branch", "saved")
+    git(clone / "lib", "reset", "--quiet", "--hard", "HEAD~1")
+    git(clone, "submodule", "deinit", "--quiet", "--force", "lib")
+    git(clone, "rm", "--quiet", "-f", "lib")
+    git(clone, "rm", "--quiet", "-f", ".gitmodules")
+    git(clone, "commit", "--quiet", "-m", "the submodule is gone")
+    git(mac.repo, "pull", "--quiet", str(clone), "main")  # the clone itself holds nothing that main lacks
+    assert git(clone, "status", "--porcelain") == "" and not (clone / ".gitmodules").exists() and not (clone / "lib").exists()
+    result = clean()
+    assert (clone / ".git" / "modules" / "lib" / "HEAD").exists() and not (scratch / "prompt.txt").exists()
+    assert "it has submodules (lib), which the cleanup does not judge" in kept(result)[str(clone)]
+
+
+def test_a_worktree_with_a_submodule_is_not_removed(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    with_a_submodule(mac, worktree)
+    git(mac.repo, "merge", "--quiet", "--ff-only", "roadmap/prices")
+    result = clean()
+    assert worktree.exists() and "it has submodules" in kept(result)[str(worktree)]
 
 
 def test_a_path_that_cannot_be_looked_at_now_is_not_gone(mac, monkeypatch):
@@ -1178,9 +1405,11 @@ def test_a_path_that_cannot_be_looked_at_now_is_not_gone(mac, monkeypatch):
     monkeypatch.setattr(host_part.os, "lstat", no_access)
     result = clean()
     assert "it is not to be looked at now" in kept(result)[str(backup)]
+    assert result["deleted"] == [] and BLOCKED in kept(result)[str(scratch)]  # and with it, everything else
     monkeypatch.setattr(host_part.os, "lstat", real)
-    assert [entry["kind"] for entry in call("list", "prices")["items"][0]["paths"]] == ["backup"]  # its record stayed
-    assert backup.exists() and kept(clean())[str(backup)] == "a backup: the user's to delete"
+    assert "backup" in [entry["kind"] for entry in call("list", "prices")["items"][0]["paths"]]  # its record stayed
+    again = clean()
+    assert backup.exists() and kept(again)[str(backup)] == "a backup: the user's to delete" and str(worktree) in deleted(again)
 
 
 def test_the_items_folder_in_another_spelling_is_the_same_folder(mac):
@@ -1368,7 +1597,7 @@ def test_a_checkout_that_was_removed_and_made_again_is_not_the_one_that_was_judg
     monkeypatch.setattr(remote_worktree, "remove", replace_first)
     result = clean("prices", "--remote-host", "oci-box")
     assert replaced and (checkout / "two").exists()
-    assert "another object than the one that the cleanup judged" in kept(result)[str(checkout)]
+    assert "not, for certain, the object that the cleanup judged" in kept(result)[str(checkout)]
 
 
 def second_checkout(hosted, box, tmp_path):
@@ -1410,6 +1639,28 @@ def test_a_clone_with_work_among_a_checkouts_ignored_files_keeps_it_also_when_th
     commit(hidden, "work.txt")
     result = clean("prices", "--remote-host", "oci-box", "--discard-ignored")
     assert (hidden / "work.txt").exists() and "a repository with work of its own" in kept(result)[str(checkout)]
+
+
+def test_a_checkout_that_had_a_submodule_is_not_removed(hosted):
+    """What git submodule deinit leaves in the checkout's git folder: a repository that nobody has judged."""
+    repo, folder, checkout, scratch, trial, backup = hosted
+    left = checkout / ".git" / "modules" / "lib"
+    left.mkdir(parents=True)
+    (left / "HEAD").write_text("ref: refs/heads/saved\n")
+    result = clean("prices", "--remote-host", "oci-box")
+    assert left.exists() and "it has submodules (lib), which the cleanup does not judge" in kept(result)[str(checkout)]
+    assert not (scratch / "prompt.txt").exists()  # the rest of the item goes
+
+
+def test_another_items_backup_that_is_not_at_its_place_stops_the_removal_of_a_checkout(hosted):
+    repo, folder, checkout, scratch, trial, backup = hosted
+    theirs = trial.parent / "dates.before.db"
+    theirs.write_text("the other item's backup\n")
+    assert record("dates", theirs, "backup", "--remote-host", "oci-box")["changed"]
+    theirs.rename(checkout / "dates.before.db")  # git ignores *.db there
+    result = clean("prices", "--remote-host", "oci-box", "--discard-ignored")
+    assert (checkout / "dates.before.db").read_text() == "the other item's backup\n" and (scratch / "prompt.txt").exists()
+    assert BLOCKED in kept(result)[str(checkout)] and result["deleted"] == []
 
 
 def test_a_process_that_opens_the_checkout_between_the_two_stages_stops_its_removal(hosted, monkeypatch):

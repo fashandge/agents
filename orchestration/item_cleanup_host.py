@@ -16,6 +16,11 @@ would be deleted, that holds work of its own.  Protection covers everything belo
 folders around it: a folder that contains one is emptied around it, and a worktree that contains one stays whole.
 A look that fails protects: what cannot be seen is never taken for nothing.
 
+Where it cannot know, it stops, and does not search.  While a backup or a kept path on record, of any item on this
+machine, does not stand at its recorded place as the recorded object, nothing is deleted here (``not_settled``): it
+may have been saved anew, which makes it another object, and moved into a folder that would go.  A call settles
+it.  And a repository that has or had submodules is never removed (``submodules``).
+
 Every path is looked at twice: once for the plan, which a dry run prints, and again right before it is deleted.
 """
 
@@ -130,17 +135,20 @@ def surely_gone(path):
 def born(path, seen):
     """When the object at a path was made, or None where the system does not say.
 
-    The Mac has it in every stat.  Linux has it for GNU stat (``%W``), not for Python; it is asked for only where an
-    inode number has already matched.
+    The Mac has it in every stat.  Linux has it for GNU stat, not for Python: ``%.9W`` prints it with its fraction,
+    as text, which is what the record holds there; whole seconds would not tell an inode number apart that the file
+    system handed out again within the same second.  It is asked for only where an inode number has already matched.
+    None also where the question failed: ``same_object`` then says that it cannot tell.
     """
     if hasattr(seen, "st_birthtime"):
         return round(seen.st_birthtime, 6)
     try:
-        done = subprocess.run(["stat", "-c", "%W", path], capture_output=True, text=True, env=ENVIRONMENT, timeout=10)
-        value = int(done.stdout.strip())
+        done = subprocess.run(["stat", "-c", "%.9W", path], capture_output=True, text=True, env=ENVIRONMENT, timeout=10)
+        value = done.stdout.strip()
+        known = float(value) > 0
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
-    return value if done.returncode == 0 and value > 0 else None
+    return value if done.returncode == 0 and known else None
 
 
 def identity(path):
@@ -153,17 +161,21 @@ def identity(path):
 
 
 def same_object(recorded, seen):
-    """Say whether a record's identity and an object that is seen now are one object.
+    """Say whether a record's identity and an object that is seen now are one object: True, False, or None.
 
     The inode number and the time when the object was made name it, where both know that time.  The device number
     is no part of it then: the Mac gives a disk another device number at some of its starts, so after a restart
-    every record would name "another object".  Only where the time is not known does the device number count, and
-    there an inode number that was handed out again would pass: the time is what tells those apart.
+    every record would name "another object".  Only where neither knows the time, on a file system that has none,
+    does the device number count.  None means that it cannot be told: one side knows the time and the other does
+    not, as when the question for it failed.  Who deletes asks for True; who protects takes None for a yes.
     """
     if recorded.get("ino") != seen.get("ino"):
         return False
-    if recorded.get("born") is not None and seen.get("born") is not None:
+    known, now_known = recorded.get("born") is not None, seen.get("born") is not None
+    if known and now_known:
         return recorded["born"] == seen["born"]
+    if known or now_known:
+        return None
     return recorded.get("dev") == seen.get("dev")
 
 
@@ -290,8 +302,6 @@ def _record(item, path, kind, repo, branch, note):
             "for a trial is recorded with the folder that holds it, and goes only when it holds no work of its own"
         )
     mine = read_record(item)
-    if refresh_identities(mine):
-        write_record(mine)
     here = identity(path)
     another_backup_here = False
     for entry in list(mine["paths"]):
@@ -304,7 +314,8 @@ def _record(item, path, kind, repo, branch, note):
                 return {"recorded": path, "kind": kind, "changed": False}
             if not by_object and kind == "backup":
                 # Another object stands at this path than the backup that was recorded: that one was moved or is
-                # gone.  Both are backups, and both stay on record until somebody takes them out with forget.
+                # gone.  Both are backups, each with a record of its own, and the earlier one's record stops every
+                # deletion until somebody settles it: records it where it lies now, or takes it out with forget.
                 another_backup_here = True
                 continue
             if not by_object:
@@ -313,27 +324,11 @@ def _record(item, path, kind, repo, branch, note):
                     "recorded: nothing there is deleted. If what stands there now is the item's too, take the old record out with "
                     "forget, then record it again"
                 )
-            # The recorded object, at another place or in another spelling now: the record follows it.  Left at the
-            # old path, a backup that was moved would have no record where it is.
+            # The recorded object, at another place or in another spelling now: the record follows it.  A backup or
+            # kept path that another record names inside the old place moved with it and is not at its place now:
+            # that stops every deletion until each of them is recorded or kept where it lies.
             before = entry["path"]
-            # But what other records name inside the old place moved with it, and would have no record at the new
-            # one: a backup in there would go with the folder.  Those are recorded at their new places first.
-            inside = [
-                other["item"] + ": " + e["path"] for other in [mine] + other_records(item) for e in other["paths"] + other["kept"]
-                if e is not entry and e["path"] != before and under(e["path"], before) and surely_gone(e["path"])
-            ]
-            if inside and not under(path, before) and not under(before, path):
-                raise Refused(
-                    path + " is the object that was recorded as " + before + ", moved. These records name paths inside the old "
-                    "place, which moved with it: " + "; ".join(inside) + ". Take each of them out (forget for a recorded path, keep "
-                    "--no-longer for a kept one), record this folder at its new place, then record or keep them again where they "
-                    "are now; until then nothing in the folder is deleted, because it has no record"
-                )
-            # An identity that a record once had is never dropped: the object that had it may lie somewhere else.
-            earlier = {key: entry[key] for key in ("dev", "ino", "born") if key in entry}
             entry.update(path=path, **here, moved_from=before, recorded_at=now())
-            if earlier and not same_object(earlier, here):
-                entry.setdefault("also", []).append(earlier)
             write_record(mine)
             result = {"recorded": path, "kind": kind, "changed": True, "moved_from": before}
             if kind == "backup":
@@ -354,7 +349,11 @@ def _record(item, path, kind, repo, branch, note):
             entry[key] = value
     result = {"recorded": path, "kind": kind, "changed": True}
     if another_backup_here:
-        result["also_on_record"] = "an earlier backup that was recorded at this path, which is another object: both stay protected"
+        result["also_on_record"] = (
+            "an earlier backup that was recorded at this path, which is another object and is not there now. Nothing is "
+            "deleted on this machine until that record is settled: if the earlier backup lies somewhere, record it there; "
+            "if the user says that it is gone, forget " + path + " takes its record out and leaves this one"
+        )
     if kind == "backup":
         misplaced = backup_in_an_emptied_folder(path, [mine] + other_records(item))
         if misplaced:
@@ -384,8 +383,8 @@ def spelled_the_same(recorded, path):
 
 
 def is_recorded_object(entry, seen):
-    """Say whether what is seen now is the object of a record, as it was recorded or as a later call found it at its path."""
-    return same_object(entry, seen) or any(same_object(earlier, seen) for earlier in entry.get("also", []))
+    """Say whether what is seen now is, for certain, the object of a record.  One record names one object."""
+    return same_object(entry, seen) is True
 
 
 def same_path(entry, path):
@@ -398,26 +397,56 @@ def same_path(entry, path):
         return False
 
 
-def refresh_identities(record):
-    """Note, for each backup and each kept path, which object stands at its path now, if it is another than recorded.
+def not_settled(records):
+    """Each backup and each kept path on record that does not stand at its recorded place as the recorded object.
 
-    A tool that saves a file by writing a new one in its place gives the path a new object.  The path is still
-    protected; this adds the new object to the record, so that it is also protected if it is moved later.  It
-    can only know what a call of this command has seen: an object that is both replaced and moved between two
-    calls is not found again.
+    Returns [(item, what, path, state)].  A backup or kept file that somebody moved is found again by its inode,
+    but one that a tool saved anew (a new object) and that was then moved is not: no search can know it.  So the
+    cleanup does not search for those at all.  While one such record on this machine is not settled, of any item,
+    nothing is deleted here; a call settles it: the thing is recorded or kept where it lies now, or its record
+    is taken out (forget, keep --no-longer) once the user says that it is gone.
     """
-    changed = False
-    for entry in [e for e in record["paths"] if e["kind"] == "backup"] + record["kept"]:
-        try:
-            if os.path.realpath(entry["path"]) != entry["path"]:
-                continue
-            seen = identity(entry["path"])
-        except OSError:
-            continue
-        if "ino" in entry and not is_recorded_object(entry, seen):
-            entry.setdefault("also", []).append({"dev": seen["dev"], "ino": seen["ino"], "born": seen["born"], "seen_at": now()})
-            changed = True
-    return changed
+    found = []
+    for one in records:
+        for what, entry in [("backup", e) for e in one["paths"] if e["kind"] == "backup"] + [("kept path", e) for e in one["kept"]]:
+            state = state_of(entry)
+            if state != "there":
+                found.append((one["item"], what, entry["path"], state))
+    return found
+
+
+def lies_now(entry, records):
+    """Where the object of a record lies now, in, at or around the folders that any item has recorded: paths.
+
+    Also what could not be read there, because the object may be in it.
+    """
+    if "ino" not in entry:
+        return []
+    wanted = {entry["ino"]: [(entry, "the recorded object")]}
+    found = []
+    for one in records:
+        for other in one["paths"]:
+            if other["kind"] != "backup" and not surely_gone(other["path"]):
+                found += [where for where in moved_here(other["path"], wanted) if where not in found]
+    return sorted(found)
+
+
+def taken_out(entries, records):
+    """Decide which of the records at one path a forget or a keep --no-longer takes out: (out, stay), stay with reasons.
+
+    A path that was used again has a record for each object that stood there.  First go the records whose object
+    is neither there nor in any recorded folder: those are what the caller means after the user said that a thing
+    is gone.  A record whose object lies in a recorded folder never goes: it is what protects the object there,
+    and it is settled by recording the object where it lies.  The record of the object that stands at the path
+    goes only when no other record went in the same call: so one call never takes the protection from two things.
+    """
+    standing = [entry for entry in entries if state_of(entry) == "there"]
+    elsewhere = [(entry, lies_now(entry, records)) for entry in entries if entry not in standing]
+    stale = [entry for entry, where in elsewhere if not where]
+    stay = [(entry, "its object lies at " + ", ".join(where[:3]) + " now: record it there, and this record follows it") for entry, where in elsewhere if where]
+    if stale:
+        return stale, stay + [(entry, "its object stands at the path; the same call once more takes this record out too") for entry in standing]
+    return standing, stay
 
 
 def keep(item, path, because=None, no_longer=False):
@@ -433,42 +462,45 @@ def _keep(item, path, because, no_longer):
     mine = read_record(item)
     before = [entry for entry in mine["kept"] if entry["path"] == path]
     if no_longer:
-        mine["kept"] = [entry for entry in mine["kept"] if entry["path"] != path]
+        out, stay = taken_out(before, [mine] + other_records(item))
+        if before and not out:
+            raise Refused(path + " keeps its mark: " + "; ".join(why for _, why in stay))
+        mine["kept"] = [entry for entry in mine["kept"] if not any(entry is one for one in out)]
         write_record(mine)
-        return {"kept": path, "no_longer": True, "changed": bool(before)}
+        result = {"kept": path, "no_longer": True, "changed": bool(out)}
+        if stay:
+            result["stays"] = [why for _, why in stay]
+        return result
     if not because:
         raise Refused("keep needs --because: what still needs the path, such as a future item")
     path = checked_path(path)
     if not any(under(path, entry["path"]) for entry in mine["paths"]):
         raise Refused(path + " is not inside anything that item " + item + " has recorded: nothing would delete it")
-    # A keep names the object.  If another object was kept at this path before, and was moved since, its keep stays:
-    # only the same object's entry is written anew.
-    if refresh_identities(mine):
-        write_record(mine)
+    # A keep names one object.  The same object kept again, here or after it was moved, is the same record; another
+    # object at a path that was kept before gets a record of its own, and the earlier one stays until it is settled.
     seen = identity(path)
-    # One entry for a path, which knows every object that was ever kept there: an earlier one may have been moved
-    # and is kept where it lies now.
-    earlier = []
-    for entry in [e for e in mine["kept"] if e["path"] == path]:
-        for one in [entry] + entry.get("also", []):
-            known = {key: one[key] for key in ("dev", "ino", "born") if key in one}
-            if "ino" in known and not same_object(known, seen) and known not in earlier:
-                earlier.append(known)
     kept_now = {"path": path, "because": because, "at": now(), "dev": seen["dev"], "ino": seen["ino"], "born": seen["born"]}
-    if earlier:
-        kept_now["also"] = earlier
-    mine["kept"] = [entry for entry in mine["kept"] if entry["path"] != path] + [kept_now]
+    earlier = [entry for entry in mine["kept"] if entry["path"] == path and not is_recorded_object(entry, seen)]
+    mine["kept"] = [entry for entry in mine["kept"] if not is_recorded_object(entry, seen)] + [kept_now]
     write_record(mine)
-    return {"kept": path, "because": because, "changed": True}
+    result = {"kept": path, "because": because, "changed": True}
+    if earlier:
+        result["also_kept"] = (
+            "an earlier mark at this path, which names another object that is not there now. Nothing is deleted on this "
+            "machine until that mark is settled: if the earlier thing lies somewhere, keep it there; if it is gone, keep "
+            + path + " --no-longer takes that mark out and leaves this one"
+        )
+    return result
 
 
 def forget(item, path):
-    """Take every record of a path out of the item's record.
+    """Take a record of a path out of the item's record.
 
     For a backup that the user has deleted or no longer wants protected: a backup's record never goes by itself,
     also not when its path is empty, because the backup may have been moved, and its record is what protects it
     where it is now.  And for a path where another thing stands now than what was recorded: without its record
-    nothing there is the item's to delete, until it is recorded again.
+    nothing there is the item's to delete, until it is recorded again.  ``taken_out`` says which record goes
+    where a path has several.
     """
     with locked(item):
         path = os.path.normpath(os.path.expanduser(path))
@@ -476,34 +508,31 @@ def forget(item, path):
         found = [entry for entry in mine["paths"] if entry["path"] == path]
         if not found:
             raise Refused(path + " is not on record for item " + item + ": list shows what is recorded")
-        mine["paths"] = [entry for entry in mine["paths"] if entry not in found]
+        out, stay = taken_out(found, [mine] + other_records(item))
+        if not out:
+            raise Refused(path + " keeps its record: " + "; ".join(why for _, why in stay))
+        mine["paths"] = [entry for entry in mine["paths"] if not any(entry is one for one in out)]
         write_record(mine)
-        return {"forgotten": path, "kinds": [entry["kind"] for entry in found], "changed": True}
+        result = {"forgotten": path, "kinds": [entry["kind"] for entry in out], "changed": True}
+        if stay:
+            result["stays"] = [entry["kind"] + ": " + why for entry, why in stay]
+        return result
 
 
-def protected_objects(item, mine, others):
-    """Which objects a record protects: inode number -> [(the recorded identity, why)].
+def protected_objects(item, others):
+    """Which objects of other items are protected wherever they lie: inode number -> [(the recorded identity, why)].
 
-    A backup, a kept path, and whatever another item has recorded can be moved after the record was made, alone or
-    with a folder around it.  The record still names the old place; the object is the same.  Wherever it lies
-    now, it stays: inside a folder of this item, as that folder itself, or around it.
+    A folder that another item recorded can be moved into, onto or around one of this item's paths; the record
+    still names the old place, the object is the same, and it stays.  Backups and kept paths are not in here: they
+    are not searched for.  One that is not at its place stops every deletion instead (``not_settled``).
     """
     wanted = {}
-
-    def add(entry, why):
-        for one in [entry] + entry.get("also", []):
-            if "ino" in one:
-                wanted.setdefault(one["ino"], []).append((one, why))
-
-    for one in [mine] + others:
-        whose = "this item" if one["item"] == item else "item " + one["item"]
-        for entry in one["kept"]:
-            add(entry, "kept by " + whose + " as " + entry["path"] + ": " + entry["because"])
+    for one in others:
+        if one["item"] == item:
+            continue
         for entry in one["paths"]:
-            if entry["kind"] == "backup":
-                add(entry, "the backup that " + whose + " recorded as " + entry["path"] + ": the user's to delete")
-            elif one["item"] != item:
-                add(entry, "item " + one["item"] + " recorded it as " + entry["path"])
+            if entry["kind"] != "backup" and "ino" in entry:
+                wanted.setdefault(entry["ino"], []).append((entry, "item " + one["item"] + " recorded it as " + entry["path"]))
     return wanted
 
 
@@ -513,7 +542,8 @@ def protected_here(path, seen, wanted):
     if not candidates:
         return None
     here = {"dev": seen.st_dev, "ino": seen.st_ino, "born": born(path, seen)}
-    return next((why for recorded, why in candidates if same_object(recorded, here)), None)
+    # Who protects takes "cannot be told" for a yes.
+    return next((why for recorded, why in candidates if same_object(recorded, here) is not False), None)
 
 
 def moved_here(top, wanted):
@@ -573,7 +603,7 @@ def listing(item=None, sizes=False):
             if sizes:
                 shown["bytes"] = size(entry["path"])
             paths.append(shown)
-        items.append({"item": one["item"], "paths": paths, "kept": one["kept"]})
+        items.append({"item": one["item"], "paths": paths, "kept": [{**kept, "state": state_of(kept)} for kept in one["kept"]]})
     return {"items": items}
 
 
@@ -591,7 +621,10 @@ def state_of(entry):
         return "not to be looked at now (" + str(exc) + ")"
     if seen["is_link"] or os.path.realpath(entry["path"]) != entry["path"]:
         return "reached through a link now"
-    if not is_recorded_object(entry, seen):
+    same = same_object(entry, seen)
+    if same is None:
+        return "not known to be the recorded object (the time when it was made cannot be compared)"
+    if not same:
         return "another object than the one recorded"
     return "there"
 
@@ -761,11 +794,36 @@ def merged(commit, refs):
     return False
 
 
+def submodules(path):
+    """Say why a repository with submodules is not the cleanup's to remove, or None if it has none.
+
+    A submodule has a repository of its own, in the outer one's git folder under ``modules``; it stays there, with
+    its branches and stashes, also after the submodule's folder was emptied (``git submodule deinit``).  The cleanup
+    does not judge those: a repository that has or had submodules stays, and is listed with its size.
+    """
+    done = run(["git", "-C", path, "rev-parse", "--absolute-git-dir"])
+    if done.returncode:
+        raise Unknown("git does not say where the git folder of " + path + " is: " + done.stderr.strip())
+    store = done.stdout.strip()
+    try:
+        inside = os.listdir(os.path.join(store, "modules"))
+    except (FileNotFoundError, NotADirectoryError):
+        inside = []
+    except OSError as exc:
+        raise Unknown("the git folder of " + path + " cannot be read: " + str(exc))
+    if inside or os.path.lexists(os.path.join(path, ".gitmodules")):
+        return "it has submodules (" + (", ".join(sorted(inside)[:3]) or ".gitmodules") + "), which the cleanup does not judge: remove it by hand"
+    return None
+
+
 def repository_work(path, refs, bare=False):
     """Say what a repository holds of its own; an empty list means that it may go with the folder around it."""
     work = []
     if not bare and os.path.isfile(os.path.join(path, ".git")):
         return ["it is a worktree of another repository (git worktree list there)"]
+    has_submodules = submodules(path)
+    if has_submodules:
+        work.append(has_submodules)
     if not bare:
         changed = [entry for entry in git(path, "status", "--porcelain", "-z", "--untracked-files=normal", "--no-renames").split("\0") if entry]
         if changed:
@@ -888,6 +946,9 @@ def worktree_faults(entry, main_branch, discard_ignored, recorded, refs):
     on = git(path, "symbolic-ref", "--short", "--quiet", "HEAD", nothing=(1,)).strip()
     if on != branch:
         faults.append("it is on " + (on or "no branch") + ", not on " + str(branch) + ": other work stands in this folder")
+    has_submodules = submodules(path)
+    if has_submodules:
+        faults.append(has_submodules)
     changed = [e for e in git(path, "status", "--porcelain", "-z", "--untracked-files=normal", "--no-renames").split("\0") if e]
     if changed:
         faults.append(str(len(changed)) + " file(s) not committed or unknown to git: " + ", ".join(e[3:] for e in changed[:5]))
@@ -982,36 +1043,28 @@ def look(item, idle_sessions=(), helpers=(), discard_ignored=False, main_branch=
             protected[path] = "a backup: the user's to delete"
         elif state not in ("there", "gone"):
             protected[path] = "it is " + state
-    # What a record protects is protected where it lies now, by the object that was recorded: a backup, a kept path
-    # or another item's thing that was moved into, onto or around one of this item's paths.
-    wanted = protected_objects(item, mine, others)
-    found_here = []
+    # Another item's recorded thing is protected where it lies now, by the object that was recorded: moved into, onto
+    # or around one of this item's paths.
+    wanted = protected_objects(item, others)
     for path, entry in recorded.items():
         if entry["kind"] != "backup" and state_of(entry) == "there":
             for where, why in moved_here(path, wanted).items():
                 protected.setdefault(where, why)
-                found_here.append(where)
-    # A backup or a kept path of this item that is not at its place, and was not found in the search above, may still
-    # lie in one of the item's folders: a tool that saved it anew gave it another object, and somebody moved that
-    # one.  No search can know it then.  So nothing of the item is deleted until that record is settled.
-    seen_here = []
-    for where in found_here:
-        try:
-            seen_here.append(identity(where))
-        except OSError:
-            pass
-    for entry in [e for e in mine["paths"] if e["kind"] == "backup"] + mine["kept"]:
-        if surely_gone(entry["path"]) and not any(is_recorded_object(entry, seen) for seen in seen_here):
-            what = "the backup" if entry.get("kind") == "backup" else "the kept path"
-            why = (
-                what + " " + entry["path"] + " is not at its place and was not found in the item's folders: it may have been "
-                "saved anew and moved into one of them. Nothing of the item is deleted until that is settled: if it is gone, take "
-                "its record out (" + ("forget" if entry.get("kind") == "backup" else "keep --no-longer") + "); if it is "
-                "somewhere, record it there"
-            )
-            for path, its in recorded.items():
-                if its["kind"] != "backup" and state_of(its) == "there":
-                    protected.setdefault(path, why)
+    # A backup or a kept path that is not at its place as the recorded object, of any item on this machine: it may
+    # lie in a folder that would go, as an object that no record knows (saved anew, then moved).  Nothing is deleted
+    # until a call settles it.
+    open_records = not_settled([mine] + others)
+    if open_records:
+        why = (
+            "nothing is deleted on this machine while a backup or kept path on record is not at its place: "
+            + "; ".join("item " + whose + ", the " + what + " " + where + " (" + state + ")" for whose, what, where, state in open_records[:4])
+            + (" and " + str(len(open_records) - 4) + " more" if len(open_records) > 4 else "")
+            + ". Settle each: if it lies somewhere, record or keep it there; if the user says that it is gone, take its record "
+            "out (forget for a backup, keep --no-longer for a kept path)"
+        )
+        for path, its in recorded.items():
+            if its["kind"] != "backup":
+                protected[path] = why
     candidates = []
     for path, entry in recorded.items():
         if path in protected or state_of(entry) != "there":
@@ -1032,6 +1085,9 @@ def look(item, idle_sessions=(), helpers=(), discard_ignored=False, main_branch=
             elif kind == "checkout":
                 # Its removal deletes what git ignores in it, caches always: a repository among that must hold nothing.
                 found = repositories_below(path, refs)
+                has_submodules = submodules(path)
+                if has_submodules:
+                    reasons.append(has_submodules)
             elif kind in EMPTIED:
                 reasons += work_of_a_repository(path)
                 found = repositories_in(path, refs) if os.path.isdir(path) and not os.path.islink(path) else {}
@@ -1112,8 +1168,8 @@ def guard_faults(guard):
     """
     try:
         now_there = identity(guard["path"])
-        if not same_object(guard, now_there):
-            return ["it is another object than the one that the cleanup judged: somebody removed that one and made this"]
+        if same_object(guard, now_there) is not True:
+            return ["it is not, for certain, the object that the cleanup judged: somebody may have removed that one and made this"]
         again = look(
             guard["item"], guard.get("idle_sessions", ()), guard.get("helpers", ()), guard.get("discard_ignored", False),
             guard.get("main_branch", "main"), only=guard["path"],
@@ -1164,10 +1220,6 @@ def clean(item, idle_sessions=(), helpers=(), discard_ignored=False, main_branch
 
 def _clean(item, idle_sessions, helpers, discard_ignored, main_branch, dry_run, herdr):
     options = {"idle_sessions": list(idle_sessions), "helpers": list(helpers), "discard_ignored": discard_ignored, "main_branch": main_branch}
-    if not dry_run:
-        mine = read_record(item)
-        if refresh_identities(mine):
-            write_record(mine)
     plan = look(item, herdr=herdr, **options)
     deleted, kept, checkouts = [], [], []
     for one in plan["paths"]:
@@ -1283,19 +1335,9 @@ def finish(item, idle_sessions=(), helpers=(), herdr="herdr"):
 def _finish(item, idle_sessions=(), helpers=(), herdr="herdr"):
     mine = read_record(item)
     # Only what is certainly gone leaves the record: a path that cannot be looked at now keeps its record.  And a
-    # backup or a kept path keeps its record also when its place is empty: it may have been moved, and the record
-    # is what protects it where it is now (forget and keep --no-longer take such a record out).
-    # A folder's record also stays while a backup's or a keep's record names a path inside its old place: that
-    # record is what refuses the folder at a new place until those are sorted out.
-    guarded = [
-        e["path"] for one in [mine] + other_records(item)
-        for e in [p for p in one["paths"] if p["kind"] == "backup"] + one["kept"]
-    ]
-    mine["paths"] = [
-        entry for entry in mine["paths"]
-        if entry["kind"] == "backup" or not surely_gone(entry["path"])
-        or any(inner != entry["path"] and under(inner, entry["path"]) for inner in guarded)
-    ]
+    # backup or a kept path keeps its record also when its place is empty: while it is not at its place nothing is
+    # deleted on this machine, until somebody settles it (forget and keep --no-longer take such a record out).
+    mine["paths"] = [entry for entry in mine["paths"] if entry["kind"] == "backup" or not surely_gone(entry["path"])]
     mine.setdefault("cleaned", []).append(now())
     write_record(mine)
     left = folder_left(item)
@@ -1331,10 +1373,13 @@ def folder_faults(item, idle_sessions=(), helpers=(), herdr="herdr"):
                 theirs = entry["path"] if os.path.realpath(entry["path"]) != entry["path"] else canonical(entry["path"])
                 if under(theirs, folder) or under(folder, theirs):
                     faults.append("item " + one["item"] + " has " + entry["path"] + " on record")
-        # The folder may itself be a thing that a record protects, moved here: known by the object, not by its path.
-        mine = read_record(item) if os.path.exists(record_file(item)) else {"item": item, "paths": [], "kept": []}
-        for where, why in moved_here(folder, protected_objects(item, mine, other_records(item))).items():
+        # The folder may itself be another item's recorded thing, moved here: known by the object, not by its path.
+        for where, why in moved_here(folder, protected_objects(item, other_records(item))).items():
             faults.append(where + " is " + why)
+        # Or a backup or a kept folder that is not at its place: nobody searches for those, so the folder stays.
+        open_records = not_settled(records)
+        if open_records:
+            faults.append("a backup or kept path on record is not at its place: " + "; ".join("item " + whose + ", " + where for whose, _, where, _ in open_records[:3]))
         using, _ = Users(idle_sessions, helpers, herdr).of(folder)
         if using:
             faults.append("in use: " + "; ".join("PID " + str(u["pid"]) + " " + u["command"] + " " + u["uses"] for u in using[:3]))
