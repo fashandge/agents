@@ -212,8 +212,16 @@ def test_status_section(tmp_path):
     assert wait_worker.read_status(log) == ("- State: in review\n- Decide: none", None)
     log.write_text("## Status\n" + "- line\n" * 40 + "## Next\n")
     text, _ = wait_worker.read_status(log)
-    assert len(text.splitlines()) == wait_worker.STATUS_LINES + 1
-    assert "10 more lines" in text
+    assert len(text.splitlines()) == 40  # not cut: what a report shows is noted as reported
+
+
+def test_a_comment_in_a_code_block_does_not_end_the_status(tmp_path):
+    log = tmp_path / "log.md"
+    block = "```bash\n# the morning check\npython check.py\n```"
+    log.write_text(f"## Status\n\nNEEDS: nothing\n\n{block}\n\n- May I restore the file?\n\n## Next\n\n- old\n")
+    assert wait_worker.read_status(log) == (f"NEEDS: nothing\n\n{block}\n\n- May I restore the file?", None)
+    log.write_text("## Status\n\nNEEDS: nothing\n\n```bash\npython check.py\n\n## Next\n\n- the fence above was never closed\n")
+    assert wait_worker.read_status(log) == ("NEEDS: nothing\n\n```bash\npython check.py", None)
 
 
 @pytest.mark.parametrize("content, error", [
@@ -681,3 +689,322 @@ def test_main_reports_a_request_with_its_line(world, capsys, tmp_path):
     out = capsys.readouterr().out
     assert out.startswith("reason: needs_you_now (idle with background jobs, and the first line of its status asks")
     assert "request: NEEDS YOU NOW (4): the data of 12-28 is missing on the box" in out and f"waiting_for: {JOB}" in out
+
+
+@pytest.mark.parametrize("first_line", [
+    "NEEDS (2): may the branch take item 4's fix?", "- **NEEDS (2):** may the branch take item 4's fix?",
+    "**NEEDS** (2): may the branch take item 4's fix?",
+])
+def test_a_plain_needs_line_with_a_number_asks_like_the_older_form(world, tmp_path, first_line):
+    world.jobs, world.checks = [JOB], [[agent()]]
+    result = world.wait(status_file=log_with(tmp_path, first_line))
+    assert (result["reason"], result["request"]) == ("needs_you_now", first_line)
+
+
+@pytest.mark.parametrize("first_line", ["NEEDS: nothing", "**NEEDS:** nothing", "NEEDS: the merge, without a number", "NEEDSY (1): no"])
+def test_a_needs_line_without_a_number_ends_no_wait(world, tmp_path, first_line):
+    world.jobs, world.checks = [JOB], [[agent()]]
+    result = world.wait(status_file=log_with(tmp_path, first_line), max_idle_seconds=300)
+    assert result["reason"] == "waiting_too_long" and "request" not in result
+
+
+STOPS = ("--settle-seconds", "0.01", "--poll-seconds", "0.01")
+NEW = f"new, changed or moved ({wait_worker.UNDER}marks what the entries below it stand under):"
+
+
+def run_text(capsys, log, *options):
+    assert wait_worker.main(["w1:p1", "--status-file", str(log), "--text", *STOPS, *options]) == 0
+    return capsys.readouterr().out.splitlines()
+
+
+@pytest.mark.parametrize("first_line, request_line", [
+    ("NEEDS: nothing", "request: NEEDS: nothing"),
+    ("- **NEEDS (3):** may I restore the file that somebody changed?", "request: - **NEEDS (3):** may I restore the file that somebody changed?"),
+    ("NEEDS YOU NOW (1): the older form", "request: NEEDS YOU NOW (1): the older form"),
+    ("State: in review.", f"request: {wait_worker.NOT_STATED}"),
+    ("State: the item NEEDS (1) a review.", f"request: {wait_worker.NOT_STATED}"),
+])
+def test_what_the_worker_needs_is_the_third_line_of_every_report_with_a_status(world, capsys, tmp_path, first_line, request_line):
+    world.checks = [[agent()]]
+    lines = run_text(capsys, log_with(tmp_path, first_line))
+    assert lines[0].startswith("reason: stopped") and lines[1].startswith("worker: ") and lines[2] == request_line
+
+
+def test_a_report_without_a_status_has_no_request_line(world, capsys, tmp_path):
+    world.checks = [[agent()]]
+    assert wait_worker.main(["w1:p1", "--text", *STOPS]) == 0
+    assert "request:" not in capsys.readouterr().out
+    lines = run_text(capsys, tmp_path / "missing.md")
+    assert not any(line.startswith("request:") for line in lines) and any(line.startswith("status_error:") for line in lines)
+
+
+def test_only_a_request_with_a_number_is_kept_as_reported(world, capsys, tmp_path):
+    world.checks = [[agent()]]
+    log = log_with(tmp_path, "NEEDS: nothing")
+    assert run_main(capsys, log, *STOPS)["request"] == "NEEDS: nothing"
+    assert wait_worker.reported_requests(log) == []
+    log.write_text(log.read_text().replace("NEEDS: nothing", "NEEDS (1): the user's yes to Q4"))
+    assert run_main(capsys, log, *STOPS)["request"] == "NEEDS (1): the user's yes to Q4"
+    assert wait_worker.reported_requests(log) == ["NEEDS (1): the user's yes to Q4"]
+
+
+def status_log(tmp_path, *entries):
+    log = tmp_path / "log.md"
+    log.write_text("# Log\n\n## Status\n\n" + "\n".join(entries) + "\n\n## Notes\n\n- an old note\n")
+    return log
+
+
+FIRST = ("NEEDS: nothing", "- **State:** the review of round 2 runs.", "- **Leftovers:** under the heading Leftovers.")
+
+
+def test_the_first_report_has_the_status_whole_and_the_next_only_what_changed(world, capsys, tmp_path):
+    world.checks = [[agent()]]
+    log = status_log(tmp_path, *FIRST)
+    assert run_text(capsys, log)[-4:] == ["status:", *FIRST]
+
+    same = run_text(capsys, log)  # as after a message to every worker that changes nothing
+    assert same[2] == "request: NEEDS: nothing" and same[-1].startswith("status: unchanged since the report of 20")
+    assert f"3 entries in {log}; --full-status prints them" in same[-1] and FIRST[1] not in "\n".join(same)
+
+    # What the first run missed: a question as the second entry, below a state that had not changed.
+    question = "- May I restore `prices.py`? Somebody else changed it in my worktree."
+    status_log(tmp_path, FIRST[0], FIRST[1], question, FIRST[2])
+    asked = run_text(capsys, log)
+    assert asked[-3].startswith("status: 1 entries new, changed or moved and 0 gone since the report of 20")
+    assert asked[-2:] == [NEW, question]
+
+    assert run_text(capsys, log, "--full-status")[-5:] == ["status:", FIRST[0], FIRST[1], question, FIRST[2]]
+
+
+def test_an_entry_that_is_gone_or_reworded_is_named_by_its_beginning(world, capsys, tmp_path):
+    world.checks = [[agent()]]
+    long_one = "- **Leftover:** " + "the move of the one reader of the new table " * 8
+    log = status_log(tmp_path, "NEEDS: nothing", "- **State:** in review.", long_one)
+    run_text(capsys, log)
+    status_log(tmp_path, "NEEDS (1): your merge", "- **State:** in review.")
+    lines = run_text(capsys, log)
+    assert lines[2] == "request: NEEDS (1): your merge"
+    assert lines[-6].startswith("status: 1 entries new, changed or moved and 2 gone")
+    assert lines[-5:-3] == [NEW, "NEEDS (1): your merge"]
+    assert lines[-3] == f"gone or reworded (the first {wait_worker.GONE_CHARACTERS} characters of each):"
+    assert lines[-2:] == ["NEEDS: nothing", " ".join(long_one.split())[:wait_worker.GONE_CHARACTERS] + " …"]
+
+
+def test_json_has_the_whole_status_and_the_changes(world, capsys, tmp_path):
+    world.checks = [[agent()]]
+    log = status_log(tmp_path, *FIRST)
+    first = run_main(capsys, log, *STOPS)
+    assert first["status"] == "\n".join(FIRST) and "status_changes" not in first
+    status_log(tmp_path, FIRST[0], "- **State:** approved, ready for the merge.", FIRST[2])
+    second = run_main(capsys, log, *STOPS)
+    assert second["status"].splitlines()[1] == "- **State:** approved, ready for the merge."
+    changes = second["status_changes"]
+    assert changes["new_or_changed"] == [{"entry": "- **State:** approved, ready for the merge.", "under": []}]
+    assert changes["gone"] == [{"entry": FIRST[1], "under": []}]
+    assert (changes["entries"], changes["file"]) == (3, str(log)) and changes["since"].startswith("20")
+
+
+@pytest.mark.parametrize("ends_as", ["context_full", "blocked"])
+def test_a_report_that_the_caller_does_not_act_on_is_not_the_last_report(world, capsys, tmp_path, ends_as):
+    log = status_log(tmp_path, *FIRST)
+    world.checks = [[agent()]]
+    run_text(capsys, log)
+    status_log(tmp_path, FIRST[0], "- **State:** round 3 runs.", FIRST[2])
+    world.checks = [[agent(status="blocked" if ends_as == "blocked" else "idle")]]
+    world.screen = ["  ⎿  Context limit reached · /compact or /clear to continue"] if ends_as == "context_full" else ["a dialog"]
+    shown = run_text(capsys, log)
+    assert shown[0].startswith(f"reason: {ends_as}") and "- **State:** round 3 runs." in shown
+
+    world.checks, world.screen = [[agent()]], []
+    again = run_text(capsys, log)  # the stop that follows shows the change once more: this one is acted on
+    assert again[0].startswith("reason: stopped") and again[-4:-2] == [NEW, "- **State:** round 3 runs."]
+    assert again[-1] == FIRST[1]  # the entry that it took the place of, as gone
+    assert run_text(capsys, log)[-1].startswith("status: unchanged")
+
+
+def test_a_wait_that_is_replaced_does_not_move_the_last_report(world, tmp_path, capsys, monkeypatch):
+    world.checks = [[agent()]]
+    log = status_log(tmp_path, *FIRST)
+
+    def replaced(*args, **options):
+        raise wait_worker.Replaced
+
+    with monkeypatch.context() as patched:
+        patched.setattr(wait_worker, "wait", replaced)
+        assert run_main(capsys, log)["reason"] == "replaced"
+    assert wait_worker.reported_status(log) is None
+    assert run_text(capsys, log)[-4:] == ["status:", *FIRST]
+
+
+def test_the_status_that_is_kept_is_the_one_that_was_read_for_the_result(world, tmp_path, capsys, monkeypatch):
+    world.checks = [[agent()]]
+    log = status_log(tmp_path, *FIRST)
+    monkeypatch.setattr(wait_worker, "read_status", lambda path: ("NEEDS: nothing\n- as read for the result", None))
+    run_main(capsys, log, *STOPS)
+    assert wait_worker.reported_status(log)["entries"] == [((), "NEEDS: nothing"), ((), "- as read for the result")]
+
+
+def test_a_change_below_the_lines_that_are_printed_is_still_a_change(world, capsys, tmp_path):
+    world.checks = [[agent()]]
+    entries = ["NEEDS: nothing", *(f"- line {n}" for n in range(40))]
+    log = status_log(tmp_path, *entries)
+    assert run_text(capsys, log)[-41:] == entries  # the whole status, however long
+    status_log(tmp_path, *entries, "- May I restore the file?")
+    assert run_text(capsys, log)[-2:] == [NEW, "- May I restore the file?"]
+
+
+def test_a_long_list_of_changes_is_not_cut(world, capsys, tmp_path):
+    world.checks = [[agent()]]
+    log = status_log(tmp_path, "NEEDS: nothing", "- **State:** round 1 runs.")
+    run_text(capsys, log)
+    added = [f"- finding {n}" for n in range(30)] + ["- May I restore the file?"]
+    status_log(tmp_path, "NEEDS: nothing", "- **State:** round 1 runs.", *added)
+    assert run_text(capsys, log)[-32:] == [NEW, *added]
+    assert run_text(capsys, log)[-1].startswith("status: unchanged")  # all 31 were shown, so all count as reported
+
+
+def test_an_entry_that_only_moved_is_shown_with_what_it_stands_under(world, capsys, tmp_path):
+    world.checks = [[agent()]]
+    log = status_log(tmp_path, "NEEDS: nothing", "- Pending", "  - review of the plan", "  - rehearsal", "- Done", "  - plan")
+    run_text(capsys, log)
+    status_log(tmp_path, "NEEDS: nothing", "- Pending", "  - rehearsal", "- Done", "  - review of the plan", "  - plan")
+    lines = run_text(capsys, log)
+    assert lines[-6].startswith("status: 1 entries new, changed or moved and 1 gone")
+    assert lines[-5:-2] == [NEW, "[under] - Done", "  - review of the plan"]
+    assert lines[-1] == "- review of the plan"  # gone from where it stood
+
+
+def test_an_entry_that_moved_to_the_first_place_under_another_is_shown_itself(world, capsys, tmp_path):
+    world.checks = [[agent()]]
+    log = status_log(tmp_path, "NEEDS: nothing", "- Pending", "  - rehearsal", "  - deploy", "- Done", "  - plan")
+    run_text(capsys, log)
+    status_log(tmp_path, "NEEDS: nothing", "- Pending", "  - rehearsal", "- Done", "  - deploy", "  - plan")
+    lines = run_text(capsys, log)
+    start = lines.index(NEW)
+    assert lines[start + 1:start + 3] == ["[under] - Done", "  - deploy"] and lines[-1] == "- deploy"
+    assert run_text(capsys, log)[-1].startswith("status: unchanged")
+
+
+def test_the_same_words_under_another_parent_are_printed_again(world, capsys, tmp_path):
+    world.checks = [[agent()]]
+    first = ["NEEDS: nothing", "- Project A", "  - Pending", "- Project B", "  - Done", "  - Pending"]
+    log = status_log(tmp_path, *first)
+    run_text(capsys, log)
+    status_log(tmp_path, *first[:3], "    - test", *first[3:5], "    - build", first[5], "    - deploy")
+    assert run_text(capsys, log)[-9:] == [
+        NEW, "[under] - Project A", "[under]   - Pending", "    - test",
+        "[under] - Project B", "[under]   - Done", "    - build", "[under]   - Pending", "    - deploy",
+    ]
+
+
+def test_a_table_ends_at_a_blank_line(world, capsys, tmp_path):
+    world.checks = [[agent()]]
+    passed = ["| Step | Passed |", "|---|---|", "| build | yes |"]
+    log = status_log(tmp_path, "NEEDS: nothing", "", *passed, "", "| Step | Failed |", "|---|---|", "| deploy | no |")
+    run_text(capsys, log)
+    status_log(tmp_path, "NEEDS: nothing", "", *passed, "", "| Step | Failed |", "|---|---|", "| deploy | yes |")
+    assert run_text(capsys, log)[-5:-2] == [NEW, "[under] | Step | Failed |", "| deploy | yes |"]
+
+
+def test_a_changed_table_row_comes_with_the_first_row_of_its_table(world, capsys, tmp_path):
+    world.checks = [[agent()]]
+    log = status_log(tmp_path, "NEEDS: nothing", "", "| Step | State |", "|---|---|", "| merge | waits |", "| push | waits |")
+    run_text(capsys, log)
+    status_log(tmp_path, "NEEDS: nothing", "", "| Step | State |", "|---|---|", "| merge | done |", "| push | waits |")
+    assert run_text(capsys, log)[-5:-2] == [NEW, "[under] | Step | State |", "| merge | done |"]
+
+
+def test_a_report_that_cannot_be_written_notes_nothing(world, capsys, tmp_path, monkeypatch):
+    world.checks = [[agent()]]
+    log = status_log(tmp_path, "NEEDS (1): may I restore the file?", "- **State:** stopped.")
+
+    def closed_pipe(*args, **options):
+        raise BrokenPipeError
+
+    with monkeypatch.context() as patched:
+        patched.setattr("builtins.print", closed_pipe)
+        with pytest.raises(BrokenPipeError):
+            wait_worker.main(["w1:p1", "--status-file", str(log), "--text", *STOPS])
+    assert wait_worker.reported_requests(log) == [] and wait_worker.reported_status(log) is None
+    shown = run_text(capsys, log)  # the next wait has all of it again
+    assert shown[2] == "request: NEEDS (1): may I restore the file?" and shown[-3] == "status:"
+
+
+def test_a_note_that_cannot_be_written_removes_the_older_one(world, capsys, tmp_path, monkeypatch):
+    world.checks = [[agent()]]
+    log = status_log(tmp_path, *FIRST)
+    run_text(capsys, log)  # report A is noted
+    leftover = "- **Leftover:** the move of the one reader."
+    status_log(tmp_path, *FIRST, leftover)
+
+    real_replace = wait_worker.os.replace
+
+    def no_space(source, target):
+        if target.name.startswith("status-"):  # the lock's record is written the same way, and still can be
+            raise OSError("no space left")
+        real_replace(source, target)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(wait_worker.os, "replace", no_space)
+        assert run_text(capsys, log)[-2:] == [NEW, leftover]  # report B shows the leftover, and cannot be noted
+    assert wait_worker.reported_status(log) is None and not list(wait_worker.LOCK_DIR.glob("status-*.tmp"))
+    status_log(tmp_path, *FIRST)  # the leftover is taken out again
+    assert run_text(capsys, log)[-4:] == ["status:", *FIRST]  # report C is whole, not "unchanged" against A
+
+
+def test_a_status_is_split_into_its_entries():
+    section = "\n".join([
+        "NEEDS: nothing", "**State:** in review,", "which goes on.", "",
+        "- a list item", "  that was wrapped", "- the next one", "1. a numbered one", "",
+        "| When | What |", "|---|---|", "| tonight | the job |", "",
+        "```bash", "python check.py", "  --all", "```", "A paragraph", "over two lines.",
+    ])
+    entries = wait_worker.status_entries(section)
+    assert [entry for _, entry in entries] == [
+        "NEEDS: nothing\n**State:** in review,\nwhich goes on.",
+        "- a list item\n  that was wrapped", "- the next one", "1. a numbered one",
+        "| When | What |", "|---|---|", "| tonight | the job |",
+        "```bash", "python check.py", "  --all", "```", "A paragraph\nover two lines.",
+    ]
+    assert [under for under, _ in entries] == [(), (), (), (), (), ("| When | What |",), ("| When | What |",), (), (), (), (), ()]
+
+
+def test_an_entry_stands_under_the_entries_above_it_that_are_indented_less():
+    section = "\n".join([
+        "- Project A", "  - Pending", "    - test", "", "    - a second one, after a blank line",
+        "- Project B", "  - Done", "```", "    code is under nothing", "```", "    - build",
+    ])
+    assert wait_worker.status_entries(section) == [
+        ((), "- Project A"), (("- Project A",), "  - Pending"), (("- Project A", "  - Pending"), "    - test"),
+        (("- Project A", "  - Pending"), "    - a second one, after a blank line"),
+        ((), "- Project B"), (("- Project B",), "  - Done"), ((), "```"), ((), "    code is under nothing"), ((), "```"),
+        (("- Project B", "  - Done"), "    - build"),
+    ]
+
+
+def test_a_block_of_tildes_can_hold_a_block_of_backticks(tmp_path):
+    log = tmp_path / "log.md"
+    example = "~~~markdown\n```bash\n# a comment in the example\npython check.py\n```\n## a heading in the example\n~~~"
+    log.write_text(f"## Status\n\nNEEDS: nothing\n\n{example}\n\n- May I restore the file?\n\n## Next\n")
+    section, _ = wait_worker.read_status(log)
+    assert section == f"NEEDS: nothing\n\n{example}\n\n- May I restore the file?"
+    assert wait_worker.status_entries(section)[-2:] == [((), "~~~"), ((), "- May I restore the file?")]
+    log.write_text("## Status\n\n````\n```\n# still code: three backticks do not close four\n````\n\n- after\n\n## Next\n")
+    assert wait_worker.read_status(log)[0].endswith("- after")
+
+
+def test_an_entry_that_stands_twice_counts_twice(world, capsys, tmp_path):
+    world.checks = [[agent()]]
+    log = status_log(tmp_path, "NEEDS: nothing", "|---|---|", "| a | b |", "", "|---|---|", "| c | d |")
+    run_text(capsys, log)
+    status_log(tmp_path, "NEEDS: nothing", "|---|---|", "| a | b |")
+    lines = run_text(capsys, log)
+    assert lines[-4].startswith("status: 0 entries new, changed or moved and 2 gone") and lines[-2:] == ["|---|---|", "| c | d |"]
+
+
+def test_a_note_of_the_last_report_that_cannot_be_read_gives_the_status_whole(world, capsys, tmp_path):
+    world.checks = [[agent()]]
+    log = status_log(tmp_path, *FIRST)
+    run_text(capsys, log)
+    wait_worker._status_path(log).write_text("{not json")  # noqa: SLF001
+    assert run_text(capsys, log)[-4:] == ["status:", *FIRST]

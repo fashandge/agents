@@ -28,15 +28,33 @@ and wake their caller twice.  The lock is a file per worker under
 ``~/.local/state/agents/wait_worker``, held while the wait runs, with a record beside
 it that says which process holds it.
 
+What a worker needs from its caller has a fixed place: the first line of its status
+section, ``NEEDS: nothing`` or ``NEEDS (n): ...``, n a number that goes up with each
+new request.  That line is printed as a field of its own above the status, so that a
+caller who reads only the beginning of a report still meets it; if the section begins
+with anything else, the field says so.
+
 A worker that is idle with a job may need its caller before the job ends.  Its stop
-does not end the wait, so it says so in the file that the caller reads anyway: the
-first line of its status section begins with ``NEEDS YOU NOW (n)``.  The wait then
+does not end the wait, so the same line does: ``NEEDS (n)`` (also in its older form,
+``NEEDS YOU NOW (n)``) as the first line of the status.  The wait then
 ends with a reason of its own, once for each such line: which lines it has reported
 is kept in a file per status file in the same folder, so that a later wait, or one
 that takes over, does not report a request again that still stands there.  A line
 counts as reported only when a wait prints it with a reason that has the caller act
 on the status, and only once that wait can no longer be replaced: a wait that is
 asked to leave, or one that ends on a full context or a dialog, uses no request up.
+
+A caller that waits for the same worker many times would read the same status many
+times, and is then tempted to cut the report short.  So the status is printed whole
+only the first time.  After that, the plain lines of ``--text`` have its entries that
+are new, changed or moved since the last report and the beginnings of those that are
+gone, or say that nothing changed; ``--full-status`` prints all of it.  The status of
+the last report is kept in a second file per status file, under the same conditions
+as the requests: only a report whose reason has the caller act on the status moves it.
+
+Nothing counts as reported that was not printed.  So no status is cut, neither the
+whole one nor the changes, and the requests and the status are noted only after the
+report has been written out, while the wait still holds its lock.
 
 Without ``--send-file`` it sends nothing to the worker.  With it, this wait takes the
 place of one that runs: that one may already have seen the worker idle, and would
@@ -47,6 +65,7 @@ while it sends finishes sending first, and its result says whether the message w
 from __future__ import annotations
 
 import argparse
+import difflib
 import fcntl
 import hashlib
 import json
@@ -71,7 +90,7 @@ REASONS = {
     "reviewers_idle": "idle with background jobs, but none of its reviewers has worked for --reviewers-idle-minutes",
     "waiting_too_long": "idle for --max-idle-minutes, but its background jobs still run",
     "needs_you_now": (
-        "idle with background jobs, and the first line of its status asks for the caller now (request); "
+        "idle with background jobs, and the first line of its status asks for the caller (request); "
         "reported once for each such line"
     ),
     "already_waiting": "another wait for this worker still runs and will report (other_wait); this one did not wait, and sent nothing",
@@ -98,19 +117,27 @@ RECORD_SECONDS = 1
 SEND_WAIT_MILLISECONDS = 10000
 SCREEN_LINES = 15
 SCREEN_REASONS = ("blocked", "context_full", "send_failed")
-STATUS_LINES = 30
 MISSING_CHECKS = 3
 FAILED_CHECKS = 20
 HELPER_START_SECONDS = 60
 HELPERS = ("codex", "codex-code-mode-host", "node_repl", "caffeinate")
 SHELL_COMMAND = re.compile(r"^(?:\S*/)?(?:ba|z|da)?sh\s+-\w*c\b")
 STATUS_HEADING = re.compile(r"^#{1,3}\s+Status\s*$", re.IGNORECASE)
-REQUEST_MARK = "NEEDS YOU NOW"
-# The mark may stand behind list or emphasis marks, and is followed by the number of the request.
-REQUEST_LINE = re.compile(rf"^[\s>*_`-]*{REQUEST_MARK}\s*\(\s*\d+\s*\)")
+NEXT_HEADING = re.compile(r"^#{1,3}\s")
+REQUEST_MARK = "NEEDS"
+# The first line of a status says what the worker needs.  It may stand behind list or emphasis marks.
+NEEDS_LINE = re.compile(rf"^[\s>*_`-]*{REQUEST_MARK}\b")
+# A request has a number.  "NEEDS YOU NOW (n)" is the older form of "NEEDS (n)" and is read the same.
+REQUEST_LINE = re.compile(rf"^[\s>*_`-]*{REQUEST_MARK}[\s*_`]*(?:YOU\s+NOW[\s*_`]*)?\(\s*\d+\s*\)")
 REQUESTS_KEPT = 50
-# With these reasons the caller acts on the status that is printed, so a request in it has reached the caller.
+# With these reasons the caller acts on the status that is printed, so what it shows has reached the caller.
 REQUEST_REASONS = ("stopped", "needs_you_now")
+NOT_STATED = "not stated: the status has no NEEDS line at its top, so what the worker asks is somewhere in the status below"
+# An entry of a status: a list item, a table row, a line of a code block, a heading, or a paragraph.
+ENTRY_START = re.compile(r"^\s*(?:[-*+]\s|\d+[.)]\s|\||#)")
+GONE_CHARACTERS = 160
+UNDER = "[under] "
+Entry = tuple[tuple[str, ...], str]  # what an entry of a status stands under, the nearest last, and its text
 
 
 def list_agents(binary: str) -> list[dict[str, Any]]:
@@ -318,8 +345,52 @@ def waits_for(agent: dict[str, Any], binary: str) -> str | None:
     return f"{len(jobs)} background job(s), the oldest for {max(job['age'] for job in jobs) // 60} minutes"
 
 
+def _fence(line: str) -> tuple[str, int, str] | None:
+    """Return the character of the code fence that this line begins with, its length, and what follows it."""
+    stripped = line.lstrip()
+    for character in "`~":
+        if stripped.startswith(character * 3):
+            length = len(stripped) - len(stripped.lstrip(character))
+            return character, length, stripped[length:].strip()
+    return None
+
+
+def _after(open_fence: tuple[str, int] | None, line: str) -> tuple[tuple[str, int] | None, bool]:
+    """Follow fenced code blocks line by line: return the fence that is open after this line, and whether the line is code.
+
+    A block ends only at a fence of the same character that is at least as long and has nothing behind it, so
+    a block of tildes can hold an example with backticks.
+    """
+    fence = _fence(line)
+    if open_fence is None:
+        return (fence[:2] if fence else None), fence is not None
+    closes = fence is not None and fence[:1] == open_fence[:1] and fence[1] >= open_fence[1] and not fence[2]
+    return (None if closes else open_fence), True
+
+
+def _section_end(lines: list[str]) -> int:
+    """Return where a section ends: at the next heading that is not a line of a code block.
+
+    A comment in a fenced shell block looks like a heading.  If a fence is never closed, the first
+    heading after it counts, so that an open fence does not make the rest of the file part of the section.
+    """
+    open_fence, heading_in_block = None, None
+    for index, line in enumerate(lines):
+        open_fence, code = _after(open_fence, line)
+        if open_fence is None:
+            heading_in_block = None
+        if NEXT_HEADING.match(line):
+            if not code:
+                return index
+            heading_in_block = index if heading_in_block is None else heading_in_block
+    return heading_in_block if heading_in_block is not None else len(lines)
+
+
 def read_status(path: Path) -> tuple[str | None, str | None]:
-    """Return the file's ``## Status`` section and, if there is none, the reason."""
+    """Return the file's ``## Status`` section, whole, and, if there is none, the reason.
+
+    It is not cut: what a report shows is noted as reported, so all of it must be shown.
+    """
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeDecodeError) as exc:
@@ -327,24 +398,146 @@ def read_status(path: Path) -> tuple[str | None, str | None]:
     start = next((i for i, line in enumerate(lines) if STATUS_HEADING.match(line)), None)
     if start is None:
         return None, f"no '## Status' heading in {path}"
-    section: list[str] = []
-    for line in lines[start + 1:]:
-        if re.match(r"^#{1,3}\s", line):
-            break
-        section.append(line)
-    text = "\n".join(section).strip()
+    rest = lines[start + 1:]
+    text = "\n".join(rest[:_section_end(rest)]).strip()
     if not text:
         return None, f"the '## Status' section in {path} is empty"
-    kept = text.splitlines()
-    if len(kept) > STATUS_LINES:
-        kept = [*kept[:STATUS_LINES], f"[{len(kept) - STATUS_LINES} more lines in {path}]"]
-    return "\n".join(kept), None
+    return text, None
+
+
+def needs_in(status: str | None) -> str | None:
+    """Return the first line of this status section if it is the line that says what the worker needs."""
+    first = status.splitlines()[0].strip() if status else ""
+    return first if NEEDS_LINE.match(first) else None
 
 
 def request_in(status: str | None) -> str | None:
-    """Return the first line of this status section if it asks for the caller now."""
-    first = status.splitlines()[0].strip() if status else ""
-    return first if REQUEST_LINE.match(first) else None
+    """Return the first line of this status section if it asks for the caller: a NEEDS line with a number."""
+    first = needs_in(status)
+    return first if first and REQUEST_LINE.match(first) else None
+
+
+def _indent(entry: str) -> int:
+    return len(entry) - len(entry.lstrip())
+
+
+def status_entries(section: str) -> list[Entry]:
+    """Split a status section into its entries, each with what it stands under; blank lines are left out.
+
+    An entry begins after a blank line, at a list item, a table row or a heading, and at every line of a
+    code block.  Any other line continues the entry before it: a sentence that was wrapped.  A row of a
+    table stands under the table's first row, and a table ends at a blank line.  Any other entry stands
+    under the entries above it that are indented less, the nearest last; lines of code neither stand
+    under anything nor have anything under them.
+    """
+    texts: list[str] = []
+    kinds: list[str] = []
+    after_blanks: list[bool] = []
+    open_fence, after_blank = None, True
+    for line in section.splitlines():
+        if not line.strip():
+            after_blank = True
+            continue
+        open_fence, code = _after(open_fence, line)
+        if code or after_blank or ENTRY_START.match(line) or kinds[-1] == "code":
+            texts.append(line.rstrip())
+            kinds.append("code" if code else "table" if line.lstrip().startswith("|") else "text")
+            after_blanks.append(after_blank)
+        else:
+            texts[-1] += "\n" + line.rstrip()
+        after_blank = False
+    entries = []
+    for index, entry in enumerate(texts):
+        under: list[str] = []
+        if kinds[index] == "table":
+            first = index
+            while first > 0 and kinds[first - 1] == "table" and not after_blanks[first]:
+                first -= 1
+            under = [texts[first]] if first != index else []
+        elif kinds[index] == "text":
+            level = _indent(entry)
+            for other in range(index - 1, -1, -1):
+                if level == 0:
+                    break
+                if kinds[other] == "text" and _indent(texts[other]) < level:
+                    under.insert(0, texts[other])
+                    level = _indent(texts[other])
+        entries.append((tuple(under), entry))
+    return entries
+
+
+def compare_entries(before: list[Entry], now: list[Entry]) -> tuple[list[Entry], list[Entry]]:
+    """Compare two lists of entries in their order: return those of ``now`` that are new, and those of ``before`` that are gone.
+
+    An entry is its text together with what it stands under.  One that went from under "Pending" to
+    under "Done" reads the same in both statuses, and only its place says what happened: it is in both
+    lists.  So is an entry that kept its place among its like and only moved up or down.
+    """
+    new: list[Entry] = []
+    gone: list[Entry] = []
+    for kind, i1, i2, j1, j2 in difflib.SequenceMatcher(a=before, b=now, autojunk=False).get_opcodes():
+        if kind != "equal":
+            gone += before[i1:i2]
+            new += now[j1:j2]
+    return new, gone
+
+
+def _status_path(status_file: Path) -> Path:
+    return LOCK_DIR / f"status-{hashlib.sha256(str(status_file.resolve()).encode()).hexdigest()[:16]}.json"
+
+
+def reported_status(status_file: Path) -> dict[str, Any] | None:
+    """Return when the status of this file was last reported, and its entries then."""
+    try:
+        kept = json.loads(_status_path(status_file).read_text(encoding="utf-8"))
+        entries = [(tuple(under), entry) for under, entry in kept["entries"]]
+        if isinstance(kept["at"], str) and all(
+            isinstance(entry, str) and all(isinstance(above, str) for above in under) for under, entry in entries
+        ):
+            return {"at": kept["at"], "entries": entries}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def remember_status(status_file: Path, section: str) -> None:
+    """Note the status that was reported.
+
+    If the note cannot be written, the older note goes: the next report then has the status whole.
+    An older note that stayed would be compared with a status that the caller has seen in a later
+    form, and an entry that was added and taken out in between would count as unchanged.
+    """
+    note = {"at": time.strftime("%Y-%m-%d %H:%M"), "entries": status_entries(section)}
+    path = _status_path(status_file)
+    temporary = path.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        LOCK_DIR.mkdir(parents=True, exist_ok=True)
+        temporary.write_text(json.dumps(note, ensure_ascii=False), encoding="utf-8")
+        os.replace(temporary, path)
+    except OSError as exc:
+        try:
+            temporary.unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
+        except OSError:
+            print(
+                f"wait_worker: the status that was reported could not be noted ({exc}), and the older note "
+                f"{path} could not be removed: add --full-status to the next wait for this worker",
+                file=sys.stderr,
+            )
+
+
+def status_changes(status_file: Path, section: str) -> dict[str, Any] | None:
+    """Compare the status section with the one last reported; None if none was reported yet."""
+    before = reported_status(status_file)
+    if before is None:
+        return None
+    entries = status_entries(section)
+    new, gone = compare_entries(before["entries"], entries)
+    return {
+        "since": before["at"], "entries": len(entries), "file": str(status_file),
+        "new_or_changed": [{"entry": entry, "under": list(under)} for under, entry in new],
+        "gone": [{"entry": entry, "under": list(under)} for under, entry in gone],
+    }
 
 
 def _requests_path(status_file: Path) -> Path:
@@ -375,12 +568,22 @@ def note_requests(result: dict[str, Any], status_file: Path | None) -> None:
 
     They are taken from the result itself, the line that ended the wait and the status as it is printed, not
     from the file once more: the file may have changed since.  To be called when the wait can no longer be
-    replaced and still holds its lock: a wait that leaves prints no request, and must use none up.
+    replaced, still holds its lock and has written the result out: a wait that leaves prints no request, and
+    must use none up, and neither must one whose output failed.
     """
     if status_file is None or result["reason"] not in REQUEST_REASONS:
         return
-    for request in dict.fromkeys(filter(None, (result.get("request"), request_in(result.get("status"))))):
+    for request in dict.fromkeys(filter(None, (request_in(result.get("request")), request_in(result.get("status"))))):
         remember_request(status_file, request)
+
+
+def note_status(result: dict[str, Any], status_file: Path | None, section: str | None) -> None:
+    """Note the status section that this result shows its caller, as the one that the next report compares with.
+
+    Under the conditions of ``note_requests``, and with the section as it was read for the result.
+    """
+    if status_file is not None and section is not None and result["reason"] in REQUEST_REASONS:
+        remember_status(status_file, section)
 
 
 def no_agent(handle: str, agents: list[dict[str, Any]]) -> handoff.HandoffError:
@@ -407,7 +610,7 @@ def wait(
     ``worker`` is its agent record if the caller has found it already: the wait then
     follows that terminal, and a worker that has disappeared since is ``gone``.  With
     ``status_file``, a worker that is idle with a job ends the wait when the first line
-    of its status asks for the caller now and no wait has reported that line.  The
+    of its status asks for the caller, as ``NEEDS (n)``, and no wait has reported that line.  The
     caller notes the line as reported once it is sure to print it (``note_requests``).
     """
     started = clock()
@@ -486,35 +689,92 @@ def wait(
         sleep(poll_seconds)
 
 
-def report(result: dict[str, Any], status_file: Path | None, binary: str) -> dict[str, Any]:
-    """Add the worker's own status, and its screen where the status is not enough."""
-    status = None
+def report_and_section(
+    result: dict[str, Any], status_file: Path | None, binary: str,
+) -> tuple[dict[str, Any], str | None]:
+    """Add the worker's own status, and its screen where the status is not enough; return the whole section too.
+
+    The file is read once: the status that is printed, the line that says what the worker needs, and
+    what changed since the last report all come from that one read, and so does what ``note_status`` keeps.
+    """
+    section = None
     if status_file is not None:
-        status, error = read_status(status_file)
-        result["status"] = status
+        section, error = read_status(status_file)
+        result["status"] = section
         if error:
             result["status_error"] = error
         else:
             result["status_file_age_seconds"] = round(time.time() - status_file.stat().st_mtime)
-    if result["reason"] != "gone" and (status is None or result["reason"] in SCREEN_REASONS):
+            # The line that ended the wait stays; the file may have changed since.
+            result["request"] = result.get("request") or needs_in(section)
+            changes = status_changes(status_file, section)
+            if changes is not None:
+                result["status_changes"] = changes
+    if result["reason"] != "gone" and (section is None or result["reason"] in SCREEN_REASONS):
         result["screen"] = read_screen(binary, result["handle"])[-SCREEN_LINES:]
-    return result
+    return result, section
 
 
-def as_text(result: dict[str, Any]) -> str:
-    """Lay the result out as plain lines, with the status and the screen as they are."""
+def report(result: dict[str, Any], status_file: Path | None, binary: str) -> dict[str, Any]:
+    """Add the worker's own status, and its screen where the status is not enough."""
+    return report_and_section(result, status_file, binary)[0]
+
+
+def _changes_as_text(changes: dict[str, Any]) -> list[str]:
+    """Lay out what changed in a status since the last report: new entries whole, the beginnings of those gone.
+
+    The new entries are not cut, however many they are: they are noted as reported.
+    """
+    new, gone = changes["new_or_changed"], changes["gone"]
+    whole = f"{changes['entries']} entries in {changes['file']}; --full-status prints them"
+    if not new and not gone:
+        return [f"status: unchanged since the report of {changes['since']} ({whole})"]
+    lines = [
+        f"status: {len(new)} entries new, changed or moved and {len(gone)} gone since the report of {changes['since']}; "
+        f"the rest is as it was ({whole})"
+    ]
+    if new:
+        lines.append(f"new, changed or moved ({UNDER}marks what the entries below it stand under):")
+        open_path: list[str] = []  # what the entry printed last stands under, and that entry
+        for item in new:
+            under = item["under"]
+            common = next((n for n, (a, b) in enumerate(zip(under, open_path)) if a != b), min(len(under), len(open_path)))
+            lines += [UNDER + above for above in under[common:]]
+            lines.append(item["entry"])
+            open_path = [*under, item["entry"]]
+    if gone:
+        cut = [" ".join(item["entry"].split()) for item in gone]
+        lines += [
+            f"gone or reworded (the first {GONE_CHARACTERS} characters of each):",
+            *(entry if len(entry) <= GONE_CHARACTERS else entry[:GONE_CHARACTERS] + " …" for entry in cut),
+        ]
+    return lines
+
+
+def as_text(result: dict[str, Any], *, full_status: bool = False) -> str:
+    """Lay the result out as plain lines, with the status and the screen as they are.
+
+    What the worker needs comes third, before everything else.  A status that was reported before is
+    printed as what changed since, unless ``full_status`` is set.
+    """
     lines = [
         f"reason: {result['reason']} ({result['meaning']})",
         f"worker: {result['handle']} {result.get('title') or ''}".rstrip(),
     ]
-    for key in ("sent", "queued", "send_error", "waited_seconds", "waiting_for", "request", "status_file_age_seconds", "status_error"):
+    if result.get("status"):
+        lines.append(f"request: {result.get('request') or NOT_STATED}")
+    elif result.get("request"):
+        lines.append(f"request: {result['request']}")
+    for key in ("sent", "queued", "send_error", "waited_seconds", "waiting_for", "status_file_age_seconds", "status_error"):
         if result.get(key) is not None:
             lines.append(f"{key}: {result[key]}")
     if result.get("reviewers"):
         lines.append("reviewers: " + "; ".join(f"{r['handle']} {r['agent']} {r['status']}" for r in result["reviewers"]))
     if result.get("other_wait"):
         lines.append("other_wait: " + ", ".join(f"{key} {value}" for key, value in result["other_wait"].items()))
-    if result.get("status"):
+    if result.get("status") and result.get("status_changes") and not full_status:
+        lines += _changes_as_text(result["status_changes"])
+    elif result.get("status"):
         lines += ["status:", result["status"]]
     if result.get("screen"):
         lines += ["screen:", *result["screen"]]
@@ -545,12 +805,24 @@ def build_parser() -> argparse.ArgumentParser:
             + "".join(f"  {name:<21} {meaning}\n" for name, meaning in SEND_ERRORS.items())
             + "\nother fields: handle, title, waited_seconds, waiting_for (if jobs still run),\n"
             "reviewers (reviewers_idle only: handle, agent and status of each);\n"
-            "request (needs_you_now only: the line of the status that asks);\n"
             "other_wait (already_waiting and takeover_failed: pid, since, handle and options of the wait that runs);\n"
             "with --send-file: sent (also with replaced and gone); send_error with send_failed; queued if the worker was in a turn when the\n"
             "message was sent: the message then waits behind that turn, herdr cannot tell when its own turn\n"
             "starts, and the status may be from the turn before it;\n"
             "with --status-file: status, and status_file_age_seconds or status_error;\n"
+            f"request: the first line of the status if it begins with {REQUEST_MARK}, which is where a worker says\n"
+            "what it needs from its caller; with needs_you_now the line that ended the wait. --text prints it\n"
+            "third, and says so if the status has no such line: then what the worker asks stands somewhere in it;\n"
+            "status_changes, once a status of that file was reported: since (the time of that report),\n"
+            "new_or_changed and gone (each with entry, and under: the entries above it that it is nested in, or its\n"
+            "table's first row), both in the order of the status. An entry is compared together with what it\n"
+            "stands under, so one that moved is in both. entries and file. An entry is a list item, a table row,\n"
+            "a line of a code block or a paragraph. --text then\n"
+            f"prints these in place of the status, the gone ones cut to {GONE_CHARACTERS} characters, or\n"
+            "'status: unchanged since ...'; --full-status prints the whole status as the first report did.\n"
+            f"Only a report with the reason {' or '.join(REQUEST_REASONS)} counts as the last report: with the others the\n"
+            "caller does not act on the status, so the next report shows the same changes again. Requests and\n"
+            "status are noted as reported only after the report was written to standard output;\n"
             f"screen (last {SCREEN_LINES} lines) if {', '.join(SCREEN_REASONS)}, or if there is no status.\n"
             "\nexit status: 0 for every reason, 2 for a wrong handle or argument, 6 if herdr fails.\n"
             "\nexamples:\n"
@@ -564,9 +836,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--status-file", type=Path, default=None,
         help=(
-            f"file with a '## Status' section kept by the worker; its first {STATUS_LINES} lines are printed. "
-            f"While the worker is idle with a job, a first line of that section that begins '{REQUEST_MARK} (n)', "
-            "n a number, ends the wait with needs_you_now, once for each such line"
+            "file with a '## Status' section kept by the worker; it is printed whole, "
+            "and from the second report on only what changed (see status_changes below). "
+            f"The worker says what it needs in the section's first line: '{REQUEST_MARK}: nothing', or "
+            f"'{REQUEST_MARK} (n): <what>', n a number that goes up with each new request; it is printed as request. "
+            f"While the worker is idle with a job, a first line '{REQUEST_MARK} (n)' ends the wait with "
+            f"needs_you_now, once for each such line ('{REQUEST_MARK} YOU NOW (n)', the older form, is read the same)"
         ),
     )
     parser.add_argument(
@@ -597,7 +872,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--replace", action="store_true",
         help="take over from a wait that still runs for this worker, for example to wait with other limits",
     )
-    parser.add_argument("--text", action="store_true", help="print plain lines instead of JSON, the status as it is")
+    parser.add_argument("--text", action="store_true", help="print plain lines instead of JSON: the status as it is, or what changed in it since the last report")
+    parser.add_argument(
+        "--full-status", action="store_true",
+        help=(
+            "with --text: print the status whole, also when it was reported before. Use it when you no longer "
+            "hold the last report, as in a new session or after a compaction"
+        ),
+    )
     parser.add_argument("--herdr-binary", default=handoff_launcher.HERDR_DEFAULT)
     return parser
 
@@ -624,7 +906,8 @@ def main(argv: list[str] | None = None) -> int:
     def finish(result: dict[str, Any], *, with_report: bool = True) -> int:
         if with_report:
             result = report(result, status_file, binary)
-        print(as_text(result) if args.text else json.dumps(result, ensure_ascii=False))
+        print(as_text(result, full_status=args.full_status) if args.text else json.dumps(result, ensure_ascii=False))
+        sys.stdout.flush()  # so that a report that cannot be written fails here, before anything is noted
         return 0
 
     # Until its message is out, a wait that is asked to leave only notes it: the message must not be lost half-sent.
@@ -674,10 +957,13 @@ def main(argv: list[str] | None = None) -> int:
             )
             # From here on this wait reports what it saw; a wait that replaces it gets the lock when it ends.
             signal.signal(signal.SIGUSR1, signal.SIG_IGN)
-            # So the report is made, and its requests are noted, before the lock goes to the next wait.
-            result = report({**result, **sent}, status_file, binary)
+            # So the report is made and written out, and its requests and its status are noted, before the lock
+            # goes to the next wait.  A report that cannot be written notes nothing: the next wait shows it again.
+            result, section = report_and_section({**result, **sent}, status_file, binary)
+            finish(result, with_report=False)
             note_requests(result, status_file)
-        return finish(result, with_report=False)
+            note_status(result, status_file, section)
+        return 0
     except Replaced:
         return finish({**describe(worker, "replaced"), **sent}, with_report=False) if worker else 0
     except handoff.HandoffError as exc:
