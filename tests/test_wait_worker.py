@@ -560,3 +560,124 @@ def test_a_wait_asked_to_leave_while_it_sends_finishes_sending(world, capsys, mo
         assert wait_worker.main(["w1:p1"]) == 0
         result = json.loads(capsys.readouterr().out)
         assert result["reason"] == "replaced" and "sent" not in result
+
+
+def log_with(tmp_path, first_line):
+    log = tmp_path / "log.md"
+    log.write_text(f"# Log\n\n## Status\n\n{first_line}\nState: the review of the commit runs.\n\n## Notes\n")
+    return log
+
+
+def test_a_status_that_asks_now_ends_the_wait_of_a_worker_that_is_idle_with_a_job(world, tmp_path):
+    world.jobs, world.checks = [JOB], [[agent(status="working")], [agent()]]
+    log = log_with(tmp_path, "**NEEDS YOU NOW (2): may the branch take item 4's fix?**")
+
+    result = world.wait(status_file=log)
+
+    assert (result["reason"], result["waited_seconds"], result["waiting_for"]) == ("needs_you_now", 15, JOB)
+    assert result["request"] == "**NEEDS YOU NOW (2): may the branch take item 4's fix?**"
+
+
+def run_main(capsys, log, *options):
+    assert wait_worker.main(["w1:p1", "--status-file", str(log), *options]) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def test_a_request_is_reported_once_and_a_new_one_again(world, tmp_path, capsys):
+    world.jobs, world.checks = [JOB], [[agent()]]
+    log = log_with(tmp_path, "NEEDS YOU NOW (2): may the branch take item 4's fix?")
+    assert run_main(capsys, log)["reason"] == "needs_you_now"
+
+    again = world.wait(status_file=log, max_idle_seconds=300)  # the line still stands there: the answer is on its way
+    assert (again["reason"], again["waited_seconds"]) == ("waiting_too_long", 300)
+
+    log.write_text(log.read_text().replace("(2): may the branch take item 4's fix?", "(3): the rehearsal failed, go on?"))
+    assert world.wait(status_file=log)["request"] == "NEEDS YOU NOW (3): the rehearsal failed, go on?"
+
+
+def test_the_wait_alone_uses_no_request_up(world, tmp_path):
+    world.jobs, world.checks = [JOB], [[agent()]]
+    log = log_with(tmp_path, "NEEDS YOU NOW (2): may the branch take item 4's fix?")
+    assert world.wait(status_file=log)["reason"] == "needs_you_now"
+    assert world.wait(status_file=log)["reason"] == "needs_you_now" and wait_worker.reported_requests(log) == []
+
+
+def test_a_wait_that_is_replaced_after_it_saw_a_request_leaves_it_to_the_next_wait(world, tmp_path, capsys, monkeypatch):
+    world.jobs, world.checks = [JOB], [[agent()]]
+    log = log_with(tmp_path, "NEEDS YOU NOW (2): may the branch take item 4's fix?")
+    real_wait = wait_worker.wait
+
+    def asked_to_leave_right_after(*args, **options):
+        assert real_wait(*args, clock=lambda: world.now, sleep=world.sleep, **options)["reason"] == "needs_you_now"
+        raise wait_worker.Replaced
+
+    monkeypatch.setattr(wait_worker, "wait", asked_to_leave_right_after)
+    assert run_main(capsys, log)["reason"] == "replaced" and wait_worker.reported_requests(log) == []
+
+    monkeypatch.setattr(wait_worker, "wait", real_wait)
+    assert run_main(capsys, log, "--poll-seconds", "0.01")["request"].startswith("NEEDS YOU NOW (2)")
+
+
+def test_only_the_request_that_the_result_prints_is_used_up(world, tmp_path, capsys, monkeypatch):
+    log = log_with(tmp_path, "NEEDS YOU NOW (5): written after the status was read")
+    world.checks = [[agent()]]
+    monkeypatch.setattr(wait_worker, "read_status", lambda path: ("State: waits for the merge.", None))  # as read for the result
+
+    shown = run_main(capsys, log, "--settle-seconds", "0.01", "--poll-seconds", "0.01")
+
+    assert shown["reason"] == "stopped" and shown["status"] == "State: waits for the merge."
+    assert wait_worker.reported_requests(log) == []
+
+
+@pytest.mark.parametrize("ends_as", ["context_full", "blocked"])
+def test_a_result_that_the_caller_does_not_act_on_uses_no_request_up(world, tmp_path, capsys, ends_as):
+    log = log_with(tmp_path, "NEEDS YOU NOW (1): which of the two tables is the source?")
+    world.checks = [[agent(status="blocked" if ends_as == "blocked" else "idle")]]
+    world.screen = ["  ⎿  Context limit reached · /compact or /clear to continue"] if ends_as == "context_full" else ["a dialog"]
+
+    shown = run_main(capsys, log, "--settle-seconds", "0.01", "--poll-seconds", "0.01")
+
+    assert shown["reason"] == ends_as and shown["status"].startswith("NEEDS YOU NOW (1)")
+    assert wait_worker.reported_requests(log) == []
+    world.jobs, world.checks = [JOB], [[agent()]]  # it went on, and is idle with a job: the request is still to be reported
+    assert run_main(capsys, log)["reason"] == "needs_you_now"
+
+
+@pytest.mark.parametrize("first_line", [
+    "State: waits for its reviewers.",
+    "State: it needs you now (2), says the plan.",
+    "NEEDS YOU NOW: without a number",
+])
+def test_any_other_first_line_leaves_the_wait_as_it_was(world, tmp_path, first_line):
+    world.jobs, world.checks = [JOB], [[agent()]]
+    result = world.wait(status_file=log_with(tmp_path, first_line), max_idle_seconds=300)
+    assert result["reason"] == "waiting_too_long" and "request" not in result
+
+
+def test_a_request_does_not_end_the_wait_while_the_worker_works_and_is_no_new_reason_without_a_job(world, tmp_path):
+    log = log_with(tmp_path, "NEEDS YOU NOW (1): which of the two tables is the source?")
+    world.checks = [[agent(status="working")], [agent(status="working")], [agent()]]
+
+    result = world.wait(status_file=log)  # no job: an ordinary stop, whose report has the status
+
+    assert (result["reason"], result["waited_seconds"]) == ("stopped", 2 * 15 + 45) and "request" not in result
+
+
+def test_a_request_that_any_report_showed_is_not_reported_again(world, tmp_path, capsys):
+    log = log_with(tmp_path, "NEEDS YOU NOW (1): which of the two tables is the source?")
+    world.checks = [[agent()]]
+    assert wait_worker.main(["w1:p1", "--status-file", str(log), "--settle-seconds", "0.01", "--poll-seconds", "0.01"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["reason"] == "stopped" and shown["status"].startswith("NEEDS YOU NOW (1)")
+
+    world.jobs = [JOB]  # the worker went on, and is idle with a job; the line was not taken out
+    assert world.wait(status_file=log, max_idle_seconds=300)["reason"] == "waiting_too_long"
+
+
+def test_main_reports_a_request_with_its_line(world, capsys, tmp_path):
+    world.jobs, world.checks = [JOB], [[agent()]]
+    log = log_with(tmp_path, "NEEDS YOU NOW (4): the data of 12-28 is missing on the box")
+    assert wait_worker.main(["w1:p1", "--status-file", str(log), "--text"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("reason: needs_you_now (idle with background jobs, and the first line of its status asks")
+    assert "request: NEEDS YOU NOW (4): the data of 12-28 is missing on the box" in out and f"waiting_for: {JOB}" in out

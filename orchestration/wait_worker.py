@@ -26,7 +26,17 @@ One wait per worker: a second one for the same worker reports ``already_waiting`
 and ends, unless it is told to replace the first.  Two waits end at the same moment
 and wake their caller twice.  The lock is a file per worker under
 ``~/.local/state/agents/wait_worker``, held while the wait runs, with a record beside
-it that says which process holds it.  Nothing else is written.
+it that says which process holds it.
+
+A worker that is idle with a job may need its caller before the job ends.  Its stop
+does not end the wait, so it says so in the file that the caller reads anyway: the
+first line of its status section begins with ``NEEDS YOU NOW (n)``.  The wait then
+ends with a reason of its own, once for each such line: which lines it has reported
+is kept in a file per status file in the same folder, so that a later wait, or one
+that takes over, does not report a request again that still stands there.  A line
+counts as reported only when a wait prints it with a reason that has the caller act
+on the status, and only once that wait can no longer be replaced: a wait that is
+asked to leave, or one that ends on a full context or a dialog, uses no request up.
 
 Without ``--send-file`` it sends nothing to the worker.  With it, this wait takes the
 place of one that runs: that one may already have seen the worker idle, and would
@@ -38,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -59,6 +70,10 @@ REASONS = {
     "gone": "the pane has closed or its agent has exited",
     "reviewers_idle": "idle with background jobs, but none of its reviewers has worked for --reviewers-idle-minutes",
     "waiting_too_long": "idle for --max-idle-minutes, but its background jobs still run",
+    "needs_you_now": (
+        "idle with background jobs, and the first line of its status asks for the caller now (request); "
+        "reported once for each such line"
+    ),
     "already_waiting": "another wait for this worker still runs and will report (other_wait); this one did not wait, and sent nothing",
     "takeover_failed": (
         "the wait that runs was asked to leave and did not in time, but may leave yet; this one sent nothing and "
@@ -90,6 +105,12 @@ HELPER_START_SECONDS = 60
 HELPERS = ("codex", "codex-code-mode-host", "node_repl", "caffeinate")
 SHELL_COMMAND = re.compile(r"^(?:\S*/)?(?:ba|z|da)?sh\s+-\w*c\b")
 STATUS_HEADING = re.compile(r"^#{1,3}\s+Status\s*$", re.IGNORECASE)
+REQUEST_MARK = "NEEDS YOU NOW"
+# The mark may stand behind list or emphasis marks, and is followed by the number of the request.
+REQUEST_LINE = re.compile(rf"^[\s>*_`-]*{REQUEST_MARK}\s*\(\s*\d+\s*\)")
+REQUESTS_KEPT = 50
+# With these reasons the caller acts on the status that is printed, so a request in it has reached the caller.
+REQUEST_REASONS = ("stopped", "needs_you_now")
 
 
 def list_agents(binary: str) -> list[dict[str, Any]]:
@@ -320,6 +341,48 @@ def read_status(path: Path) -> tuple[str | None, str | None]:
     return "\n".join(kept), None
 
 
+def request_in(status: str | None) -> str | None:
+    """Return the first line of this status section if it asks for the caller now."""
+    first = status.splitlines()[0].strip() if status else ""
+    return first if REQUEST_LINE.match(first) else None
+
+
+def _requests_path(status_file: Path) -> Path:
+    return LOCK_DIR / f"requests-{hashlib.sha256(str(status_file.resolve()).encode()).hexdigest()[:16]}.json"
+
+
+def reported_requests(status_file: Path) -> list[str]:
+    """Return the request lines of this status file that a wait has reported."""
+    try:
+        kept = json.loads(_requests_path(status_file).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [line for line in kept if isinstance(line, str)] if isinstance(kept, list) else []
+
+
+def remember_request(status_file: Path, line: str) -> None:
+    """Note that this request line was reported.  A note that cannot be written costs one more report."""
+    kept = [other for other in reported_requests(status_file) if other != line]
+    try:
+        LOCK_DIR.mkdir(parents=True, exist_ok=True)
+        _requests_path(status_file).write_text(json.dumps([*kept, line][-REQUESTS_KEPT:], ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def note_requests(result: dict[str, Any], status_file: Path | None) -> None:
+    """Note the requests that this result shows its caller, if its reason has the caller act on the status.
+
+    They are taken from the result itself, the line that ended the wait and the status as it is printed, not
+    from the file once more: the file may have changed since.  To be called when the wait can no longer be
+    replaced and still holds its lock: a wait that leaves prints no request, and must use none up.
+    """
+    if status_file is None or result["reason"] not in REQUEST_REASONS:
+        return
+    for request in dict.fromkeys(filter(None, (result.get("request"), request_in(result.get("status"))))):
+        remember_request(status_file, request)
+
+
 def no_agent(handle: str, agents: list[dict[str, Any]]) -> handoff.HandoffError:
     live = ", ".join(f"{a['pane_id']} ({a.get('terminal_title_stripped') or a.get('agent')})" for a in agents)
     return handoff.HandoffError(f"no agent in {handle}; live agents: {live or 'none'}", 2)
@@ -336,12 +399,16 @@ def wait(
     handle: str, *, binary: str = handoff_launcher.HERDR_DEFAULT, poll_seconds: float = 15,
     settle_seconds: float = 45, max_idle_seconds: float = 5400,
     reviewers_idle_seconds: float = 600, worker: dict[str, Any] | None = None,
+    status_file: Path | None = None,
     clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Block until the worker stops; return the reason and its last agent record.
 
     ``worker`` is its agent record if the caller has found it already: the wait then
-    follows that terminal, and a worker that has disappeared since is ``gone``.
+    follows that terminal, and a worker that has disappeared since is ``gone``.  With
+    ``status_file``, a worker that is idle with a job ends the wait when the first line
+    of its status asks for the caller now and no wait has reported that line.  The
+    caller notes the line as reported once it is sure to print it (``note_requests``).
     """
     started = clock()
     waiting_for: str | None = None
@@ -353,7 +420,7 @@ def wait(
         assert worker is not None
         result = {
             **describe(worker, reason),
-            "waiting_for": waiting_for if reason in ("reviewers_idle", "waiting_too_long") else None,
+            "waiting_for": waiting_for if reason in ("reviewers_idle", "waiting_too_long", "needs_you_now") else None,
             "waited_seconds": round(clock() - started),
         }
         if reason == "reviewers_idle":
@@ -402,6 +469,9 @@ def wait(
                     return outcome("context_full" if context_is_full(end_of_screen) else "stopped")
             else:
                 stopped_since = None
+                request = request_in(read_status(status_file)[0]) if status_file is not None else None
+                if request is not None and request not in reported_requests(status_file):
+                    return {**outcome("needs_you_now"), "request": request}
                 reviewers = reviewers_of(worker, agents)
                 if not reviewers or any(a.get("agent_status") == "working" for a in reviewers):
                     reviewers_idle_since = None
@@ -437,7 +507,7 @@ def as_text(result: dict[str, Any]) -> str:
         f"reason: {result['reason']} ({result['meaning']})",
         f"worker: {result['handle']} {result.get('title') or ''}".rstrip(),
     ]
-    for key in ("sent", "queued", "send_error", "waited_seconds", "waiting_for", "status_file_age_seconds", "status_error"):
+    for key in ("sent", "queued", "send_error", "waited_seconds", "waiting_for", "request", "status_file_age_seconds", "status_error"):
         if result.get(key) is not None:
             lines.append(f"{key}: {result[key]}")
     if result.get("reviewers"):
@@ -475,6 +545,7 @@ def build_parser() -> argparse.ArgumentParser:
             + "".join(f"  {name:<21} {meaning}\n" for name, meaning in SEND_ERRORS.items())
             + "\nother fields: handle, title, waited_seconds, waiting_for (if jobs still run),\n"
             "reviewers (reviewers_idle only: handle, agent and status of each);\n"
+            "request (needs_you_now only: the line of the status that asks);\n"
             "other_wait (already_waiting and takeover_failed: pid, since, handle and options of the wait that runs);\n"
             "with --send-file: sent (also with replaced and gone); send_error with send_failed; queued if the worker was in a turn when the\n"
             "message was sent: the message then waits behind that turn, herdr cannot tell when its own turn\n"
@@ -492,7 +563,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("handle", help="the worker's pane ID (as spawn_worker.sh prints it) or agent name")
     parser.add_argument(
         "--status-file", type=Path, default=None,
-        help=f"file with a '## Status' section kept by the worker; its first {STATUS_LINES} lines are printed",
+        help=(
+            f"file with a '## Status' section kept by the worker; its first {STATUS_LINES} lines are printed. "
+            f"While the worker is idle with a job, a first line of that section that begins '{REQUEST_MARK} (n)', "
+            "n a number, ends the wait with needs_you_now, once for each such line"
+        ),
     )
     parser.add_argument(
         "--max-idle-minutes", type=_positive, default=90,
@@ -595,10 +670,14 @@ def main(argv: list[str] | None = None) -> int:
                 args.handle, binary=binary, poll_seconds=args.poll_seconds,
                 settle_seconds=args.settle_seconds, max_idle_seconds=args.max_idle_minutes * 60,
                 reviewers_idle_seconds=args.reviewers_idle_minutes * 60, worker=worker,
+                status_file=status_file,
             )
             # From here on this wait reports what it saw; a wait that replaces it gets the lock when it ends.
             signal.signal(signal.SIGUSR1, signal.SIG_IGN)
-        return finish({**result, **sent})
+            # So the report is made, and its requests are noted, before the lock goes to the next wait.
+            result = report({**result, **sent}, status_file, binary)
+            note_requests(result, status_file)
+        return finish(result, with_report=False)
     except Replaced:
         return finish({**describe(worker, "replaced"), **sent}, with_report=False) if worker else 0
     except handoff.HandoffError as exc:
