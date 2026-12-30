@@ -70,6 +70,13 @@ def stream_with_config(
     timeout: float | None = DEFAULT_TIMEOUT_SECONDS,
 ) -> Iterator[AgentStreamEvent]:
     """Stream one configured agent run."""
+    if config.web_only or config.claude_output_schema is not None:
+        # Only the blocking runner applies these. Without web_only's flags the agent would have all its tools.
+        yield AgentStreamEvent(
+            kind="error",
+            payload={"message": "web_only and claude_output_schema are not supported when streaming; use run_with_config"},
+        )
+        return
     if config.agent == coding_agents_cli.AgentType.CODEX:
         yield from _stream_codex(prompt, config, timeout=timeout)
     elif config.agent == coding_agents_cli.AgentType.CLAUDE:

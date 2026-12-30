@@ -27,7 +27,7 @@ This file provides guidance to AI coding agents (Claude Code, Codex, OpenClaw, H
 ## Architecture (details: docs/architecture.md)
 
 - **`env.build_env()`** — sources `~/.zshenv` + `~/.config/secrets.env` into an env dict for `subprocess.run(env=...)`; the single entry point for PATH/API keys under launchd/cron.
-- **`coding_agents_cli`** — unified blocking interface for the three agent CLIs: `AgentConfig` dataclass (all options, including native-review routing, are agent-name-prefixed), `run_with_config()`, `run_with_config_and_fallback()` (Codex → Claude → Gemini). `run_background()` + `detached_status()` start a run in a freshly spawned Python process (no fork, so safe from threaded servers) and read its state back from the result files.
+- **`coding_agents_cli`** — unified blocking interface for the three agent CLIs: `AgentConfig` dataclass (all options, including native-review routing, are agent-name-prefixed; shared by the agents are only `auto_approve`, `auto_mode` and `web_only`, which leaves an agent nothing but web search and pages), `run_with_config()`, `run_with_config_and_fallback()` (Codex → Claude → Gemini). `run_background()` + `detached_status()` start a run in a freshly spawned Python process (no fork, so safe from threaded servers) and read its state back from the result files.
 - **`coding_agents_streaming`** / **`claude_print_streaming`** / **`claude_pty_wrapper_streaming`** — same agents, yielding `AgentStreamEvent`s as the process runs.
 - **`openrouter`** / **`deepseek`** — small, self-contained, stdlib-only chat-completion clients (deliberately share no code).
 - **`openclaw`** — messaging wrapper over the `openclaw` CLI (`send_message` / `send_discord`); no network call or token in this repo.
@@ -42,5 +42,6 @@ This file provides guidance to AI coding agents (Claude Code, Codex, OpenClaw, H
 - Streaming `claude -p` lives in `claude_print_streaming` (`--output-format stream-json --verbose`); `claude_pty_wrapper_streaming` stays wrapper-only as the `claude_use_pty_wrapper=True` opt-in — do not switch that module to `claude -p`, and share flags through `coding_agents_cli.build_claude_flag_args`.
 - Gemini dispatches to the `agy` CLI (not `gemini`, default `gemini-4-hydrogen-high`), passing `--model <id>` explicitly (`agy` ignores `ANTIGRAVITY_MODEL`) and passing the prompt via a temp file (`--print "$(cat ...)"`) to avoid `ARG_MAX` limits.
 - New runners or wrappers must call `agents.env.build_env()` for their subprocess env — never construct one ad hoc — so cron/LaunchAgent execution keeps working.
+- An unattended run that only has to look things up and judge, above all one that reads text from strangers, uses `web_only=True`. Codex's read-only sandbox is not enough: it leaves the tools of the connected account (mail, Drive, wallet). Blocking runner only.
 - Add new agent options to `AgentConfig` with the agent-name prefix and resolve defaults in `__post_init__`; do not introduce parallel kwargs on `run_with_config`.
 - Free-model list lives in `data/openrouter_free_models.txt` (one model id per line); `openrouter.py` reads it relative to its own file.

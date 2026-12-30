@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from agents import claude_pty_wrapper_streaming
 from agents import coding_agents_cli
 from agents import coding_agents_streaming as streaming
@@ -412,3 +414,12 @@ def test_stream_claude_forwards_auto_mode(monkeypatch):
     list(streaming.stream_with_config("hello", _config("claude", auto_mode=True)))
 
     assert seen["auto_mode"] is True
+
+
+@pytest.mark.parametrize("options", [{"agent": "claude", "web_only": True}, {"agent": "codex", "web_only": True},
+                                     {"agent": "claude", "claude_output_schema": {"type": "object"}}])
+def test_streaming_refuses_options_that_only_the_blocking_runner_applies(monkeypatch, options):
+    monkeypatch.setattr(streaming, "_stream_claude", lambda *a, **k: pytest.fail("started"))
+    monkeypatch.setattr(streaming, "_stream_codex", lambda *a, **k: pytest.fail("started"))
+    event, = streaming.stream_with_config("look it up", coding_agents_cli.AgentConfig(**options))
+    assert event.kind == "error" and "run_with_config" in event.payload["message"]
