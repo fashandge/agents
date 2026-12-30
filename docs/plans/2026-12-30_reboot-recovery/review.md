@@ -4,7 +4,7 @@
 
 NEEDS: nothing
 
-**State (2026-12-30 13:09):** built on `reboot-recovery` in both worktrees. Astra's review of the commits is in round 4 of 8: three rounds of REVISE for the code (9, 7 and 6 findings, the later ones all edge cases of the deletion) and for the skill (6, 3 and 1), all fixed and committed. 971 tests pass in `agents`. A first trial of rehearsal R1 went through: the run went on after the simulated restart, with each step once ("R1, trial" below). Not yet done: the rehearsals on the final commits (R1 to R4), "Going live", the merge. Nothing is installed, and nothing live is changed.
+**State (2026-12-30 13:19):** built on `reboot-recovery` in both worktrees. **The skill is approved by Astra** (round 4, commit `24f67a8`). The code is in round 5 of 8: four rounds of REVISE (9, 7, 6 and 4 findings, the later ones all edge cases of the deletion), all fixed and committed. 975 tests pass in `agents`. A first trial of rehearsal R1 went through: the run went on after the simulated restart, with each step once ("R1, trial" below). Not yet done: the rehearsals on the final commits (R1 to R4), "Going live", the merge. Nothing is installed, and nothing live is changed.
 
 - **Reviewers (orchestrator's decision, 2026-12-30):** Astra alone, for the plan and the commits; Neon has no quota until 2027-01-02 23:40 UTC and joins only if rounds are left then. Where Q47 and section 22 say "reviewers", Astra's approval counts. The tests of the cleanup show it refusing each thing that it must not delete.
 - **The two questions, in short:** "The answer" below.
@@ -13,6 +13,7 @@ NEEDS: nothing
 - **Going live:** not written yet; nothing installed; not rehearsed. A merge alone changes nothing live.
 - **Made outside the worktrees:** `~/worktrees/reboot-recovery/scratch/` (my scripts) and `~/worktrees/reboot-recovery/rehearsal/` (throwaway folders); a herdr session of its own, `reboot-rehearsal` (`~/.config/herdr/sessions/reboot-rehearsal/`), running under a tmux server of the same name. All go when the item is closed.
 - **The box (orchestrator, 2026-12-30):** item 25 (unindexed-returns) has its worker in the box's default herdr session, with long jobs. I never stop or restart the box or that server without the orchestrator's word; my rehearsals there stay in a herdr session of my own; heavy jobs share `flock /tmp/heavy-job.lock`. The real restart (Q48) is asked for with a `NEEDS (n)` first.
+- **On the box, mine:** a herdr session of its own, `reboot-rehearsal`, with its client under a tmux server of the same name there; the Mac's rehearsal herdr had made that session by itself through herdr's saved machine. No worktree, no worker yet. The box restarted by itself at 12:22 (its idle stop, then item 25's start). In the rehearsal's panes the box is named `oci-box-rehearsal` and the name `oci-box` is refused, so nothing of a rehearsal reaches the default session there.
 - **On the box at 11:28:** woken by me with `box up` for a read-only look; no agents, no worktrees, night check `free`. Nothing made there.
 - **What was built:** `roadmap_run.sh` (who holds a run; the wake-up), `item_cleanup.sh` (record and clean up what an item made, here or on a host), the wait's reason `restarted`, the status view's form `- 8 (one-table): …` in `edit_roadmap_lines.sh`, a launchd job as a template (`scripts/launchd/`, `docs/roadmap-run-wake.md`), and the skill's text: "After a restart", the cleanup in "Worktrees", item names, the `rm` rule. "Built" below has the details and where it differs from the plan.
 - **The automatic permission check stopped one command of mine** (12:05): a first try of the cleanup on throwaway folders under `~/worktrees`. I did not repeat it; the tests run in pytest's temporary folders with a home of their own. The rehearsal R2 needs such a run on real throwaway folders: if the check stops it again, that is a `NEEDS (n)`.
@@ -201,3 +202,18 @@ Commit `ee59387`. **VERDICT: REVISE**, six blockers, all in the cleanup. All fix
 Commit `2c9708d`. **VERDICT: REVISE**, one major. Taken.
 
 1. [major] Landing the log once more leaves it changed again (point 6 of the worker's list, and the line about the step's check). **FIXED.** The log's last commit is an exception to both: the worker makes the status final before the commit and writes nothing after the push; the orchestrator sees the commit on `origin/main` and writes it into the roadmap.
+
+## Code, round 4 — gpt-6.3-astra (high), 2026-12-30 13:10
+
+Commit `67d0bd5`. **VERDICT: REVISE**, three blockers and one major. All fixed, each with a test.
+
+1. [blocker] A backup that was moved and recorded again kept its old path on record. **FIXED.** The record follows the object to its new place.
+2. [blocker] The guard for a host's checkout named the path, not the object. **FIXED.** It carries device and inode, and the host's last look compares them.
+3. [blocker] A stash in a bare repository. **FIXED.** `refs/stash` is asked for in every repository.
+4. [major] The item's empty folder was removed without the protections, on the host after the lock. **FIXED.** It stays while any record names it or a process sits in it, and on the host it is removed under the lock.
+
+Two more, from my own read of the deletion code: the sessions and helpers that a cleanup passes over are passed over for the item's folder too (the idle worker still has the removed worktree as its working folder); and a worktree on no branch at all is not handed over.
+
+## Skill, round 4 — gpt-6.3-astra (high), 2026-12-30 13:10
+
+Commit `24f67a8`. **VERDICT: APPROVE. No findings.** Session `01a2c89f-3ba1-7153-ae8b-724412684b67`, pane `w40:p31`; the pane stays open until the merge.

@@ -102,7 +102,7 @@ def clean(
                 removed = removed or not dry_run
                 result["deleted"].append({**entry, **({"would": "remove checkout"} if dry_run else outcome)})
     if removed:
-        result.update(on_machine(host, "finish", item=item))
+        result.update(on_machine(host, "finish", item=item, idle_sessions=idle_sessions or [], helpers=helpers or []))
     result["freed_bytes"] = sum(entry["bytes"] for entry in result["deleted"])
     return {**({"host": host} if host else {}), **result}
 
@@ -154,6 +154,8 @@ def as_text(action: str, result: dict[str, Any]) -> str:
     folder = result.get("item_folder") or {}
     if folder.get("removed"):
         lines.append(f"the item's folder {folder['path']} is removed")
+    if folder.get("kept_because"):
+        lines.append(f"the item's folder {folder['path']} is empty and stays: {folder['kept_because']}")
     for left in folder.get("not_recorded", []):
         lines.append(f"not recorded, and so not touched: {left['path']}  {human(left['bytes'])}")
     if result.get("helpers_you_could_name"):

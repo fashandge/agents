@@ -249,7 +249,19 @@ def _record(item, path, kind, repo, branch, note):
         if same_path(entry, path):
             if entry["kind"] != kind or (kind in ("worktree", "checkout") and entry.get("branch") != branch):
                 raise Refused(path + " is recorded for this item as " + entry["kind"] + (" on " + str(entry.get("branch")) if entry.get("branch") else "") + ": one path has one record")
-            return {"recorded": path, "kind": kind, "changed": False}
+            if entry["path"] == path:
+                return {"recorded": path, "kind": kind, "changed": False}
+            # The recorded object, at another place or in another spelling now: the record follows it.  Left at the
+            # old path, a backup that was moved would have no record where it is.
+            before = entry["path"]
+            entry.update(path=path, **identity(path), moved_from=before, recorded_at=now())
+            write_record(mine)
+            result = {"recorded": path, "kind": kind, "changed": True, "moved_from": before}
+            if kind == "backup":
+                misplaced = backup_in_an_emptied_folder(path, [mine] + other_records(item))
+                if misplaced:
+                    result["misplaced"] = misplaced
+            return result
     for other in other_records(item):
         for entry in other["paths"]:
             if same_path(entry, path) and not (kind == entry["kind"] == "worktree" and entry.get("branch") != branch):
@@ -263,18 +275,26 @@ def _record(item, path, kind, repo, branch, note):
             entry[key] = value
     result = {"recorded": path, "kind": kind, "changed": True}
     if kind == "backup":
-        around = [
-            e["path"] for r in [mine] + other_records(item) for e in r["paths"]
-            if e["kind"] in EMPTIED + ("worktree", "checkout") and e["path"] != path and under(path, e["path"])
-        ]
-        if around:
-            result["misplaced"] = (
-                "it lies inside " + around[0] + ", which the cleanup empties. It is protected there; move it beside the data "
-                "that it backs up and record it again"
-            )
+        misplaced = backup_in_an_emptied_folder(path, [mine] + other_records(item))
+        if misplaced:
+            result["misplaced"] = misplaced
     mine["paths"].append(entry)
     write_record(mine)
     return result
+
+
+def backup_in_an_emptied_folder(path, records):
+    """Say where a backup lies that it should not: inside a folder that a cleanup empties."""
+    around = [
+        e["path"] for r in records for e in r["paths"]
+        if e["kind"] in EMPTIED + ("worktree", "checkout") and e["path"] != path and under(path, e["path"])
+    ]
+    if not around:
+        return None
+    return (
+        "it lies inside " + around[0] + ", which the cleanup empties. It is protected there; move it beside the data "
+        "that it backs up and record it again"
+    )
 
 
 def same_path(entry, path):
@@ -520,13 +540,14 @@ def repository_work(path, refs, bare=False):
         changed = [entry for entry in git(path, "status", "--porcelain", "-z", "--untracked-files=normal", "--no-renames").split("\0") if entry]
         if changed:
             work.append(str(len(changed)) + " file(s) changed or unknown to git")
-        stashes = len(git(path, "stash", "list").splitlines())
-        if stashes:
-            work.append(str(stashes) + " stash(es)")
         # What git ignores here it does not report, and a folder among it can be a repository with work of its own.
         nested = ignored_repositories(path, refs)
         if nested:
             work.append("among its ignored files: " + "; ".join(inside + " (" + why + ")" for inside, why in sorted(nested.items())))
+    # A stash is a ref of the repository, with or without a work tree: a bare repository keeps the one that a
+    # worktree of it made.
+    if git(path, "rev-parse", "--verify", "--quiet", "refs/stash", nothing=(1,)).strip():
+        work.append("stashed changes (refs/stash)")
     if git(path, "worktree", "list", "--porcelain").count("worktree ") > 1:
         work.append("worktrees of its own (git worktree list)")
     names = {}
@@ -810,6 +831,9 @@ def guard_faults(guard):
     ``guard`` is what ``look`` judged: the item, the path, and the options of that look.
     """
     try:
+        now_there = identity(guard["path"])
+        if (now_there["dev"], now_there["ino"]) != (guard.get("dev"), guard.get("ino")):
+            return ["it is another object than the one that the cleanup judged: somebody removed that one and made this"]
         again = look(
             guard["item"], guard.get("idle_sessions", ()), guard.get("helpers", ()), guard.get("discard_ignored", False),
             guard.get("main_branch", "main"), only=guard["path"],
@@ -874,7 +898,7 @@ def _clean(item, idle_sessions, helpers, discard_ignored, main_branch, dry_run, 
             continue
         if action == "remove checkout":
             # Its removal belongs to the machine that has the repository: it is handed the guard for the last look.
-            checkouts.append({"path": path, "kind": "checkout", "bytes": one["bytes"], "repo": one.get("repo"), "branch": one.get("branch"), "guard": {"item": item, "path": path, **options}})
+            checkouts.append({"path": path, "kind": "checkout", "bytes": one["bytes"], "repo": one.get("repo"), "branch": one.get("branch"), "guard": {"item": item, "path": path, **{key: identity(path)[key] for key in ("dev", "ino")}, **options}})
             continue
         if dry_run:
             would = {"path": path, "kind": one["kind"], "bytes": one["bytes"] - sum(a["bytes"] for a in one.get("around", [])), "would": action}
@@ -918,7 +942,7 @@ def _clean(item, idle_sessions, helpers, discard_ignored, main_branch, dry_run, 
         "freed_bytes": sum(d["bytes"] for d in deleted), "helpers_you_could_name": plan["helpers_you_could_name"], "notes": plan["notes"],
     }
     if not dry_run:
-        result.update(_finish(item))
+        result.update(_finish(item, idle_sessions, helpers, herdr))
     else:
         result["item_folder"] = folder_left(item, would_go=[d["path"] for d in deleted] + [c["path"] for c in checkouts])
     return result
@@ -936,8 +960,9 @@ def hand_over(item, one, main_branch):
         on = git(path, "symbolic-ref", "--short", "--quiet", "HEAD", nothing=(1,)).strip()
     except Unknown:
         return {}
-    if on == branch:
-        return {}  # the folder is still on the item's branch: it stays for another reason, and so does the branch
+    if not on or on == branch:
+        # Still on the item's branch, or on none: it stays for another reason, and so do the branch and the record.
+        return {}
     if run(["git", "-C", repo, "merge-base", "--is-ancestor", "refs/heads/" + branch, "refs/heads/" + main_branch]).returncode != 0:
         return {}
     done = run(["git", "-C", repo, "branch", "-d", branch])
@@ -965,13 +990,13 @@ def folder_left(item, would_go=()):
     return {"path": folder, "there": True, "not_recorded": left}
 
 
-def finish(item):
+def finish(item, idle_sessions=(), helpers=(), herdr="herdr"):
     """After the deletions: forget the records of what is gone, and remove the item's folder if nothing is in it."""
     with locked(item):
-        return _finish(item)
+        return _finish(item, idle_sessions, helpers, herdr)
 
 
-def _finish(item):
+def _finish(item, idle_sessions=(), helpers=(), herdr="herdr"):
     mine = read_record(item)
     mine["paths"] = [entry for entry in mine["paths"] if os.path.lexists(entry["path"])]
     mine["kept"] = [entry for entry in mine["kept"] if os.path.lexists(entry["path"])]
@@ -982,10 +1007,36 @@ def _finish(item):
         os.unlink(record_file(item))  # nothing is recorded any more: the item is done here
     folder = left["path"]
     if left["there"] and not os.path.islink(folder) and not os.listdir(folder):
-        os.rmdir(folder)
-        left["there"] = False
-        left["removed"] = True
+        stays = folder_faults(item, idle_sessions, helpers, herdr)
+        if stays:
+            left["kept_because"] = "; ".join(stays)
+        else:
+            os.rmdir(folder)
+            left["there"] = False
+            left["removed"] = True
     return {"item_folder": left, "still_recorded": [{"path": entry["path"], "kind": entry["kind"]} for entry in mine["paths"]]}
+
+
+def folder_faults(item, idle_sessions=(), helpers=(), herdr="herdr"):
+    """Say why the item's own folder, though empty, must stay: somebody recorded or kept it, or a process sits in it.
+
+    The sessions and helpers that the cleanup was told to pass over are passed over here too: the item's idle worker
+    still has the worktree that is gone as its working folder.
+    """
+    folder = os.path.join(home(), "worktrees", item)
+    faults = []
+    try:
+        records = [read_record(item)] + other_records(item) if os.path.exists(record_file(item)) else other_records(item)
+        for one in records:
+            for entry in one["paths"] + one["kept"]:
+                if under(entry["path"], folder) or under(folder, entry["path"]):
+                    faults.append("item " + one["item"] + " has " + entry["path"] + " on record")
+        using, _ = Users(idle_sessions, helpers, herdr).of(folder)
+        if using:
+            faults.append("in use: " + "; ".join("PID " + str(u["pid"]) + " " + u["command"] + " " + u["uses"] for u in using[:3]))
+    except (Unknown, Refused, OSError) as exc:
+        faults.append("it could not be looked at: " + str(exc))
+    return faults
 
 
 ACTIONS = {"record": record, "keep": keep, "list": listing, "look": look, "clean": clean, "finish": finish}

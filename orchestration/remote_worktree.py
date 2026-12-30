@@ -129,8 +129,14 @@ if action == "delete":
                 print(json.dumps({"deleted": False, "guard": faults}))
                 sys.exit(0)
             shutil.rmtree(path)
-    else:
-        shutil.rmtree(path)
+            # The item's folder, if it is empty now, goes under the same lock and only if nothing protects it.
+            left = sorted(os.listdir(folder))
+            kept = [] if left else checks["folder_faults"](guard["item"], guard.get("idle_sessions", ()), guard.get("helpers", ()))
+            if not left and not kept:
+                os.rmdir(folder)
+            print(json.dumps({"deleted": True, "left_in_item_folder": left, **({"item_folder_kept_because": kept} if kept else {})}))
+            sys.exit(0)
+    shutil.rmtree(path)
     left = sorted(os.listdir(folder))
     if not left:
         os.rmdir(folder)
@@ -305,6 +311,8 @@ def remove(
     if not result["deleted"]:
         raise refuse(f"nothing was deleted: {seen['path']} on {host} changed during the check, run the command again")
     outcome = {"removed": seen["path"], "left_in_item_folder": result["left_in_item_folder"], "branch_deleted": False}
+    if result.get("item_folder_kept_because"):
+        outcome["item_folder_kept_because"] = result["item_folder_kept_because"]
     if here is not None:
         try:
             _git(repo, "branch", "-d", branch)

@@ -890,6 +890,44 @@ def test_a_record_of_another_item_waits_while_a_cleanup_holds_the_lock(mac):
     assert done and done[0]["changed"]
 
 
+def test_a_backup_that_was_moved_and_recorded_again_is_protected_where_it_is_now(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    moved = scratch / "table.before.db"
+    backup.rename(moved)
+    said = record("prices", moved, "backup")
+    assert said["changed"] and said["moved_from"] == str(backup) and "which the cleanup empties" in said["misplaced"]
+    listed = [entry["path"] for entry in call("list", "prices")["items"][0]["paths"]]
+    assert str(moved) in listed and str(backup) not in listed
+    result = clean()
+    assert moved.read_text() == "the table before\n" and not (scratch / "prompt.txt").exists()
+    assert kept(result)[str(moved)] == "a backup: the user's to delete"
+
+
+def test_a_stash_in_a_repository_without_a_work_tree_keeps_it(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    bare = scratch / "origin.git"
+    git(mac.home, "clone", "--quiet", "--bare", str(mac.repo), str(bare))
+    assert str(scratch) in deleted(clean("prices", "--dry-run"))  # as it is, it holds nothing of its own
+    git(bare, "update-ref", "refs/stash", git(bare, "rev-parse", "main"))
+    result = clean()
+    assert bare.exists() and "stashed changes (refs/stash)" in kept(result)[str(bare)]
+
+
+def test_the_items_empty_folder_stays_while_a_process_sits_in_it_or_another_item_has_it_on_record(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    sitter = mac.process("import time; print('ready', flush=True); time.sleep(60)", cwd=folder)
+    sitter.stdout.readline()
+    result = clean()
+    assert not worktree.exists() and not scratch.exists() and folder.exists()
+    assert f"PID {sitter.pid} " in result["item_folder"]["kept_because"]
+    sitter.kill()
+    sitter.wait()
+    time.sleep(0.3)
+    assert record("dates", folder, "scratch")["changed"]
+    again = clean()
+    assert folder.exists() and f"item dates has {folder} on record" in again["item_folder"]["kept_because"]
+
+
 # ---- the command
 
 
@@ -1044,6 +1082,26 @@ def test_a_clone_with_work_inside_a_checkouts_cache_folder_keeps_it(hosted):
     commit(hidden, "work.txt")
     result = clean("prices", "--remote-host", "oci-box")
     assert (hidden / "work.txt").exists() and "a repository with work of its own" in kept(result)[str(checkout)]
+
+
+def test_a_checkout_that_was_removed_and_made_again_is_not_the_one_that_was_judged(hosted, box, monkeypatch):
+    """The guard names the object, not only the path: a new checkout at the same path does not go by an old judgment."""
+    repo, folder, checkout, scratch, trial, backup = hosted
+    remove = remote_worktree.remove
+    replaced = []
+
+    def replace_first(host, repository, item, branch, main_branch, discard_ignored, guard=None, dry_run=False):
+        if not replaced:
+            old = box / "worktrees" / "prices" / "old-package"
+            checkout.rename(old)
+            subprocess.run(["cp", "-R", str(old), str(checkout)], check=True)  # the same contents, another object
+            replaced.append(old)
+        return remove(host, repository, item, branch, main_branch, discard_ignored, guard=guard, dry_run=dry_run)
+
+    monkeypatch.setattr(remote_worktree, "remove", replace_first)
+    result = clean("prices", "--remote-host", "oci-box")
+    assert replaced and (checkout / "two").exists()
+    assert "another object than the one that the cleanup judged" in kept(result)[str(checkout)]
 
 
 def second_checkout(hosted, box, tmp_path):
