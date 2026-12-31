@@ -56,7 +56,8 @@ class Unknown(Exception):
 
 def git(*arguments, nothing=()):
     """Return the output.  Only an exit status in "nothing" means that there is none; any other failure ends the look."""
-    done = subprocess.run(["git", "-C", path, *arguments], capture_output=True, text=True)
+    done = subprocess.run(["git", "-C", path, *arguments], capture_output=True)
+    done.stdout, done.stderr = (text.decode("utf-8", "surrogateescape") for text in (done.stdout, done.stderr))  # names as they are
     if done.returncode and done.returncode not in nothing:
         raise Unknown("git " + arguments[0] + " failed in " + path + ": " + done.stderr.strip())
     return "" if done.returncode else done.stdout
@@ -80,13 +81,13 @@ def inspect():
     seen["repository"] = bool(top) and os.path.realpath(top) == seen["real_path"]
     if not seen["repository"] or seen["real_path"] != path:
         return seen
-    seen["mark"] = {key: git("config", "--local", "remoteworktree." + key, nothing=(1,)).strip() for key in ("item", "package", "branch")}
-    seen["head"] = git("rev-parse", "--verify", "--quiet", "HEAD", nothing=(1,)).strip()
-    seen["head_branch"] = git("symbolic-ref", "--short", "--quiet", "HEAD", nothing=(1,)).strip()
+    seen["mark"] = {key: git("config", "--local", "remoteworktree." + key, nothing=(1,)).removesuffix("\n") for key in ("item", "package", "branch")}
+    seen["head"] = git("rev-parse", "--verify", "--quiet", "HEAD", nothing=(1,)).removesuffix("\n")
+    seen["head_branch"] = git("symbolic-ref", "--short", "--quiet", "HEAD", nothing=(1,)).removesuffix("\n")
     refs = git("for-each-ref", "--format=%(objectname) %(refname)").split("\n")  # every ref: notes and copies too
     seen["refs"] = {name: commit for commit, name in (line.split(" ", 1) for line in refs if line) if name != "refs/stash"}
     # By its ref too: without a reflog the list is empty, and the stash is still there.
-    seen["stashes"] = len(git("stash", "list").splitlines()) or int(bool(git("rev-parse", "--verify", "--quiet", "refs/stash", nothing=(1,)).strip()))
+    seen["stashes"] = len([line for line in git("stash", "list").split("\n") if line]) or int(bool(git("rev-parse", "--verify", "--quiet", "refs/stash", nothing=(1,)).removesuffix("\n")))
     seen["worktrees"] = git("worktree", "list", "--porcelain").count("worktree ")
     entries = [e for e in git("status", "--porcelain", "-z", "--ignored", "--untracked-files=normal", "--no-renames").split("\0") if e]
     seen["uncommitted"] = [e for e in entries if not e.startswith("!!")]
@@ -168,7 +169,9 @@ def _run(argv: list[str], *, timeout: float = SECONDS, stdin: str = "") -> subpr
     inherited = {name: value for name, value in handoff_launcher._process_env().items() if not name.startswith("GIT_")}  # noqa: SLF001
     environment = {**inherited, "GIT_SSH_COMMAND": " ".join(SSH), "GIT_TERMINAL_PROMPT": "0", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull}
     try:
-        return subprocess.run(argv, input=stdin, capture_output=True, text=True, env=environment, timeout=timeout)
+        done = subprocess.run(argv, input=stdin.encode(), capture_output=True, env=environment, timeout=timeout)
+        done.stdout, done.stderr = (text.decode("utf-8", "surrogateescape") for text in (done.stdout, done.stderr))  # names as they are
+        return done
     except (OSError, subprocess.SubprocessError) as exc:
         raise handoff_launcher.AdapterError(f"{argv[0]} failed: {exc}") from exc
 

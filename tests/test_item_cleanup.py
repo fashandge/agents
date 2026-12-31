@@ -872,6 +872,7 @@ REPOSITORIES = {
     "a clone whose store names another one": "answers for",
     "a .git in another spelling": "its .git is spelled otherwise", "a store in another spelling": "it looks like a git store with names in another spelling",
     "a repository whose files are in a folder with almost its name": "for the files of the repository in",
+    "a repository whose files are in a folder with its name and a carriage return": "for the files of the repository in",
     "a repository whose files are elsewhere": "for the files of the repository in", "a commit replaced by a merged one": "not in any main: ", "a commit grafted under main": "not in any main: ",
 }
 
@@ -923,10 +924,11 @@ def spoil(how, mac, scratch):
     if how == "a .git in another spelling":
         (clone / "one").write_text("changed\n")
         return (clone / ".git").rename(clone / ".GIT")
-    if how == "a repository whose files are in a folder with almost its name":
-        shutil.copytree(clone, scratch / "clone ")
-        shutil.rmtree(scratch / "clone " / ".git")
-        git(clone, "config", "core.worktree", str(scratch / "clone "))
+    if how.startswith("a repository whose files are in a folder with "):
+        almost = scratch / ("clone " if how.endswith("almost its name") else "clone\r")
+        shutil.copytree(clone, almost)
+        shutil.rmtree(almost / ".git")
+        git(clone, "config", "core.worktree", str(almost))
         return (clone / "one").write_text("an edit that git does not look at\n")
     if how == "a repository whose files are elsewhere":
         git(clone, "config", "core.worktree", str(mac.repo))
@@ -1885,6 +1887,27 @@ def test_an_answer_with_a_name_that_is_no_text_is_still_given(mac, monkeypatch, 
     monkeypatch.setattr(item_cleanup, "clean", lambda *arguments, **options: result)
     assert item_cleanup.main(["clean", "prices"]) == 0 and "\\udcff" in capsys.readouterr().out
     assert item_cleanup.main(["clean", "prices", "--text"]) == 0 and "\\udcff" in capsys.readouterr().out
+
+
+def test_no_branch_is_deleted_through_a_link_to_another_repositorys_branches(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    import shutil
+
+    linked = mac.home / "linked"
+    git(mac.home, "clone", "--quiet", str(mac.repo), str(linked))
+    git(mac.repo, "branch", "done", "main")
+    shutil.rmtree(linked / ".git" / "refs" / "heads")
+    (linked / ".git" / "refs" / "heads").symlink_to(mac.repo / ".git" / "refs" / "heads")
+    assert "done" in git(linked, "branch")
+    assert "is no repository of its own" in host_part.delete_merged_branch("prices", str(linked), host_part.store_of(str(linked)), "done", "main")
+    assert "done" in git(mac.repo, "branch")
+
+
+def test_a_branch_whose_name_ends_with_a_rare_space_is_another_branch(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    git(worktree, "switch", "--quiet", "-c", "roadmap/prices\u00a0")
+    result = clean()
+    assert worktree.exists() and "not on roadmap/prices" in kept(result)[str(worktree)]
 
 
 def test_a_branch_that_a_worktree_rebases_is_not_deleted(mac):

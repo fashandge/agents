@@ -138,7 +138,8 @@ def everything_in(top):
         raise Unknown(top + " could not be read, so what is in it is not known")
     if type_of(top) != "folder":
         return
-    mounted = [place for place, _ in mounts() if under(place, top)]
+    # On the Mac the number of the disk, asked below of every entry, is enough.
+    mounted = [place for place, _ in mounts() if under(place, top)] if SECOND_PLACES else []
     if mounted:
         raise Unknown(mounted[0] + " in it is on another file system or a second place of another folder: something is mounted there")
     own, pending = device(top), [top]
@@ -217,7 +218,10 @@ def now():
 
 def run(argv, cwd=None, timeout=120):
     try:
-        return subprocess.run(argv, cwd=cwd, capture_output=True, encoding="utf-8", errors="surrogateescape", env=ENVIRONMENT, timeout=timeout)
+        done = subprocess.run(argv, cwd=cwd, capture_output=True, env=ENVIRONMENT, timeout=timeout)
+        # Decoded here: Python's own reading of text would turn a name that ends with a carriage return into another one.
+        done.stdout, done.stderr = (text.decode("utf-8", "surrogateescape") for text in (done.stdout, done.stderr))
+        return done
     except (OSError, subprocess.SubprocessError) as exc:
         raise Unknown(argv[0] + " failed: " + str(exc))
 
@@ -963,21 +967,22 @@ def main_refs(record_paths, main_branch, records, remembered=()):
 
     refs = []
     for entry in record_paths + [{"kind": "worktree", "repo": repo} for repo in remembered]:
-        if entry["kind"] == "worktree" and is_repository(entry.get("repo")) and not goes(entry["repo"]) and not borrows(entry["repo"]):
+        if entry["kind"] == "worktree" and is_repository(entry.get("repo")) and not goes(entry["repo"]):
             refs.append((entry["repo"], "refs/heads/" + main_branch))
-        elif entry["kind"] == "checkout" and is_repository(entry["path"]) and not borrows(entry["path"]):
+        elif entry["kind"] == "checkout" and is_repository(entry["path"]):
             refs.append((entry["path"], MAC_MAIN + main_branch))
     return refs
 
 
 def is_repository(path):
-    """Say whether a repository of its own stands at a path itself, not behind a link, and git answers for it."""
+    """Say whether a repository stands at a path itself, not behind a link, git answers for it, and its branches and
+    objects are its own (``borrows``): only such a one can say what is kept, and only in such a one is a branch deleted."""
     if not path or type_of(path) != "folder" or real(path) != path or in_a_second_place(path) or type_of(os.path.join(path, ".git")) != "folder":
         return False
     own = os.path.join(path, ".git")
     if SECOND_PLACES and any(under(place, own) for place, _ in mounts()):
         return False  # its store, or a part of it, is mounted there from somewhere else
-    return not another_store(path, own)
+    return not another_store(path, own) and not borrows(path)
 
 
 def another_store(path, own):
@@ -1026,7 +1031,7 @@ def held(commit, refs):
     """Say whether any ref of the item's repositories still contains a commit."""
     for folder, _ in refs:
         if run(["git", "-C", folder, "cat-file", "-e", commit + "^{commit}"]).returncode == 0:
-            if git(folder, "for-each-ref", "--count=1", "--contains", commit, "--format=%(refname)").strip():
+            if git(folder, "for-each-ref", "--count=1", "--contains", commit, "--format=%(refname)").removesuffix("\n"):
                 return True
     return False
 
@@ -1038,7 +1043,7 @@ def loose_refs(path, refs):
     of its source's: it counts only if no ref of the item's repositories contains the commit any more.
     """
     names = {}
-    head = git(path, "rev-parse", "--verify", "--quiet", "HEAD", nothing=(1,)).strip()
+    head = git(path, "rev-parse", "--verify", "--quiet", "HEAD", nothing=(1,)).removesuffix("\n")
     if head:
         names["HEAD"] = head
     for line in lines_of(git(path, "for-each-ref", "--format=%(objectname) %(refname)")):
@@ -1118,7 +1123,7 @@ def repository_work(path, refs, bare=False):
             work.append(str(len(changed)) + " file(s) changed or unknown to git")
     # A stash is a ref of the repository, with or without a work tree: a bare repository keeps the one that a
     # worktree of it made.
-    if git(path, "rev-parse", "--verify", "--quiet", "refs/stash", nothing=(1,)).strip():
+    if git(path, "rev-parse", "--verify", "--quiet", "refs/stash", nothing=(1,)).removesuffix("\n"):
         work.append("stashed changes (refs/stash)")
     if git(path, "worktree", "list", "--porcelain").count("worktree ") > 1:
         work.append("worktrees of its own (git worktree list)")
@@ -1263,12 +1268,12 @@ def worktree_faults(entry, main_branch, discard_ignored, refs):
     if type_of(os.path.join(path, ".git")) != "file":
         return ["it is not a git worktree any more"]
     if not is_repository(repo):
-        return ["its repository " + str(repo) + " is not there"]
+        return ["there is no repository of its own at " + str(repo)]
     listed = git(repo, "worktree", "list", "--porcelain")
     if "worktree " + path + "\n" not in listed + "\n" or not is_worktree_of(path, repo):
         return ["it is not a worktree of " + repo]
     own_work_tree(path)
-    on = git(path, "symbolic-ref", "--short", "--quiet", "HEAD", nothing=(1,)).strip()
+    on = git(path, "symbolic-ref", "--short", "--quiet", "HEAD", nothing=(1,)).removesuffix("\n")
     if on != branch:
         faults.append("it is on " + (on or "no branch") + ", not on " + str(branch) + ": other work stands in this folder")
     faults += not_judged(path)
@@ -1586,9 +1591,9 @@ def delete_merged_branch(item, repo, judged, branch, main_branch):
         return stop_reason(open_records)
     if branch.lower() == main_branch.lower():  # one name where the file system ignores case
         return "it is the main branch"
-    if git(repo, "symbolic-ref", "--quiet", name, nothing=(1,)).strip():
+    if git(repo, "symbolic-ref", "--quiet", name, nothing=(1,)).removesuffix("\n"):
         return "it only points to another branch"
-    if git(repo, "symbolic-ref", "--quiet", "refs/heads/" + main_branch, nothing=(1,)).strip():
+    if git(repo, "symbolic-ref", "--quiet", "refs/heads/" + main_branch, nothing=(1,)).removesuffix("\n"):
         return main_branch + " only points to another branch, which could be this one"
     if run(["git", "-C", repo, "merge-base", "--is-ancestor", name, "refs/heads/" + main_branch]).returncode != 0:
         return "it is not merged into " + main_branch
@@ -1614,7 +1619,7 @@ def hand_over(item, one, main_branch):
         if not branch or len(its) != 1 or state_of(its[0]) != "there" or not is_worktree_of(path, repo):
             return {}
         judged = store_of(repo)
-        on = git(path, "symbolic-ref", "--short", "--quiet", "HEAD", nothing=(1,)).strip()
+        on = git(path, "symbolic-ref", "--short", "--quiet", "HEAD", nothing=(1,)).removesuffix("\n")
     except Unknown:
         return {}
     if not on or on == branch:
