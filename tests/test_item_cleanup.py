@@ -1626,9 +1626,9 @@ def test_a_branch_that_moved_or_that_only_the_present_head_has_is_not_deleted(ma
     git(mac.repo, "switch", "--quiet", "-c", "side")
     commit(mac.repo, "side.txt")
     git(mac.repo, "branch", "only-in-side")
-    assert "not merged into main" in host_part.delete_merged_branch(str(mac.repo), "only-in-side", "main")
+    assert "not merged into main" in host_part.delete_merged_branch("prices", str(mac.repo), host_part.store_of(str(mac.repo)), "only-in-side", "main")
     git(mac.repo, "switch", "--quiet", "main")
-    assert str(worktree) in host_part.delete_merged_branch(str(mac.repo), "roadmap/prices", "main")  # git says who has it
+    assert str(worktree) in host_part.delete_merged_branch("prices", str(mac.repo), host_part.store_of(str(mac.repo)), "roadmap/prices", "main")  # git says who has it
     assert "only-in-side" in git(mac.repo, "branch") and str(worktree) in deleted(clean())
     assert "roadmap/prices" not in git(mac.repo, "branch")
 
@@ -1682,12 +1682,12 @@ def test_the_main_branch_and_a_branch_that_points_to_it_are_never_deleted(mac):
     folder, worktree, scratch, trial, backup = mac.item()
     git(mac.repo, "switch", "--quiet", "-c", "elsewhere")  # nobody has main checked out
     for name in ("main", "Main"):
-        assert "it is the main branch" == host_part.delete_merged_branch(str(mac.repo), name, "main")
+        assert "it is the main branch" == host_part.delete_merged_branch("prices", str(mac.repo), host_part.store_of(str(mac.repo)), name, "main")
     git(mac.repo, "branch", "target", "main")
     git(mac.repo, "symbolic-ref", "refs/heads/pointer", "refs/heads/target")
-    assert "could be this one" in host_part.delete_merged_branch(str(mac.repo), "target", "pointer") and "target" in git(mac.repo, "branch")
+    assert "could be this one" in host_part.delete_merged_branch("prices", str(mac.repo), host_part.store_of(str(mac.repo)), "target", "pointer") and "target" in git(mac.repo, "branch")
     git(mac.repo, "symbolic-ref", "refs/heads/alias", "refs/heads/main")
-    assert "it only points to another branch" == host_part.delete_merged_branch(str(mac.repo), "alias", "main")
+    assert "it only points to another branch" == host_part.delete_merged_branch("prices", str(mac.repo), host_part.store_of(str(mac.repo)), "alias", "main")
     of_main = folder / "of-main"
     git(mac.repo, "worktree", "add", "--quiet", str(of_main), "main")
     assert record("prices", of_main, "worktree", "--repo", str(mac.repo), "--branch", "main")["changed"]
@@ -1712,6 +1712,54 @@ def test_nothing_is_handed_over_for_a_stranger_at_a_recorded_place(mac, stranger
     assert "worktree" in [entry["kind"] for entry in call("list", "prices")["items"][0]["paths"]]
 
 
+def test_a_branch_stays_if_the_machine_is_not_settled_any_more_when_its_turn_comes(mac, monkeypatch):
+    """A backup is moved while the worktree is being removed, or while an earlier folder is: the branch comes later."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    real = host_part.run
+
+    def moving(argv, *arguments, **options):
+        done = real(argv, *arguments, **options)
+        if "remove" in argv and backup.exists():
+            backup.rename(mac.live / "moved.db")
+        return done
+
+    monkeypatch.setattr(host_part, "run", moving)
+    result = clean()
+    of_the_worktree = [entry for entry in result["deleted"] if entry["path"] == str(worktree)][0]
+    assert BLOCKED in of_the_worktree["branch_kept_because"] and "roadmap/prices" in git(mac.repo, "branch")
+    judged = host_part.store_of(str(mac.repo))
+    assert "another repository by now" in host_part.delete_merged_branch(None, str(mac.repo), {**judged, "ino": 1}, "roadmap/prices", "main")
+
+
+@pytest.mark.parametrize("listed, found", [
+    ("22 1 8:1 / / rw - xfs /dev/sda rw\n23 22 8:1 /home/x /top/scratch/live\\040data rw - xfs /dev/sda rw\n", ["/", "/top/scratch/live data"]),
+    ("nothing of the kind\n", None),
+])
+def test_on_linux_the_mounts_are_read_from_the_system(monkeypatch, listed, found):
+    import builtins
+    import io
+
+    real = builtins.open
+    monkeypatch.setattr(host_part.sys, "platform", "linux")
+    monkeypatch.setattr(builtins, "open", lambda name, *arguments, **options: io.StringIO(listed) if name == "/proc/self/mountinfo" else real(name, *arguments, **options))
+    if found is None:
+        with pytest.raises(host_part.Unknown):
+            host_part.mount_points()
+    else:
+        assert host_part.mount_points() == found
+
+
+def test_a_folder_that_is_mounted_a_second_time_in_the_scratch_folder_keeps_it(mac, monkeypatch):
+    folder, worktree, scratch, trial, backup = mac.item()
+    second = scratch / "live"
+    second.mkdir()
+    (second / "table.db").write_text("the live data itself, by a second path\n")
+    assert "/" in host_part.mount_points()
+    monkeypatch.setattr(host_part, "mount_points", lambda: ["/", str(second)])
+    result = clean()
+    assert (second / "table.db").exists() and "something is mounted there" in kept(result)[str(scratch)] and str(trial) in deleted(result)
+
+
 def test_a_branch_that_a_worktree_rebases_is_not_deleted(mac):
     folder, worktree, scratch, trial, backup = mac.item()
     other = mac.home / "rebasing"
@@ -1719,7 +1767,7 @@ def test_a_branch_that_a_worktree_rebases_is_not_deleted(mac):
     git(mac.repo, "worktree", "add", "--quiet", str(other), "side")
     subprocess.run(["git", "-C", str(other), "rebase", "--quiet", "-x", "false", "HEAD~1"], capture_output=True)  # it stops there
     assert "detached" in git(mac.repo, "worktree", "list", "--porcelain")
-    assert host_part.delete_merged_branch(str(mac.repo), "side", "main") and "side" in git(mac.repo, "branch")
+    assert host_part.delete_merged_branch("prices", str(mac.repo), host_part.store_of(str(mac.repo)), "side", "main") and "side" in git(mac.repo, "branch")
 
 
 def test_a_shared_worktree_is_handed_over_also_after_a_rename_of_its_case(mac):
@@ -2186,6 +2234,24 @@ def test_a_repository_that_vanished_while_the_host_deleted_is_not_replaced_by_on
     result = clean("prices", "--remote-host", "oci-box")
     assert "is no repository of its own any more" in [entry for entry in result["deleted"] if entry["kind"] == "checkout"][0]["branch_kept_because"]
     assert "roadmap/prices" in git(repo.parent, "branch")
+
+
+def test_another_repository_that_came_while_the_host_deleted_keeps_its_branch(hosted, monkeypatch):
+    repo, folder, checkout, scratch, trial, backup = hosted
+    script = remote_worktree._host_script
+
+    def replace_after(host, action, *arguments, **options):
+        result = script(host, action, *arguments, **options)
+        if action == "delete":
+            repo.rename(repo.parent / "away")
+            git(repo.parent, "clone", "--quiet", str(repo.parent / "away"), str(repo))
+            git(repo, "branch", "roadmap/prices", "main")
+        return result
+
+    monkeypatch.setattr(remote_worktree, "_host_script", replace_after)
+    result = clean("prices", "--remote-host", "oci-box")
+    assert "is another repository by now" in [entry for entry in result["deleted"] if entry["kind"] == "checkout"][0]["branch_kept_because"]
+    assert "roadmap/prices" in git(repo, "branch")
 
 
 def test_a_branch_that_moved_while_the_host_deleted_stays(hosted, monkeypatch):

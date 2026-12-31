@@ -314,6 +314,7 @@ def remove(
     try:
         if not item_cleanup_host.is_repository(str(repo)):
             raise refuse(f"nothing was deleted: {repo} is no repository with branches and objects of its own, so it cannot say what is kept here")
+        judged = item_cleanup_host.store_of(str(repo))
     except item_cleanup_host.Unknown as exc:
         raise refuse(f"nothing was deleted: {exc}") from exc
     if guard is not None and (stopped := _unsettled_here(item)):
@@ -357,13 +358,11 @@ def remove(
     outcome = {"removed": seen["path"], "left_in_item_folder": result["left_in_item_folder"], "branch_deleted": False}
     if result.get("item_folder_kept_because"):
         outcome["item_folder_kept_because"] = result["item_folder_kept_because"]
-    if here is not None and guard is not None and (stopped := _unsettled_here(item)):
-        outcome["branch_kept_because"] = stopped
-    elif here is not None:
-        # The removal on the host took its time: the branch goes only if the main branch has it as it is now.
+    if here is not None:
+        # The removal on the host took its time: everything about the branch is asked once more, right before it goes.
         try:
-            why = item_cleanup_host.delete_merged_branch(str(repo), branch, main_branch)
-        except item_cleanup_host.Unknown as exc:
+            why = item_cleanup_host.delete_merged_branch(item if guard is not None else None, str(repo), judged, branch, main_branch)
+        except (item_cleanup_host.Unknown, item_cleanup_host.Refused, OSError) as exc:
             why = str(exc)
         outcome.update({"branch_kept_because": why} if why else {"branch_deleted": True})
     return outcome

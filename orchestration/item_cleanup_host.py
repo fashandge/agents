@@ -91,6 +91,23 @@ def real(path):
         raise Unknown("where " + path + " really is cannot be looked at: " + str(exc))
 
 
+def mount_points():
+    """Where something is mounted on this machine: paths.  A folder can be mounted a second time inside another one of the
+    same disk (Linux, mount --bind), which no device number shows: what is in it is somewhere else too."""
+    if sys.platform == "darwin":
+        lines = run(["/sbin/mount"]).stdout.splitlines()
+        found = [match[1] for match in (re.search(r" on (/.*) \([^()]*\)$", line) for line in lines) if match]
+    else:
+        try:
+            with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as lines:
+                found = [re.sub(r"\\([0-7]{3})", lambda code: chr(int(code[1], 8)), line.split()[4]) for line in lines]
+        except (OSError, IndexError) as exc:
+            raise Unknown("what is mounted on this machine cannot be looked at: " + str(exc))
+    if "/" not in found:  # it always is: the list was not understood
+        raise Unknown("what is mounted on this machine cannot be looked at")
+    return found
+
+
 def everything_in(top):
     """Every folder at and below a path with the names in it, for each question that is about all of a folder.
 
@@ -101,6 +118,9 @@ def everything_in(top):
         raise Unknown(top + " could not be read, so what is in it is not known")
     if type_of(top) != "folder":
         return
+    mounted = [path for path in mount_points() if under(path, top)]
+    if mounted:
+        raise Unknown(mounted[0] + " in it is on another file system or a second place of another folder: something is mounted there")
     own, pending = device(top), [top]
     while pending:
         folder = pending.pop()
@@ -1428,12 +1448,16 @@ def _clean(item, idle_sessions, helpers, discard_ignored, main_branch, dry_run, 
                 delete_whole(path)
                 deleted.append({"path": path, "kind": one["kind"], "bytes": one["bytes"]})
             elif action == "remove worktree":
+                judged = store_of(one["repo"])
                 done = run(["git", "-C", one["repo"], "worktree", "remove", path])
                 if done.returncode != 0:
                     kept.append({"path": path, "kind": "worktree", "bytes": one["bytes"], "reason": "git did not remove it: " + (done.stderr or done.stdout).strip()})
                     continue
                 gone = {"path": path, "kind": "worktree", "bytes": one["bytes"]}
-                why = delete_merged_branch(one["repo"], one["branch"], main_branch)
+                try:
+                    why = delete_merged_branch(item, one["repo"], judged, one["branch"], main_branch)
+                except (Unknown, OSError) as exc:
+                    why = "it could not be looked at: " + str(exc)
                 gone["branch_kept_because" if why else "branch_deleted"] = why or True
                 deleted.append(gone)
         except OSError as exc:
@@ -1449,8 +1473,16 @@ def _clean(item, idle_sessions, helpers, discard_ignored, main_branch, dry_run, 
     return result
 
 
-def delete_merged_branch(repo, branch, main_branch):
+def store_of(repo):
+    """Which object a repository's store is, to know the same repository again after something that takes its time."""
+    return identity(os.path.join(repo, ".git"))
+
+
+def delete_merged_branch(item, repo, judged, branch, main_branch):
     """Delete a branch that the main branch has; return why it stays, or nothing.
+
+    ``judged`` is the ``store_of`` the repository when it was judged: another one that stands there by now is not touched.
+    With an item, nothing goes while something on record on this machine is not at its place.
 
     ``git branch -d`` does it, with its own protections, such as for a branch that a worktree has or rebases.  Asked
     right before it: that this is a branch of its own, and that the main branch has it, because git also takes one
@@ -1459,6 +1491,11 @@ def delete_merged_branch(repo, branch, main_branch):
     name = "refs/heads/" + branch
     if not is_repository(repo):  # asked here again, because what came before may have taken its time
         return repo + " is no repository of its own any more"
+    if same_object(judged, store_of(repo)) is not True:
+        return repo + " is another repository by now than the one that was judged"
+    open_records = not_settled(item, [read_record(item)] + other_records(item)) if item else []
+    if open_records:
+        return stop_reason(open_records)
     if branch.lower() == main_branch.lower():  # one name where the file system ignores case
         return "it is the main branch"
     if git(repo, "symbolic-ref", "--quiet", name, nothing=(1,)).strip():
@@ -1483,6 +1520,7 @@ def hand_over(item, one, main_branch):
         # Only the recorded folder itself, and only as a worktree of the recorded repository: not a stranger at either place.
         if not branch or len(its) != 1 or state_of(its[0]) != "there" or not is_worktree_of(path, repo):
             return {}
+        judged = store_of(repo)
         on = git(path, "symbolic-ref", "--short", "--quiet", "HEAD", nothing=(1,)).strip()
     except Unknown:
         return {}
@@ -1491,7 +1529,10 @@ def hand_over(item, one, main_branch):
         return {}
     if run(["git", "-C", repo, "merge-base", "--is-ancestor", "refs/heads/" + branch, "refs/heads/" + main_branch]).returncode != 0:
         return {}
-    why = delete_merged_branch(repo, branch, main_branch)
+    try:
+        why = delete_merged_branch(item, repo, judged, branch, main_branch)
+    except (Unknown, OSError) as exc:
+        why = "it could not be looked at: " + str(exc)
     if why:
         return {"branch_kept_because": why}
     mine["paths"] = [entry for entry in mine["paths"] if entry is not its[0]]
