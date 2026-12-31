@@ -425,3 +425,7 @@ Commit `78031a7`. **VERDICT: REVISE**, two blockers and one major, all taken.
 1. [blocker] Another item's recorded folder that is moved in from another disk is a new object, and no reason would hold it. **TAKEN, and it makes the rule simpler:** everything on record of other items has to stand at its place, not only backups and marks. Then the cleanup needs no search for moved objects at all.
 2. [blocker] Work in a repository outside branches, tags and stash: a paused rebase with its own stash, notes. **TAKEN:** every ref but `refs/remotes/`, and no unfinished operation.
 3. [major] By its wording, the rule for repositories inside a folder would hold every recorded worktree. **TAKEN:** a recorded worktree or checkout keeps its own checks.
+
+## Plan, the change D2, round 2 — gpt-6.3-astra (high), 2026-12-30 17:55
+
+Commit `cf170c6`. **VERDICT: REVISE**, one blocker, taken: a clone's remote-tracking ref can be the last copy of a branch that its source has no more. **TAKEN:** such a ref keeps the clone unless a ref of the item's repository still contains the commit.
