@@ -48,6 +48,10 @@ KINDS = ("worktree", "checkout", "scratch", "trial-data", "backup")
 EMPTIED = ("scratch", "trial-data")  # kinds whose folder goes with what is in it
 CACHES = ("__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache")
 LSOF = ("/usr/sbin/lsof", "/usr/bin/lsof")
+# What lsof writes where it could not look: "/proc/4456/cwd (readlink: Permission denied)".
+UNSEEN = re.compile(r" \((?:readlink|opendir|stat|lstat|open|read): [^()]*\)$")
+# Services of a login that hide themselves from every other process, and work in no folder of the user's.
+HIDDEN_SERVICES = ("(sd-pam)", "sshd", "sshd-session", "ssh-agent", "gnome-keyring-d")
 HELPER = re.compile(r"(\d+)@(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)")
 MAC_MAIN = "refs/remotes/mac/"  # where a checkout on a host has the main branch of the machine that made it
 # Without git's own variables: a caller's GIT_DIR would make every answer that of another repository.
@@ -754,26 +758,34 @@ def processes():
 def open_files():
     """For each of the user's processes, its working folder and the files that it has open.
 
-    Raises Unknown if lsof is missing or fails: then nobody knows who uses what.
+    Raises Unknown if lsof is missing or fails, and if it could not look into a process: then nobody knows who uses
+    what.  Only a few services of a login, which hide themselves always, are left out by their names.
     """
     program = next((name for name in LSOF if os.path.exists(name)), None) or shutil.which("lsof")
     if program is None:
         raise Unknown("there is no lsof on this machine, so nobody knows which process uses a folder")
-    done = run([program, "-nP", "-u", str(os.getuid()), "-F", "pfn"])
+    done = run([program, "-nP", "-u", str(os.getuid()), "-F", "pcfn"])
     if done.returncode or not done.stdout.startswith("p"):
         raise Unknown("lsof failed (" + str(done.returncode) + "): " + done.stderr.strip()[:200])
-    found, pid, descriptor = {}, None, None
+    found, unseen, pid, name, descriptor = {}, {}, None, "", None
     for line in done.stdout.splitlines():
         if line.startswith("p"):
             pid = int(line[1:])
             found[pid] = {"cwd": None, "open": []}
+        elif line.startswith("c"):
+            name = line[1:]
         elif line.startswith("f"):
             descriptor = line[1:]
         elif line.startswith("n") and pid is not None:
+            if UNSEEN.search(line) and (descriptor == "cwd" or line.startswith("n/")):
+                unseen[pid] = name
             if descriptor == "cwd":
                 found[pid]["cwd"] = line[1:]
             else:
                 found[pid]["open"].append(line[1:])
+    unseen = {pid: name for pid, name in unseen.items() if name not in HIDDEN_SERVICES}
+    if unseen:
+        raise Unknown("lsof could not look into " + ", ".join("PID " + str(pid) + " " + name for pid, name in sorted(unseen.items())[:4]) + ", so nobody knows which folder it uses")
     return found
 
 
@@ -878,9 +890,10 @@ class Users:
 def main_refs(record_paths, main_branch, records):
     """Where a commit counts as merged: the main branch of each repository that the item has a worktree or a checkout of.
 
-    Such a repository stands at its recorded path itself, and it and every store that it borrows objects from lie
-    outside of everything recorded: one inside a folder that goes, such as a trial clone that a worktree was made of,
-    would answer for its own commits.  A checkout answers with its copy of the main branch of the machine that made it.
+    Such a repository stands at its recorded path itself, outside of everything recorded, and has all its objects
+    itself: one inside a folder that goes, such as a trial clone that a worktree was made of, or one that borrows from
+    such a clone, would answer for commits that go with it.  A checkout answers with its copy of the main branch of
+    the machine that made it.
     """
     recorded = [entry["path"] for one in records for entry in one["paths"] if entry["kind"] != "backup" and type_of(entry["path"])]
 
@@ -889,10 +902,9 @@ def main_refs(record_paths, main_branch, records):
 
     refs = []
     for entry in record_paths:
-        if entry["kind"] == "worktree" and is_repository(entry.get("repo")) and not goes(entry["repo"]):
-            if not any(goes(real(store)) for store in borrowed_stores(entry["repo"])):
-                refs.append((entry["repo"], "refs/heads/" + main_branch))
-        elif entry["kind"] == "checkout" and is_repository(entry["path"]):
+        if entry["kind"] == "worktree" and is_repository(entry.get("repo")) and not goes(entry["repo"]) and not borrows(entry["repo"]):
+            refs.append((entry["repo"], "refs/heads/" + main_branch))
+        elif entry["kind"] == "checkout" and is_repository(entry["path"]) and not borrows(entry["path"]):
             refs.append((entry["path"], MAC_MAIN + main_branch))
     return refs
 
@@ -904,16 +916,9 @@ def is_repository(path):
     return same_place(git(path, "rev-parse", "--absolute-git-dir").strip(), os.path.join(path, ".git"))
 
 
-def borrowed_stores(repo):
-    """The stores of other repositories that a repository reads objects from (git clone --shared)."""
-    objects = os.path.join(repo, ".git", "objects")
-    try:
-        with open(os.path.join(objects, "info", "alternates"), encoding="utf-8", errors="surrogateescape") as lines:
-            return [os.path.join(objects, line) for line in lines.read().splitlines() if line and not line.startswith("#")]
-    except (FileNotFoundError, NotADirectoryError):
-        return []
-    except OSError as exc:
-        raise Unknown("what " + repo + " borrows cannot be read: " + str(exc))
+def borrows(repo):
+    """Say whether a repository reads objects of another one (git clone --shared or --reference), directly or over others."""
+    return type_of(os.path.join(repo, ".git", "objects", "info", "alternates")) is not None
 
 
 def merged(commit, refs):
@@ -961,12 +966,14 @@ def not_judged(path, bare=False):
     has_submodules = submodules(path)
     if has_submodules:
         reasons.append(has_submodules)
-    if bare:
-        return reasons
     store = git(path, "rev-parse", "--absolute-git-dir").strip()
     unfinished = [name for name in UNFINISHED if type_of(os.path.join(store, name))]
     if unfinished:
         reasons.append("a git operation in it is not finished (" + ", ".join(unfinished) + ")")
+    if bare:
+        if type_of(os.path.join(store, "index")):  # work that was staged with a work tree somewhere else
+            reasons.append("it has an index, though it is bare: work may be staged in it")
+        return reasons
     hidden = [entry[2:] for entry in git(path, "ls-files", "-v", "-z").split("\0") if entry and (entry[0].islower() or entry[0] == "S")]
     if hidden:
         reasons.append("git was told not to report changes to " + str(len(hidden)) + " file(s) in it (assume-unchanged or skip-worktree): " + ", ".join(hidden[:3]))
@@ -1127,21 +1134,27 @@ def work_of_a_repository(path):
     It is disposable there only if git ignores it: a file in it that git tracks, or does not ignore, is that
     repository's work, and deleting it would lose a change that nobody committed.
     """
-    where = os.path.dirname(path)  # what the path itself is, a repository too, is asked elsewhere
     # Whether a repository is around it is seen in the folders above, not asked of git: git also fails where a
-    # repository is, with an owner or a state that it does not like, and that must not read as "none".
-    above = where
-    while type_of(os.path.join(above, ".git")) is None:
+    # repository is, with an owner or a state that it does not like, and that must not read as "none".  And every one
+    # is asked, not only the nearest: that one can ignore what one further up tracks.
+    faults, above = [], os.path.dirname(path)
+    while True:
+        if type_of(os.path.join(above, ".git")) is not None:
+            faults += part_of_the_work(path, above)
         parent = os.path.dirname(above)
         if parent == above:
-            return []  # no work tree around it
+            return faults
         above = parent
-    done = run(["git", "-C", where, "rev-parse", "--show-toplevel"])
+
+
+def part_of_the_work(path, around):
+    """What of a path the repository at a folder above it tracks, or neither tracks nor ignores."""
+    done = run(["git", "-C", around, "rev-parse", "--show-toplevel"])
     if done.returncode:
-        raise Unknown("there is a .git in " + above + ", and git does not say which repository " + where + " belongs to: " + done.stderr.strip())
+        raise Unknown("there is a .git in " + around + ", and git does not say what it is: " + done.stderr.strip())
     top = canonical(done.stdout.strip())
-    if not same_place(top, above):
-        raise Unknown("git does not take " + above + " for a repository and answers for " + top + " instead")
+    if not same_place(top, around):
+        raise Unknown("git does not take " + around + " for a repository and answers for " + top + " instead")
     faults = []
     # In any spelling: after a rename that changes only the case, git still has the old one.
     asked = ":(icase,literal)" + path

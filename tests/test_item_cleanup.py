@@ -860,6 +860,7 @@ REPOSITORIES = {
     "a store that git cannot read": "it could not be looked at", "a repository in a folder that a clone ignores": "cache.db: a repository with work of its own",
     "a clone inside a bare repository": "hidden: a repository with work of its own", "a clone inside a clone's store": "hidden: a repository with work of its own",
     "a .git folder that is none": "it could not be looked at",
+    "a bare repository with staged work": "it has an index, though it is bare",
     "a .git in another spelling": "its .git is spelled otherwise", "a store in another spelling": "it looks like a git store with names in another spelling",
     "a repository whose files are elsewhere": "for the files of the repository in", "a commit replaced by a merged one": "not in any main: ", "a commit grafted under main": "not in any main: ",
 }
@@ -897,6 +898,11 @@ def spoil(how, mac, scratch):
         else:
             around = clone_in(mac, scratch) / ".git"
         return (clone_in(mac, around, "hidden") / "one").write_text("changed\n")
+    if how == "a bare repository with staged work":
+        git(mac.home, "clone", "--quiet", "--bare", str(mac.repo), str(scratch / "origin.git"))
+        (mac.home / "files").mkdir()
+        (mac.home / "files" / "new.txt").write_text("staged from elsewhere\n")
+        return git(scratch / "origin.git", "--work-tree", str(mac.home / "files"), "add", "new.txt")
     if how == "a store in another spelling":
         git(mac.home, "clone", "--quiet", "--bare", str(mac.repo), str(scratch / "origin.git"))
         return (scratch / "origin.git" / "HEAD").rename(scratch / "origin.git" / "Head")
@@ -1425,7 +1431,7 @@ def test_a_git_folder_that_is_none_is_not_answered_for_by_the_repository_around_
     assert "answers for" in kept(clean())[str(trial)]
 
 
-@pytest.mark.parametrize("how", ["it lies there", "it is reached through a link", "its objects are borrowed from there"])
+@pytest.mark.parametrize("how", ["it lies there", "it is reached through a link", "its objects are borrowed from there", "they are borrowed over another one"])
 def test_a_clone_in_the_scratch_folder_does_not_answer_for_its_own_commits(mac, how):
     """A worktree of it was recorded and is gone: its main is no other place where the commits are."""
     folder, worktree, scratch, trial, backup = mac.item()
@@ -1438,7 +1444,11 @@ def test_a_clone_in_the_scratch_folder_does_not_answer_for_its_own_commits(mac, 
         if how == "it is reached through a link":
             clone.rename(outside)
         else:
-            git(mac.home, "clone", "--quiet", "--shared", str(clone), str(outside))
+            source = clone
+            if how == "they are borrowed over another one":
+                source = outside.parent / "between"
+                git(mac.home, "clone", "--quiet", "--shared", str(clone), str(source))
+            git(mac.home, "clone", "--quiet", "--shared", str(source), str(outside))
         git(outside, "worktree", "add", "--quiet", "-b", "side", str(other), "main")
         assert record("prices", other, "worktree", "--repo", str(outside), "--branch", "side")["changed"]
         git(outside, "worktree", "remove", str(other))
@@ -1502,6 +1512,37 @@ def test_a_single_recorded_file_that_may_not_be_read_stays(mac, monkeypatch):
     single.chmod(0)
     result = clean()
     assert single.exists() and "could not be read" in kept(result)[str(single)]
+
+
+def test_a_repository_between_does_not_hide_the_one_that_tracks_the_files(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    inner = mac.repo / "sub" / "copy"
+    inner.mkdir(parents=True)
+    commit(mac.repo, "sub/copy/rows.txt")
+    git(mac.repo / "sub", "init", "--quiet", "--initial-branch", "main")
+    (mac.repo / "sub" / ".git" / "info" / "exclude").write_text("copy\n")
+    (inner / "rows.txt").write_text("an edit that nobody committed\n")
+    assert record("prices", inner, "trial-data")["changed"]
+    assert "file(s) in it that git tracks in " + str(mac.repo) in kept(clean())[str(inner)] and (inner / "rows.txt").exists()
+
+
+@pytest.mark.parametrize("name, stops", [("node", True), ("sshd", False), ("gnome-keyring-d", False)])
+def test_a_process_that_cannot_be_looked_into_keeps_everything_but_a_logins_own_services_do_not(mac, monkeypatch, name, stops):
+    folder, worktree, scratch, trial, backup = mac.item()
+    real = host_part.run
+
+    def lsof(argv, *arguments, **options):
+        done = real(argv, *arguments, **options)
+        if "lsof" in argv[0]:
+            done.stdout += f"p999999\nc{name}\nfcwd\nn/proc/999999/cwd (readlink: Permission denied)\nfNOFD\nn/proc/999999/fd (opendir: Permission denied)\n"
+        return done
+
+    monkeypatch.setattr(host_part, "run", lsof)
+    result = clean()
+    if stops:
+        assert result["deleted"] == [] and "lsof could not look into PID 999999 node" in kept(result)[str(scratch)]
+    else:
+        assert str(scratch) in deleted(result)
 
 
 def test_a_path_that_lsof_cannot_be_asked_for_stays(mac):
@@ -1877,6 +1918,19 @@ def test_a_checkouts_repository_is_recorded_whole_and_is_the_one_it_was_made_fro
     assert [entry["repo"] for entry in made["paths"] if entry["kind"] == "checkout"] == [str(repo.resolve())]
     status, said = record("dates", checkout, "checkout", "--repo", str(tmp_path), "--branch", "roadmap/dates", "--remote-host", "oci-box")
     assert status == 2 and "is not this machine's repository of" in said
+
+
+def test_a_backup_missing_on_this_machine_keeps_the_branch_here_and_the_checkout_with_it(hosted, tmp_path):
+    repo, folder, checkout, scratch, trial, backup = hosted
+    ours = tmp_path / "mac" / "ours.db"
+    ours.write_text("a backup on this machine\n")
+    assert record("dates", ours, "backup")["changed"]
+    ours.unlink()
+    result = clean("prices", "--remote-host", "oci-box")
+    assert (checkout / "two").exists() and "roadmap/prices" in git(repo, "branch")
+    assert "nothing was deleted" in kept(result)[str(checkout)] and str(ours) in kept(result)[str(checkout)]
+    assert call("forget", "dates", ours)["changed"]
+    assert str(checkout) in deleted(clean("prices", "--remote-host", "oci-box")) and "roadmap/prices" not in git(repo, "branch")
 
 
 def test_a_repository_around_the_recorded_one_does_not_answer_for_it(hosted):

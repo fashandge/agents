@@ -4,7 +4,7 @@
 
 NEEDS: nothing
 
-**State (2026-12-30 18:43):** built on `reboot-recovery` in both worktrees; 1,058 tests pass. **The skill is approved by Astra (round 9, 18:16, `fd55a3c`)**, the plan's change D2 too (17:57). The code goes on round by round: 13 and 14, each a read of the whole module, were REVISE (six findings each), none against the design; all fixed, round 15 is with Astra. Rehearsals passed: R1, R1b (the Mac restarts), R3 and R4 simulated (a worker on the box; the box's herdr and the Mac's side restart). Ready but not run: R2 (the cleanup on real folders, on the Mac and on the box, after the approval) and the real restart of the box, for which I wait for "you may write now". After the approval: the request for the write slot for "Going live" and the merge. Nothing is installed, and nothing live is changed.
+**State (2026-12-30 18:50):** built on `reboot-recovery` in both worktrees; 1,065 tests pass. **The skill is approved by Astra (round 9, 18:16, `fd55a3c`)**, the plan's change D2 too (17:57). The code goes on round by round: 13, 14 and 15, each a read of the whole module, were REVISE (six, six and five findings), none against the design; all fixed, round 16 is with Astra. Rehearsals passed: R1, R1b (the Mac restarts), R3 and R4 simulated (a worker on the box; the box's herdr and the Mac's side restart). Ready but not run: R2 (the cleanup on real folders, on the Mac and on the box, after the approval) and the real restart of the box, for which I wait for "you may write now". After the approval: the request for the write slot for "Going live" and the merge. Nothing is installed, and nothing live is changed.
 
 - **`NEEDS (5)`, answered (the orchestrator, 2026-12-30 evening): A.** One walk for every question of safety, one question for the type of a thing, and any error ends the look with nothing deleted. **The stop rule from now on counts only findings against the design:** the rule "whole or not at all", what counts as something to keep, and the records. A finding about a single wrong or hidden answer I repair in the one walk and send the next round without asking, as many as it takes (Q57). Near an approval Astra reads the module once as a whole, so that the approval is of all of it.
 - **`NEEDS (3)`, answered (the orchestrator's decision, 2026-12-30 evening; the user is told and has not seen it yet): A.** A recorded folder goes whole or stays whole; what must stay in it keeps it, listed with its size and the reason, until somebody moves that thing out, which is the item's worker's task before it reports that it is finished. The limit is accepted and goes into the documentation, the skill and the prompt to Astra. The stop rule stays: two rounds in a row with findings in code that the round before added, and I stop.
@@ -503,3 +503,13 @@ Commit `80a86e5`. **VERDICT: REVISE**, four blockers and two majors, all true, n
 6. [major] On Linux a single recorded file that may not be read went. **FIXED.**
 
 From my own read: git's old file of grafts can make a commit look merged, like replacement refs; closed on both machines.
+
+## Code, round 15 — gpt-6.3-astra (high), 2026-12-30 18:47
+
+Commit `cb4132b`. **VERDICT: REVISE**, three blockers and two majors, all true, none against the design. Each has a test, and each repair was switched off once.
+
+1. [blocker] A repository can borrow from a clone in the scratch folder over a third one. **FIXED by a refusal:** a repository that borrows objects at all does not count as another place for a commit. None of the user's does.
+2. [blocker] A repository between hid the one further up that tracks the files. **FIXED:** every work tree around a path is asked.
+3. [blocker] A bare repository can hold staged work in an index. **FIXED:** a bare one with an index stays; its unfinished operations are asked for too.
+4. [major] `lsof` reports a process that it could not look into as an odd file name. **FIXED:** such a process keeps every path. Looked at on both machines first: on the Mac there is none among 576; on the box always `sshd`, `(sd-pam)` and `gnome-keyring-d`, services of a login that hide themselves and work in no folder. Those are left out by name (`HIDDEN_SERVICES`), or no cleanup there could ever run.
+5. [major] The Mac's branch went with a checkout on the box although a backup on the Mac was missing. **FIXED:** the Mac's own records are asked first, and once more before the branch.

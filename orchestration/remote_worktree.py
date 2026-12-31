@@ -201,6 +201,15 @@ def _top_of_a_repository(repo: Path) -> None:
         raise refuse(f"{repo} is not the top folder of a git repository")
 
 
+def _unsettled_here(item: str) -> str:
+    """What stops a cleanup on this machine: something on record here that is not at its place.  Empty if nothing does."""
+    try:
+        open_records = item_cleanup_host.not_settled(item, [item_cleanup_host.read_record(item), *item_cleanup_host.other_records(item)])
+    except (item_cleanup_host.Unknown, item_cleanup_host.Refused, OSError) as exc:
+        return f"the records of this machine cannot be looked at: {exc}"
+    return item_cleanup_host.stop_reason(open_records) if open_records else ""
+
+
 def _is_held(repo: Path, commit: str) -> bool:
     """Say whether any ref of this machine's repository contains the commit."""
     done = _run(["git", "-C", str(repo), "for-each-ref", "--count=1", f"--contains={commit}", "--format=%(refname)"])
@@ -298,6 +307,8 @@ def remove(
     nobody.  ``dry_run`` makes every check and deletes nothing.
     """
     _top_of_a_repository(repo)
+    if guard is not None and (stopped := _unsettled_here(item)):
+        raise refuse(f"nothing was deleted: the branch {branch} of {repo} would go with the checkout, and {stopped}")
     seen = _own(_host_script(host, "inspect", item, repo.name, removing=True), item, repo.name, branch)
     faults = []
     if seen["head_branch"] != branch:
@@ -337,7 +348,9 @@ def remove(
     outcome = {"removed": seen["path"], "left_in_item_folder": result["left_in_item_folder"], "branch_deleted": False}
     if result.get("item_folder_kept_because"):
         outcome["item_folder_kept_because"] = result["item_folder_kept_because"]
-    if here is not None:
+    if here is not None and guard is not None and (stopped := _unsettled_here(item)):
+        outcome["branch_kept_because"] = stopped
+    elif here is not None:
         try:
             _git(repo, "branch", "-d", branch)
             outcome["branch_deleted"] = True
