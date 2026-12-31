@@ -1443,8 +1443,8 @@ def test_a_git_folder_that_is_none_is_not_answered_for_by_the_repository_around_
     assert "answers for" in kept(clean())[str(trial)]
 
 
-@pytest.mark.parametrize("how", ["it lies there", "it is reached through a link", "its objects are borrowed from there", "they are borrowed over another one", "its store is a link to that one", "one object is a link into it", "its store names that one as its own"])
-def test_a_clone_in_the_scratch_folder_does_not_answer_for_its_own_commits(mac, how):
+@pytest.mark.parametrize("how", ["it lies there", "it is reached through a link", "its objects are borrowed from there", "they are borrowed over another one", "its store is a link to that one", "one object is a link into it", "its store names that one as its own", "that one is mounted over it"])
+def test_a_clone_in_the_scratch_folder_does_not_answer_for_its_own_commits(mac, monkeypatch, how):
     """A worktree of it was recorded and is gone: its main is no other place where the commits are."""
     folder, worktree, scratch, trial, backup = mac.item()
     clone = clone_in(mac, scratch)
@@ -1461,7 +1461,7 @@ def test_a_clone_in_the_scratch_folder_does_not_answer_for_its_own_commits(mac, 
             git(mac.home, "clone", "--quiet", str(clone), str(outside))
             shutil.rmtree(outside / ".git" / "objects")
             (outside / ".git" / "objects").symlink_to(clone / ".git" / "objects")
-        elif how == "its store names that one as its own":
+        elif how in ("its store names that one as its own", "that one is mounted over it"):
             git(mac.home, "clone", "--quiet", str(clone), str(outside))
         elif how == "one object is a link into it":
             git(mac.home, "clone", "--quiet", "--no-hardlinks", str(clone), str(outside))
@@ -1478,6 +1478,10 @@ def test_a_clone_in_the_scratch_folder_does_not_answer_for_its_own_commits(mac, 
         git(outside, "worktree", "add", "--quiet", "-b", "side", str(other), "main")
         assert record("prices", other, "worktree", "--repo", str(outside), "--branch", "side")["changed"]
         git(outside, "worktree", "remove", str(other))
+        if how == "that one is mounted over it":
+            git(outside, "fetch", "--quiet", str(clone), "+main:main", "--update-head-ok")
+            monkeypatch.setattr(host_part, "SECOND_PLACES", True)
+            monkeypatch.setattr(host_part, "mounts", lambda: [("/", False), (str(outside), True)])
         if how == "its store names that one as its own":  # record refuses such a one, so it comes later
             (outside / ".git" / "commondir").write_text(str(clone / ".git") + "\n")
         if how == "it is reached through a link":
@@ -1756,6 +1760,7 @@ def test_a_folder_that_is_mounted_a_second_time_in_the_scratch_folder_keeps_it(m
     second.mkdir()
     (second / "table.db").write_text("the live data itself, by a second path\n")
     assert ("/", False) in host_part.mounts()
+    monkeypatch.setattr(host_part, "SECOND_PLACES", True)
     monkeypatch.setattr(host_part, "mounts", lambda: [("/", False), (str(second), True)])
     result = clean()
     assert (second / "table.db").exists() and "something is mounted there" in kept(result)[str(scratch)] and str(trial) in deleted(result)
@@ -1771,6 +1776,7 @@ def test_a_backup_that_is_recorded_through_a_second_mount_stops_everything(mac, 
     disk.mkdir()
     (disk / "save.db").write_text("a backup on a disk of its own\n")
     assert record("dates", other / "save.db", "backup")["changed"]
+    monkeypatch.setattr(host_part, "SECOND_PLACES", True)
     monkeypatch.setattr(host_part, "mounts", lambda: [("/", False), (str(other), True), (str(disk), False)])
     assert "mounted there from somewhere else now" in deletes_nothing()
     status, said = record("dates", other / "save.db", "backup")
@@ -1778,6 +1784,44 @@ def test_a_backup_that_is_recorded_through_a_second_mount_stops_everything(mac, 
     assert call("forget", "dates", other / "save.db")["changed"]
     assert record("dates", disk / "save.db", "backup")["changed"]  # a whole disk is no second place
     assert str(worktree) in deleted(clean())
+
+
+def test_a_process_that_works_in_a_second_place_of_some_folder_counts_as_a_user(mac, monkeypatch):
+    folder, worktree, scratch, trial, backup = mac.item()
+    other = mac.live / "other"
+    other.mkdir()
+    (other / "rows.db").write_text("x")
+    reader = mac.process(f"import time; f = open({str(other / 'rows.db')!r}); print('ready', flush=True); time.sleep(60)", cwd=mac.home)
+    reader.stdout.readline()
+    monkeypatch.setattr(host_part, "SECOND_PLACES", True)
+    monkeypatch.setattr(host_part, "mounts", lambda: [("/", False), (str(other), True)])
+    result = clean()
+    assert result["deleted"] == [] and f"PID {reader.pid} " in kept(result)[str(scratch)] and str(other / "rows.db") in kept(result)[str(scratch)]
+
+
+@pytest.mark.parametrize("worktree_is", ["removed", "handed over"])
+def test_a_clone_is_still_judged_against_the_repository_of_a_worktree_that_went_before(mac, worktree_is):
+    """Something else holds the scratch folder at first; the next call finds the clone in it as harmless as before."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    clone_in(mac, scratch)
+    if worktree_is == "handed over":
+        git(worktree, "switch", "--quiet", "-c", "roadmap/other")
+    assert str(scratch) in deleted(clean("prices", "--dry-run"))
+    call("keep", "prices", scratch / "prompt.txt", "--because", "F1")
+    result = clean()
+    assert "worktree" not in [entry["kind"] for entry in call("list", "prices")["items"][0]["paths"]] and scratch.exists()
+    call("keep", "prices", scratch / "prompt.txt", "--no-longer")
+    assert str(scratch) in deleted(clean())
+
+
+def test_the_order_of_the_records_decides_nothing(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    clone_in(mac, scratch)
+    git(worktree, "switch", "--quiet", "-c", "roadmap/other")
+    one = host_part.read_record("prices")
+    assert one["paths"][0]["kind"] == "worktree"  # it comes first, and its record goes in this call
+    result = clean()
+    assert str(scratch) in deleted(result) and any("record_dropped" in entry for entry in result["kept"])
 
 
 def test_a_name_with_rare_characters_does_not_shift_what_is_read(mac):

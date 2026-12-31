@@ -50,6 +50,7 @@ KINDS = ("worktree", "checkout", "scratch", "trial-data", "backup")
 EMPTIED = ("scratch", "trial-data")  # kinds whose folder goes with what is in it
 CACHES = ("__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache")
 LSOF = ("/usr/sbin/lsof", "/usr/bin/lsof")
+SECOND_PLACES = sys.platform != "darwin"  # the Mac cannot mount a folder a second time, and to ask it takes time
 GET_FLAGS, LOCKED_FLAGS = 0x80086601, 0x10 | 0x20  # Linux: FS_IOC_GETFLAGS; immutable, append only
 # What lsof writes where it could not look: "/proc/4456/cwd (readlink: Permission denied)".
 UNSEEN = re.compile(r" \((?:readlink|opendir|stat|lstat|open|read): [^()]*\)$")
@@ -118,6 +119,8 @@ def mounts():
 
 def in_a_second_place(path):
     """Say whether a path leads through a folder that is mounted there from somewhere else on the same disk."""
+    if not SECOND_PLACES:
+        return False
     around = [(len(place), number, part) for number, (place, part) in enumerate(mounts()) if under(path, place)]
     return max(around)[2]
 
@@ -915,11 +918,14 @@ class Users:
             # lsof prints such a name in a way of its own, so a user of it would not be recognized.
             raise Unknown("lsof cannot be asked for a path with other characters than plain ASCII: rename it, and record it again")
         users, candidates = [], []
+        second = SECOND_PLACES and any(part for _, part in mounts())
         for pid, files in self.files.items():
             if pid == os.getpid():
                 continue
             process = self.processes.get(pid, {"command": "?", "group": None, "started": "?"})
             opened = [name for name in files["open"] if under(name, path)]
+            if second:  # what it uses by another path can be a thing in this one: it counts as a user of everything
+                opened += [name for name in [*files["open"], files["cwd"] or "/"] if name.startswith("/") and in_a_second_place(name)]
             if opened:
                 users.append({"pid": pid, "command": process["command"][:160], "uses": "has " + opened[0] + " open"})
             elif files["cwd"] and under(files["cwd"], path) and pid not in self.passed:
@@ -933,13 +939,14 @@ class Users:
 # ---- repositories inside what would be deleted
 
 
-def main_refs(record_paths, main_branch, records):
+def main_refs(record_paths, main_branch, records, remembered=()):
     """Where a commit counts as merged: the main branch of each repository that the item has a worktree or a checkout of.
 
     Such a repository stands at its recorded path itself, outside of everything recorded, and has all its objects
     itself: one inside a folder that goes, such as a trial clone that a worktree was made of, or one that borrows from
     such a clone, would answer for commits that go with it.  A checkout answers with its copy of the main branch of
-    the machine that made it.
+    the machine that made it.  ``remembered`` are the repositories of worktrees that are gone already: a clone that
+    was held for another reason is still judged against them by the next call.
     """
     recorded = [entry["path"] for one in records for entry in one["paths"] if entry["kind"] != "backup" and type_of(entry["path"])]
 
@@ -947,7 +954,7 @@ def main_refs(record_paths, main_branch, records):
         return any(same_place(path, top) or lies_under(path, top) for top in recorded)
 
     refs = []
-    for entry in record_paths:
+    for entry in record_paths + [{"kind": "worktree", "repo": repo} for repo in remembered]:
         if entry["kind"] == "worktree" and is_repository(entry.get("repo")) and not goes(entry["repo"]) and not borrows(entry["repo"]):
             refs.append((entry["repo"], "refs/heads/" + main_branch))
         elif entry["kind"] == "checkout" and is_repository(entry["path"]) and not borrows(entry["path"]):
@@ -957,7 +964,7 @@ def main_refs(record_paths, main_branch, records):
 
 def is_repository(path):
     """Say whether a repository of its own stands at a path itself, not behind a link, and git answers for it."""
-    if not path or type_of(path) != "folder" or real(path) != path or type_of(os.path.join(path, ".git")) != "folder":
+    if not path or type_of(path) != "folder" or real(path) != path or in_a_second_place(path) or type_of(os.path.join(path, ".git")) != "folder":
         return False
     return not another_store(path, os.path.join(path, ".git"))
 
@@ -1313,7 +1320,7 @@ def look(item, idle_sessions=(), helpers=(), discard_ignored=False, main_branch=
     """
     mine = read_record(item)
     records = [mine] + other_records(item)
-    refs = main_refs(mine["paths"], main_branch, records)
+    refs = main_refs(mine["paths"], main_branch, records, mine.get("repositories", []))
     users = Users(idle_sessions, helpers, herdr)
     judged, candidates = [], []
     for entry in mine["paths"]:
@@ -1526,6 +1533,11 @@ def delete_merged_branch(item, repo, judged, branch, main_branch):
     return (done.stderr or done.stdout).strip() if done.returncode else ""
 
 
+def remember(mine, worktrees):
+    """Keep the repositories of worktrees whose records go, as long as the item has a record at all."""
+    mine["repositories"] = sorted({*mine.get("repositories", []), *(entry["repo"] for entry in worktrees if entry.get("repo"))})
+
+
 def hand_over(item, one, main_branch):
     """A worktree's folder stays because other work stands in it now: delete the item's own branch, if it is merged.
 
@@ -1554,6 +1566,7 @@ def hand_over(item, one, main_branch):
     if why:
         return {"branch_kept_because": why}
     mine["paths"] = [entry for entry in mine["paths"] if entry is not its[0]]
+    remember(mine, [its[0]])
     write_record(mine)
     return {"branch_deleted": branch, "record_dropped": "the folder is on " + (on or "no branch") + " now and is other work's"}
 
@@ -1585,6 +1598,7 @@ def _finish(item, idle_sessions=(), helpers=(), herdr="herdr"):
     # Only what is certainly gone leaves the record: a path that cannot be looked at now keeps its record.  And a
     # backup or a kept path keeps its record also when its place is empty: that stops the cleanup until somebody
     # settles it.
+    remember(mine, [entry for entry in mine["paths"] if entry["kind"] == "worktree" and surely_gone(entry["path"])])
     mine["paths"] = [entry for entry in mine["paths"] if entry["kind"] == "backup" or not surely_gone(entry["path"])]
     mine.setdefault("cleaned", []).append(now())
     write_record(mine)
