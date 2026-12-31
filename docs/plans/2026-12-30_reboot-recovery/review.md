@@ -2,9 +2,9 @@
 
 ## Status
 
-NEEDS: nothing. I wait for the orchestrator's word that the Codex session's work is on `main` in `~/skills` and `agents`; and, for the box, for "you may write now" on 2026-12-31 after 07:33.
+NEEDS: nothing. The box's real restart waits for "you may write now" on 2026-12-31 after 07:33.
 
-**State (2026-12-30 20:23):** code `4c553f4` **approved by Astra (round 30, 20:18, the module read as a whole)**; skill `fd55a3c` approved (round 9, 18:16), with `main` merged into the branch since (one commit on the review skills, no file of mine); the plan's change D2 approved (17:57). 1,127 tests pass. **All rehearsals passed: R1, R1b (the Mac restarts), R2 (the cleanup, on the Mac and on the box, "R2" below), R3 and R4 simulated.** Not done: the merge, "Going live", and the real restart of the box (2026-12-31 after 07:33; I wait for "you may write now"). Nothing is installed, and nothing live is changed.
+**State (2026-12-30 21:03):** **approved, and being landed** in the slot that the orchestrator gave (Q61: the push may carry the user's two commits, `skills` `f7731c5` and `agents` `f7a0d12`): code `040ba02` (Astra, round 34), skill `c091c10` (round 13), 1,146 tests pass, and so do the tests of the ten projects that depend on `agents`. All rehearsals passed: R1, R1b, R2 (Mac and box), R3 and R4 simulated, and a Codex session as a run's holder ("R5"). "Landed" at the end of this log says what was merged, pushed and installed.
 
 - **`NEEDS (6)`, answered (the orchestrator, 2026-12-30 evening): the whole slot together, after the Codex session has committed.** Then, in this order: I merge that work into both branches (in `agents` it also changes `docs/architecture.md`), finish the three sentences, give Astra what is new, and report; then I get the slot for the merge of `agents`, the merge of `skills`, and the launchd job. The three sentences stand on my branch as a draft against the uncommitted text, not reviewed. A wake-up through `codex queue` is future item F66, not part of this one.
 - **`NEEDS (6)` as asked:** *What I do in the slot, in this order:* (1) `agents`: `merge --ff-only` in `~/projects/agents` and push (the branch is up to date with `main`; the three untracked files of the Codex session there are not touched). (2) `skills`: the same in `~/skills`. (3) The launchd job, by the steps of "Going live". *What changes at once with (1):* `glance --set in-flight` and `--set next` refuse a list in the old form, `wait_worker.sh` can end with `restarted`, and `roadmap_run.sh` and `item_cleanup.sh` exist. You bring the roadmap's lists into the new form right after it.
@@ -652,3 +652,18 @@ At `4c553f4`. Throwaway repositories and items, each finished item beside an ope
 **On the box** (`scratch/r2_box.py`, 24 checks, all as expected), from the Mac with one command and through the rehearsal's wrapper: the checkout stayed while the Mac did not have its commit; a backup that was not at its place stopped everything, the checkout too; after the fetch and the merge the checkout, the scratch folder, the trial copy, the item's folder and the Mac's branch were gone, the backup stayed, and the open item beside it was unchanged, byte for byte. The box's default herdr session and its real state folder were not touched.
 
 The open items were then merged in their throwaway repositories and cleaned with the same command on both machines. Not shown on real folders: an idle agent that is not named with `--idle-session` (R1 named them; tests cover the refusal).
+
+## The Codex work merged in (2026-12-30 20:44 to 21:03)
+
+`skills` `f7731c5` and `agents` `f7a0d12` merged into both branches. Solved by hand: one conflict in each repository, both by keeping both sides (`docs/architecture.md`: the new paragraph on Codex beside this branch's on `wait_worker`; `roadmap-remote-workers.md`, "When the box has stopped": the paragraph on a log watch beside those on a restart). The files of `codex_wake` are exactly as on `main`.
+
+**R5, a Codex session as a run's holder** (20:48 to 20:50, in my own herdr session): `claim` and `check` work inside it. After a stop and start of that session the wake-up typed nothing and had the right message for the user, twice the same.
+
+- **Code, round 31** (20:52, `79eef22`) — REVISE, two majors: a notice named the tab of the claim, not where the session is now; and a Codex session at a dialog got a notice that did not help. Fixed for every agent.
+- **Code, round 32** (20:59, `8007749`) — REVISE, one major: the notice about two copies still named the old tab. Fixed.
+- **Code, round 33** (21:01, `56a36e2`) — REVISE, one major: an old test failed. **My mistake:** I had sent the message "the suite passes" in one chain with the run, before I had its result. The test is corrected, and the next message went out after the result.
+- **Code, round 34** (21:03, `040ba02`) — **APPROVE. No findings.**
+- **Skill, round 10** (20:51, `fe379fd`) — REVISE, two majors: in Codex the saved reports of old waits have to be read before anything is sent; and an old wait whose process is dead cannot be cancelled. **Round 11** (20:52, `bdda0eb`) — REVISE, one major: end the old waits first, then look what they did. **Round 12** (20:59, `3e29d50`) — REVISE, two majors: a cancelled wait's report shows only in `list --all`; and the process that sends is another one than the wait's own. All fixed; the process patterns and the answer of `cancel` were tried.
+- **Skill, round 13** (21:01, `c091c10`) — **APPROVE. No findings.**
+
+For the Codex helper, not mine to change: `cancel` of a wait whose process died with a restart can never finish, so the ID stays in `list` as `interrupted`.
