@@ -25,6 +25,7 @@ Every path is looked at twice: once for the plan, which a dry run prints, and ag
 """
 
 import contextlib
+import datetime
 import fcntl
 import json
 import os
@@ -59,19 +60,26 @@ def canonical(path):
     """The path as the file system itself spells it: links resolved, and where the file system ignores case, the true case.
 
     Two spellings of one path must not be taken for two paths: a record under one and a deletion under another.
+    Where something is there and its spelling cannot be read, as for a file that may not be opened, that is not
+    guessed: the call ends, and nothing is deleted by it.  A path where nothing is comes back as it was given.
     """
     path = os.path.realpath(path)
     if hasattr(fcntl, "F_GETPATH"):  # macOS, whose file systems usually ignore case
         try:
             descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
             return path
+        except OSError as exc:
+            raise Unknown("how the file system spells " + path + " cannot be read: " + str(exc))
         try:
-            return os.fsdecode(fcntl.fcntl(descriptor, fcntl.F_GETPATH, bytes(1024)).split(b"\0")[0]) or path
-        except OSError:
-            return path
+            spelled = os.fsdecode(fcntl.fcntl(descriptor, fcntl.F_GETPATH, bytes(1024)).split(b"\0")[0])
+        except OSError as exc:
+            raise Unknown("how the file system spells " + path + " cannot be read: " + str(exc))
         finally:
             os.close(descriptor)
+        if not spelled:
+            raise Unknown("how the file system spells " + path + " cannot be read")
+        return spelled
     return path
 
 
@@ -98,7 +106,8 @@ def state_dir():
 
 
 def now():
-    return time.strftime("%Y-%m-%d %H:%M:%S")
+    """The time as text, fine enough to name one of two records that were made one right after the other."""
+    return datetime.datetime.now().isoformat(sep=" ", timespec="microseconds")
 
 
 def run(argv, cwd=None, timeout=120):
@@ -328,6 +337,7 @@ def _record(item, path, kind, repo, branch, note):
             # kept path that another record names inside the old place moved with it and is not at its place now:
             # that stops every deletion until each of them is recorded or kept where it lies.
             before = entry["path"]
+            refuse_to_expose(item, before, [mine] + other_records(item))
             entry.update(path=path, **here, moved_from=before, recorded_at=now())
             write_record(mine)
             result = {"recorded": path, "kind": kind, "changed": True, "moved_from": before}
@@ -352,7 +362,8 @@ def _record(item, path, kind, repo, branch, note):
         result["also_on_record"] = (
             "an earlier backup that was recorded at this path, which is another object and is not there now. Nothing is "
             "deleted on this machine until that record is settled: if the earlier backup lies somewhere, record it there; "
-            "if the user says that it is gone, forget " + path + " takes its record out and leaves this one"
+            "if the user says that it is gone, forget " + path + " --recorded-at \"<when it was recorded, as list shows>\" "
+            "takes its record out and leaves this one"
         )
     if kind == "backup":
         misplaced = backup_in_an_emptied_folder(path, [mine] + other_records(item))
@@ -431,76 +442,116 @@ def lies_now(entry, records):
     return sorted(found)
 
 
-def taken_out(entries, records):
-    """Decide which of the records at one path a forget or a keep --no-longer takes out: (out, stay), stay with reasons.
+def refuse_to_expose(item, path, records):
+    """Refuse to take a record away from a path where something stands that only this record keeps from a deletion.
 
-    A path that was used again has a record for each object that stood there.  First go the records whose object
-    is neither there nor in any recorded folder: those are what the caller means after the user said that a thing
-    is gone.  A record whose object lies in a recorded folder never goes: it is what protects the object there,
-    and it is settled by recording the object where it lies.  The record of the object that stands at the path
-    goes only when no other record went in the same call: so one call never takes the protection from two things.
+    While a record names a path and another thing stands there, that thing stays, also inside a folder that is
+    emptied.  If the record goes, or follows its own thing to another place, the other thing would go with the
+    folder around it, and nobody has said that it may.
     """
-    standing = [entry for entry in entries if state_of(entry) == "there"]
-    elsewhere = [(entry, lies_now(entry, records)) for entry in entries if entry not in standing]
-    stale = [entry for entry, where in elsewhere if not where]
-    stay = [(entry, "its object lies at " + ", ".join(where[:3]) + " now: record it there, and this record follows it") for entry, where in elsewhere if where]
-    if stale:
-        return stale, stay + [(entry, "its object stands at the path; the same call once more takes this record out too") for entry in standing]
-    return standing, stay
+    try:
+        there = identity(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    except OSError as exc:
+        raise Unknown("what stands at " + path + " cannot be looked at: " + str(exc))
+    entries = [entry for one in records for entry in one["paths"] + one["kept"]]
+    if any(entry["path"] == path and same_object(entry, there) is True for entry in entries):
+        return  # a record or a keep of its own names it, or it is the very thing whose record this is
+    around = [entry["path"] for entry in entries if entry.get("kind", "backup") != "backup" and entry["path"] != path and under(path, entry["path"])]
+    if around:
+        raise Refused(
+            "something else stands at " + path + " now than what was recorded there, inside " + around[0] + ", which the cleanup "
+            "deletes; the record at that path is all that keeps it. If it is needed, mark it first: keep " + item + " " + path
+            + " --because <...>. If not, delete it or move it away. Then call again"
+        )
 
 
-def keep(item, path, because=None, no_longer=False):
+def the_one(item, entries, made, key, option, path, records):
+    """The one record at a path that a forget or a keep --no-longer takes out; anything unclear is refused.
+
+    A path that was used again has a record for each object that stood there.  One call takes out one of them,
+    and where there are several the caller names it by the time when it was made: none is chosen for the caller.
+    The record of a backup or a kept thing that lies in a recorded folder is not taken out at all: it is what
+    stops the cleanup from deleting that thing, and it is settled by recording the thing where it lies.
+    """
+    chosen = entries if made is None else [entry for entry in entries if entry.get(key) == made]
+    if len(chosen) != 1:
+        raise Refused(
+            path + " has " + str(len(entries)) + " records, one for each thing that stood there"
+            + (", and " + str(len(chosen)) + " of them were made at " + made if made is not None else "")
+            + ". One call takes out one: name it with " + option + ' "<time>". They were made at: '
+            + "; ".join(str(entry.get(key)) + " (its thing is " + state_of(entry) + ")" for entry in entries)
+        )
+    entry = chosen[0]
+    if entry.get("kind", "backup") == "backup" and state_of(entry) != "there":  # a keep has no kind
+        where = lies_now(entry, records)
+        if where:
+            raise Refused(
+                path + " keeps this record: its thing lies at " + ", ".join(where[:3]) + " now, and the record is what "
+                "protects it. Record or keep it there, and this record follows it"
+            )
+    refuse_to_expose(item, path, records)
+    return entry
+
+
+def keep(item, path, because=None, no_longer=False, kept_at=None):
     """Mark a path as still needed, or take that back."""
     with locked(item):
-        return _keep(item, path, because, no_longer)
+        return _keep(item, path, because, no_longer, kept_at)
 
 
-def _keep(item, path, because, no_longer):
+def _keep(item, path, because, no_longer, kept_at=None):
     path = os.path.normpath(os.path.expanduser(path))
     if os.path.lexists(path) and os.path.realpath(path) == path:
         path = canonical(path)
     mine = read_record(item)
     before = [entry for entry in mine["kept"] if entry["path"] == path]
     if no_longer:
-        out, stay = taken_out(before, [mine] + other_records(item))
-        if before and not out:
-            raise Refused(path + " keeps its mark: " + "; ".join(why for _, why in stay))
-        mine["kept"] = [entry for entry in mine["kept"] if not any(entry is one for one in out)]
+        if not before:
+            return {"kept": path, "no_longer": True, "changed": False}
+        out = the_one(item, before, kept_at, "at", "--kept-at", path, [mine] + other_records(item))
+        mine["kept"] = [entry for entry in mine["kept"] if entry is not out]
         write_record(mine)
-        result = {"kept": path, "no_longer": True, "changed": bool(out)}
-        if stay:
-            result["stays"] = [why for _, why in stay]
-        return result
+        return {"kept": path, "no_longer": True, "changed": True, "kept_at": out.get("at")}
     if not because:
         raise Refused("keep needs --because: what still needs the path, such as a future item")
     path = checked_path(path)
-    if not any(under(path, entry["path"]) for entry in mine["paths"]):
-        raise Refused(path + " is not inside anything that item " + item + " has recorded: nothing would delete it")
+    # A keep is for a path that a cleanup would delete: inside something that an item has recorded, this one or another.
+    if not any(under(path, entry["path"]) for one in [mine] + other_records(item) for entry in one["paths"]):
+        raise Refused(
+            path + " is not inside anything that an item has recorded: nothing would delete it there. If a mark of it "
+            "stands at the path where it was before, take that out with keep <that path> --no-longer"
+        )
     # A keep names one object.  The same object kept again, here or after it was moved, is the same record; another
     # object at a path that was kept before gets a record of its own, and the earlier one stays until it is settled.
     seen = identity(path)
     kept_now = {"path": path, "because": because, "at": now(), "dev": seen["dev"], "ino": seen["ino"], "born": seen["born"]}
+    followed = [entry["path"] for entry in mine["kept"] if is_recorded_object(entry, seen) and entry["path"] != path]
+    for old in followed:
+        refuse_to_expose(item, old, [mine] + other_records(item))
     earlier = [entry for entry in mine["kept"] if entry["path"] == path and not is_recorded_object(entry, seen)]
     mine["kept"] = [entry for entry in mine["kept"] if not is_recorded_object(entry, seen)] + [kept_now]
     write_record(mine)
     result = {"kept": path, "because": because, "changed": True}
+    if followed:
+        result["moved_from"] = followed[0]
     if earlier:
         result["also_kept"] = (
             "an earlier mark at this path, which names another object that is not there now. Nothing is deleted on this "
             "machine until that mark is settled: if the earlier thing lies somewhere, keep it there; if it is gone, keep "
-            + path + " --no-longer takes that mark out and leaves this one"
+            + path + " --no-longer --kept-at \"" + str(earlier[0].get("at")) + "\" takes that mark out and leaves this one"
         )
     return result
 
 
-def forget(item, path):
-    """Take a record of a path out of the item's record.
+def forget(item, path, recorded_at=None):
+    """Take one record of a path out of the item's record.
 
     For a backup that the user has deleted or no longer wants protected: a backup's record never goes by itself,
-    also not when its path is empty, because the backup may have been moved, and its record is what protects it
-    where it is now.  And for a path where another thing stands now than what was recorded: without its record
-    nothing there is the item's to delete, until it is recorded again.  ``taken_out`` says which record goes
-    where a path has several.
+    and while the backup is not at its place nothing is deleted on this machine.  And for a path where another
+    thing stands now than what was recorded: without its record it is not the item's to delete, until it is
+    recorded again.  ``the_one`` says which record goes, and refuses where that is not clear.
     """
     with locked(item):
         path = os.path.normpath(os.path.expanduser(path))
@@ -508,15 +559,10 @@ def forget(item, path):
         found = [entry for entry in mine["paths"] if entry["path"] == path]
         if not found:
             raise Refused(path + " is not on record for item " + item + ": list shows what is recorded")
-        out, stay = taken_out(found, [mine] + other_records(item))
-        if not out:
-            raise Refused(path + " keeps its record: " + "; ".join(why for _, why in stay))
-        mine["paths"] = [entry for entry in mine["paths"] if not any(entry is one for one in out)]
+        out = the_one(item, found, recorded_at, "recorded_at", "--recorded-at", path, [mine] + other_records(item))
+        mine["paths"] = [entry for entry in mine["paths"] if entry is not out]
         write_record(mine)
-        result = {"forgotten": path, "kinds": [entry["kind"] for entry in out], "changed": True}
-        if stay:
-            result["stays"] = [entry["kind"] + ": " + why for entry, why in stay]
-        return result
+        return {"forgotten": path, "kinds": [out["kind"]], "recorded_at": out.get("recorded_at"), "changed": True}
 
 
 def protected_objects(item, others):
@@ -1158,7 +1204,10 @@ def look(item, idle_sessions=(), helpers=(), discard_ignored=False, main_branch=
             judged.append({**one, **more, "action": "remove checkout"})
         else:
             judged.append({**one, **more, "action": "remove worktree" if kind == "worktree" else "delete"})
-    return {"item": item, "paths": judged, "helpers_you_could_name": candidates, "notes": users.notes if not users.failed else [users.failed]}
+    return {
+        "item": item, "paths": judged, "helpers_you_could_name": candidates, "notes": users.notes if not users.failed else [users.failed],
+        "stopped": bool(open_records),
+    }
 
 
 def guard_faults(guard):
@@ -1179,7 +1228,7 @@ def guard_faults(guard):
     paths = again["paths"]
     if len(paths) != 1 or paths[0]["action"] != "remove checkout":
         return [paths[0].get("reason", "it is not recorded as this item's checkout any more") if paths else "it is not recorded for this item any more"]
-    return []
+    return last_moment_faults(guard["item"], guard["path"])
 
 
 def still_recorded_object(item, path):
@@ -1188,6 +1237,23 @@ def still_recorded_object(item, path):
         if os.path.lexists(entry["path"]) and os.path.realpath(entry["path"]) == entry["path"] and canonical(entry["path"]) == path:
             return state_of(entry) == "there"
     return False
+
+
+def last_moment_faults(item, path):
+    """Right before a deletion, with nothing more between: say why the path must stay after all.
+
+    The look before it took its time with git and the processes.  A backup that was moved meanwhile is not at its
+    place now, and may lie in this very path: so every backup and kept path on record is looked at once more.
+    """
+    try:
+        open_records = not_settled([read_record(item)] + other_records(item))
+        if open_records:
+            return ["a backup or kept path on record is not at its place any more: " + "; ".join("item " + whose + ", " + where for whose, _, where, _ in open_records[:3]) + "; run the command again"]
+        if not still_recorded_object(item, path):
+            return ["it is not the recorded object any more; run the command again"]
+    except (Unknown, Refused, OSError) as exc:
+        return ["the last look failed: " + str(exc)]
+    return []
 
 
 def delete_whole(path):
@@ -1228,7 +1294,7 @@ def _clean(item, idle_sessions, helpers, discard_ignored, main_branch, dry_run, 
             continue
         if action == "keep":
             stays = {"path": path, "kind": one["kind"], "bytes": one["bytes"], "reason": one["reason"]}
-            if one["kind"] == "worktree" and not dry_run:
+            if one["kind"] == "worktree" and not dry_run and not plan["stopped"]:
                 stays.update(hand_over(item, one, main_branch))
             kept.append(stays)
             continue
@@ -1250,8 +1316,9 @@ def _clean(item, idle_sessions, helpers, discard_ignored, main_branch, dry_run, 
         if second["action"] != action or [a["path"] for a in second.get("around", [])] != [a["path"] for a in one.get("around", [])]:
             kept.append({"path": path, "kind": one["kind"], "bytes": one["bytes"], "reason": "it changed between the look and the deletion: " + str(second.get("reason") or second["action"]) + "; run the command again"})
             continue
-        if not still_recorded_object(item, path):  # nothing stands between this and the deletion
-            kept.append({"path": path, "kind": one["kind"], "bytes": one["bytes"], "reason": "it is not the recorded object any more; run the command again"})
+        stays = last_moment_faults(item, path)  # nothing stands between this and the deletion
+        if stays:
+            kept.append({"path": path, "kind": one["kind"], "bytes": one["bytes"], "reason": stays[0]})
             continue
         try:
             if action == "delete":

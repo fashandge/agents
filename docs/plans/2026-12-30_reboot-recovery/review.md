@@ -4,8 +4,10 @@
 
 NEEDS: nothing
 
-**State (2026-12-30 15:12):** built on `reboot-recovery` in both worktrees. **The code's review goes on past the cap of eight rounds, by the user's decision (Q57): the deleting is made narrower by four rules, each a refusal in place of a search, and Astra reads it again, as many rounds as it takes; the item lands whole once Astra approves the code and the skill.** Round 8 was REVISE with four blockers, all in the deleting; the narrowing for them is being written (round 9 follows). The skill's round 5 was REVISE with two findings about `forget`; its text follows the code. **Rehearsals passed: R1, R1b (the Mac restarts), R3 and R4 simulated (a worker on the box; the box's herdr and the Mac's side restart).** Not done: R2 (the cleanup on real folders, after the approval), then the request for the write slot ("Going live" and the merge), and the real restart of the box (Q48, planned for 2026-12-31 after 07:33, by a `NEEDS (n)` first). Nothing is installed, and nothing live is changed.
+**State (2026-12-30 17:46):** built on `reboot-recovery` in both worktrees; 1,012 tests pass. The code's review goes on past the cap of eight rounds, by the user's decision (Q57), with the deleting made narrower. **Round 9 on the code was REVISE (four blockers, two majors), the skill's round 6 REVISE (two blockers, one major); all are fixed and sent back as round 10 and round 7.** Rehearsals passed: R1, R1b (the Mac restarts), R3 and R4 simulated (a worker on the box; the box's herdr and the Mac's side restart). Not done: R2 (the cleanup on real folders, after the approval), then the request for the write slot ("Going live" and the merge), and the real restart of the box (Q48, planned for 2026-12-31 after 07:33, by a `NEEDS (n)` first). Nothing is installed, and nothing live is changed.
 
+- **Change of model (Q59, the user, 2026-12-30):** Fable high until 17:36, when its weekly limit ended (back 2027-01-04); from then on Claude Opus 5.6 at high effort, the same session resumed in pane `w40:p32`. For the reviewers the author is Opus now, with Fable's work before it: Astra reviews, and Neon may be the second from 2027-01-02 15:40 Pacific. No large fan-out of subagents: the Claude models' shared weekly limit is 84% used until 01-04.
+- **The stop rule, counted:** of round 9's six findings, two were in code that the narrowing had just added (which records a `forget` takes out; a moved `keep`), four in older code. If round 10 again finds cases in code that round 9's fixes added, that is the second round in a row, and I stop with a `NEEDS (n)`.
 - **`NEEDS (2)`, answered (Q57, 2026-12-30, about 15:10), the user's words: "A, continue More rounds of reviews if necessary".** A was: make the deleting narrower, not cleverer. (1) While any backup or kept path on record, of any item on that machine, does not stand at its recorded place as the recorded object, the cleanup deletes nothing there, until a call settles it; the cleanup no longer takes a new object at such a path for the backup by itself, and no longer searches for a backup that was moved. (2) `forget` takes out one record, never the record of an object that lies in a recorded folder. (3) On the box the time an object was made is read with its fraction, and where a recorded time cannot be compared, the path is not deleted. (4) A repository with submodules is never removed by the cleanup. The orchestrator's rule with it: where a finding can be met by refusing and saying why, refuse, and take out the code that the rule makes unnecessary; **if two rounds in a row again find cases in code that the round before added, I stop with a `NEEDS (n)`**. From 2027-01-02 23:40 UTC Neon may read as well.
 - **Reviewers (orchestrator's decision, 2026-12-30):** Astra alone, for the plan and the commits; Neon has no quota until 2027-01-02 23:40 UTC and joins only if rounds are left then. Where Q47 and section 22 say "reviewers", Astra's approval counts. The tests of the cleanup show it refusing each thing that it must not delete.
 - **The two questions, in short:** "The answer" below.
@@ -373,3 +375,24 @@ The user's decision on `NEEDS (2)` (Q57): "A, continue More rounds of reviews if
 **Tests:** the eight tests that asserted the old behaviour are rewritten to the new rule; 19 new ones (round 8's four scenarios, `forget` on a path used twice in both orders, `keep --no-longer`, a host's checkout with another item's backup moved into it and with a leftover `.git/modules`, the fraction, the three answers). Each of the four rules was switched off once: 7, 3, 1 and 2 of the new tests then fail.
 
 **Where this differs from the plan** (`plan.md`, approved in the plan's round 8): the plan had a backup protected "wherever it lies"; the command now protects it at its recorded place and stops when it is not there.
+
+## Code, round 9 — gpt-6.3-astra (high), 2026-12-30 15:22
+
+Commit `a885071`. **VERDICT: REVISE**, four blockers and two majors, all true, all fixed by a refusal, each with a test.
+
+1. [blocker] One `forget` could take out several records at a path. **FIXED.** Where a path has several, the call is refused, lists them with their times and states, and takes the one that the caller names (`--recorded-at`, `--kept-at`). Nothing is chosen for the caller. This is less code than the rule that it replaces.
+2. [blocker] A record that follows its moved folder leaves another thing at the old path without protection, inside a folder that is emptied. **FIXED, for all four calls that can do it** (`record`, `forget`, `keep`, `keep --no-longer`; the finding named the first): they are refused until that thing has a record of its own or is moved away.
+3. [blocker] On the Mac, a backup that cannot be opened kept its old spelling after a rename of its case. **FIXED.** A spelling that cannot be read ends the call, and nothing is deleted.
+4. [blocker] The last check for backups came before the look at git, which takes time. **FIXED.** Every backup and kept path is looked at once more right before each deletion, also on the host. What a `mv` does in the instant after that, no look can see.
+5. [major] A kept file moved into another item's folder could be settled by no call. **FIXED.** `keep` accepts a path inside anything that any item has recorded.
+6. [major] A merged branch was deleted while the cleanup was stopped. **FIXED.**
+
+From my own read, before sending: two records made in the same second could not be told apart (times now have fractions of a second). **Each of the five rules was switched off once in a copy of the code:** the tests then fail (2, 4, 1, 1 and 2 of them). The first time the recheck before the deletion was held by no test; its test is now stronger.
+
+## Skill, round 6 — gpt-6.3-astra (high), 2026-12-30 15:22
+
+Commit `438b718`. **VERDICT: REVISE**, two blockers and one major, all taken.
+
+1. [blocker] "Take the old record out if the answer does not say that it has moved" could take the mark from another file at the old path. **FIXED.** The skill now settles by what `list` shows: only a record whose state is not `there`.
+2. [blocker] One call could take out several records. **FIXED** in the code (its finding 1) and in the text.
+3. [major] A kept file outside its item's folders could block for good. **FIXED** in the code (its finding 5) and in the text.

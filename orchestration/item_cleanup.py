@@ -126,21 +126,24 @@ def as_text(action: str, result: dict[str, Any]) -> str:
             line += f"\nalso on record: {result['also_on_record']}"
         return line + (f"\nmisplaced: {result['misplaced']}" if result.get("misplaced") else "")
     if action == "keep":
-        stays = "".join(f"\nstill kept: {why}" for why in result.get("stays", []))
-        return f"{'kept no longer' if result.get('no_longer') else 'kept'}{where}: {result['kept']}" + (f" ({result['because']})" if result.get("because") else "") + stays + (f"\nalso kept: {result['also_kept']}" if result.get("also_kept") else "")
+        line = f"{'kept no longer' if result.get('no_longer') else 'kept'}{where}: {result['kept']}" + (f" ({result['because']})" if result.get("because") else "")
+        if result.get("no_longer"):
+            line += f" (the mark made at {result['kept_at']})" if result["changed"] else " (it had no mark)"
+        if result.get("moved_from"):
+            line += f" (it was kept as {result['moved_from']}, and has moved)"
+        return line + (f"\nalso kept: {result['also_kept']}" if result.get("also_kept") else "")
     if action == "forget":
-        stays = "".join(f"\nstill on record: {why}" for why in result.get("stays", []))
-        return f"forgotten{where}: {result['forgotten']} ({', '.join(result['kinds'])})" + stays
+        return f"forgotten{where}: {result['forgotten']} ({', '.join(result['kinds'])}, recorded at {result['recorded_at']})"
     if action == "list":
         lines = []
         for item in result["items"]:
             lines.append(f"item {item['item']}{where}:")
             lines += [
                 f"  {path['kind']:<10} {path['path']}  {path['state']}" + (f"  {human(path['bytes'])}" if "bytes" in path else "")
-                + (f"  on {path['branch']}" if path.get("branch") else "")
+                + (f"  on {path['branch']}" if path.get("branch") else "") + (f"  (recorded at {path['recorded_at']})" if path["kind"] == "backup" else "")
                 for path in item["paths"]
             ]
-            lines += [f"  kept       {kept['path']}  {kept['state']}  ({kept['because']})" for kept in item["kept"]]
+            lines += [f"  kept       {kept['path']}  {kept['state']}  ({kept['because']}; kept at {kept.get('at')})" for kept in item["kept"]]
         return "\n".join(lines) or f"nothing is recorded{where}"
     dry = result["dry_run"]
     lines = [f"{'dry run, nothing is deleted' if dry else 'cleaned'}: item {result['item']}{where}"]
@@ -230,27 +233,32 @@ def build_parser() -> argparse.ArgumentParser:
         "Mark a path inside something recorded as still needed; clean leaves it and says why. The mark names the\n"
         "object that stands there. While a kept path is not at its place as that object, nothing is deleted on the\n"
         "machine: keep it again where it lies now, or take the mark back with --no-longer once it is not needed.\n"
-        "--no-longer follows the same rule as forget where a path has several marks.\n"
-        "fields: kept, because, changed; also_kept if an earlier mark at the path names another object; stays for\n"
-        "marks that --no-longer left, each with its reason",
+        "A mark follows its object: kept again where it was moved to, it is the same mark (moved_from). The path lies\n"
+        "inside something that an item has recorded, this one or another. --no-longer takes out one mark, as forget\n"
+        "takes out one record: where a path has several, name it with --kept-at; the mark of a thing that lies in a\n"
+        "recorded folder is refused (keep it there).\n"
+        "fields: kept, because, changed; moved_from; also_kept if an earlier mark at the path names another object;\n"
+        "with --no-longer: kept, no_longer, changed, kept_at",
     )
     keep.add_argument("path")
     needed = keep.add_mutually_exclusive_group(required=True)
     needed.add_argument("--because", help="what still needs it, such as a future item with its number")
     needed.add_argument("--no-longer", action="store_true", help="take the mark back")
+    keep.add_argument("--kept-at", metavar="TIME", help='with --no-longer, where the path has several marks: when the one was made, as list shows it ("2026-12-30 15:01:02.123456")')
     forgotten = action(
         "forget",
-        "Take a record of a path out. For a backup that the user has deleted or no longer wants protected: a\n"
+        "Take one record of a path out. For a backup that the user has deleted or no longer wants protected: a\n"
         "backup's record never goes by itself, and while a backup is not at its recorded place, nothing is deleted on\n"
         "the machine. And for a path where another thing stands now than what was recorded: record it again\n"
-        "afterwards if it is the item's. One record names one object, and a path that was used again has several:\n"
-        "first go the records whose object is neither at the path nor in any recorded folder; the record of an\n"
-        "object that lies in a recorded folder never goes (record it there: the record follows it); the record of\n"
-        "the object that stands at the path goes only when the call took out no other, so call it once more for that.\n"
-        "Before the call, the user has said that the thing is gone: a backup that was saved anew and then moved is\n"
-        "known to no record.\nfields: forgotten, kinds, changed; stays for records that the call left, each with its reason",
+        "afterwards if it is the item's. One record names one thing, and a path that was used again has several:\n"
+        "then the call is refused and lists them with their times and whether each thing is there; name the one with\n"
+        "--recorded-at. The record of a backup that lies in a recorded folder is refused: record the backup there,\n"
+        "and the record follows it. Before the call, the user has said that this backup is gone or no longer wanted:\n"
+        "a backup that was saved anew and then moved is known to no record.\n"
+        "fields: forgotten, kinds, recorded_at, changed",
     )
     forgotten.add_argument("path", help="the path as list shows it")
+    forgotten.add_argument("--recorded-at", metavar="TIME", help='where the path has several records: when the one was made, as list shows it ("2026-12-30 15:01:02.123456")')
     listed = action("list", "Print what is recorded, for one item or for all.\nfields: items, each with item, paths (path, kind, state, ...), kept", item=False)
     listed.add_argument("item", nargs="?", help="one item; default: all")
     listed.add_argument("--sizes", action="store_true", help="also measure each path (bytes)")
@@ -287,10 +295,10 @@ def main(argv: list[str] | None = None) -> int:
             result = on_machine(host, "record", item=args.item, path=path, kind=args.kind, repo=repo, branch=args.branch, note=args.note)
         elif args.action == "keep":
             path = args.path if host else str(Path(args.path).expanduser())
-            result = on_machine(host, "keep", item=args.item, path=path, because=args.because, no_longer=args.no_longer)
+            result = on_machine(host, "keep", item=args.item, path=path, because=args.because, no_longer=args.no_longer, kept_at=args.kept_at)
         elif args.action == "forget":
             path = args.path if host else str(Path(args.path).expanduser())
-            result = on_machine(host, "forget", item=args.item, path=path)
+            result = on_machine(host, "forget", item=args.item, path=path, recorded_at=args.recorded_at)
         elif args.action == "list":
             result = on_machine(host, "list", item=args.item, sizes=args.sizes)
         else:

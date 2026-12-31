@@ -110,7 +110,10 @@ def resolved(roadmap: str) -> Path:
     path = Path(roadmap).expanduser().resolve()
     if not path.is_file():
         raise refuse(f"no roadmap file at {path}: give the path of the run's roadmap")
-    return Path(item_cleanup_host.canonical(str(path)))
+    try:
+        return Path(item_cleanup_host.canonical(str(path)))
+    except item_cleanup_host.Unknown as exc:
+        raise refuse(str(exc)) from exc
 
 
 def stamp(seconds: float) -> str:
