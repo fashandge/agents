@@ -860,7 +860,8 @@ REPOSITORIES = {
     "a store that git cannot read": "it could not be looked at", "a repository in a folder that a clone ignores": "cache.db: a repository with work of its own",
     "a clone inside a bare repository": "hidden: a repository with work of its own", "a clone inside a clone's store": "hidden: a repository with work of its own",
     "a .git folder that is none": "it could not be looked at",
-    "a repository whose files are elsewhere": "for the files of the repository in", "a commit replaced by a merged one": "not in any main: ",
+    "a .git in another spelling": "its .git is spelled otherwise", "a store in another spelling": "it looks like a git store with names in another spelling",
+    "a repository whose files are elsewhere": "for the files of the repository in", "a commit replaced by a merged one": "not in any main: ", "a commit grafted under main": "not in any main: ",
 }
 
 
@@ -896,13 +897,23 @@ def spoil(how, mac, scratch):
         else:
             around = clone_in(mac, scratch) / ".git"
         return (clone_in(mac, around, "hidden") / "one").write_text("changed\n")
+    if how == "a store in another spelling":
+        git(mac.home, "clone", "--quiet", "--bare", str(mac.repo), str(scratch / "origin.git"))
+        return (scratch / "origin.git" / "HEAD").rename(scratch / "origin.git" / "Head")
     clone = clone_in(mac, scratch)
+    if how == "a .git in another spelling":
+        (clone / "one").write_text("changed\n")
+        return (clone / ".git").rename(clone / ".GIT")
     if how == "a repository whose files are elsewhere":
         git(clone, "config", "core.worktree", str(mac.repo))
         return (clone / "one").write_text("an edit that git does not look at\n")
-    if how == "a commit replaced by a merged one":
+    if how in ("a commit replaced by a merged one", "a commit grafted under main"):
         head = commit(clone, "x.txt")
         git(mac.repo, "fetch", "--quiet", str(clone), "main")
+        if how == "a commit grafted under main":
+            (mac.repo / ".git" / "info").mkdir(exist_ok=True)
+            (mac.repo / ".git" / "info" / "grafts").write_text(f"{git(mac.repo, 'rev-parse', 'main')} {head}\n")
+            return git(mac.repo, "merge-base", "--is-ancestor", head, "main")
         git(mac.repo, "replace", "--graft", "main", head)  # git takes the commit for a parent of main now
         return git(mac.repo, "merge-base", "--is-ancestor", head, "main")
     if how == "notes":
@@ -1414,12 +1425,30 @@ def test_a_git_folder_that_is_none_is_not_answered_for_by_the_repository_around_
     assert "answers for" in kept(clean())[str(trial)]
 
 
-def test_a_clone_in_the_scratch_folder_does_not_answer_for_its_own_commits(mac):
+@pytest.mark.parametrize("how", ["it lies there", "it is reached through a link", "its objects are borrowed from there"])
+def test_a_clone_in_the_scratch_folder_does_not_answer_for_its_own_commits(mac, how):
     """A worktree of it was recorded and is gone: its main is no other place where the commits are."""
     folder, worktree, scratch, trial, backup = mac.item()
     clone = clone_in(mac, scratch)
     commit(clone, "only-here.txt")
     other = folder / "of-the-clone"
+    if how != "it lies there":
+        outside = mac.home / "projects" / "clones" / "clone"
+        outside.parent.mkdir()
+        if how == "it is reached through a link":
+            clone.rename(outside)
+        else:
+            git(mac.home, "clone", "--quiet", "--shared", str(clone), str(outside))
+        git(outside, "worktree", "add", "--quiet", "-b", "side", str(other), "main")
+        assert record("prices", other, "worktree", "--repo", str(outside), "--branch", "side")["changed"]
+        git(outside, "worktree", "remove", str(other))
+        if how == "it is reached through a link":
+            outside.rename(clone)
+            outside.parent.rmdir()
+            outside.parent.symlink_to(scratch)  # the folder above it is the link: the last name is a real folder
+        result = clean()
+        assert (clone / "only-here.txt").exists() and "not in any main" in kept(result)[str(scratch)]
+        return
     git(clone, "worktree", "add", "--quiet", "-b", "side", str(other), "main")
     assert record("prices", other, "worktree", "--repo", str(clone), "--branch", "side")["changed"]
     git(clone, "worktree", "remove", str(other))
@@ -1439,6 +1468,40 @@ def test_a_tracked_folder_renamed_only_in_its_case_is_still_the_repositorys_work
     assert record("prices", mac.repo / "fix [x]", "trial-data")["changed"]
     result = clean()
     assert "file(s) in it that git tracks" in kept(result)[str(mac.repo / "fix [x]")]
+
+
+def test_a_path_with_two_dots_is_refused_in_every_call(mac):
+    """Behind a link, "a/link/../b" is not "a/b"."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    (mac.live / "link").symlink_to(scratch)
+    dotted = f"{mac.live}/link/../prices_trial"
+    for said in (record("prices", dotted, "trial-data"), call("keep", "prices", dotted, "--because", "F1"), call("keep", "prices", dotted, "--no-longer"), call("forget", "prices", dotted)):
+        assert said[0] == 2 and "has .. in it" in said[1]
+
+
+def test_a_worktree_inside_another_work_tree_that_does_not_ignore_it_stays(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    outer = mac.home / "projects" / "outer"
+    outer.mkdir()
+    git(outer, "init", "--quiet", "--initial-branch", "main")
+    inner = outer / "vendor"
+    git(mac.repo, "worktree", "add", "--quiet", "-b", "side", str(inner), "main")
+    assert record("prices", inner, "worktree", "--repo", str(mac.repo), "--branch", "side")["changed"]
+    result = clean()
+    assert inner.exists() and "git neither tracks nor ignores" in kept(result)[str(inner)]
+    (outer / ".git" / "info" / "exclude").write_text("vendor\n")
+    assert str(inner) in deleted(clean())
+
+
+def test_a_single_recorded_file_that_may_not_be_read_stays(mac, monkeypatch):
+    folder, worktree, scratch, trial, backup = mac.item()
+    single = mac.live / "one-file.db"
+    single.write_text("a trial copy that is one file\n")
+    record("prices", single, "trial-data")
+    monkeypatch.setattr(host_part, "canonical", lambda path: str(path))  # as on Linux, where it opens nothing
+    single.chmod(0)
+    result = clean()
+    assert single.exists() and "could not be read" in kept(result)[str(single)]
 
 
 def test_a_path_that_lsof_cannot_be_asked_for_stays(mac):
@@ -1814,6 +1877,17 @@ def test_a_checkouts_repository_is_recorded_whole_and_is_the_one_it_was_made_fro
     assert [entry["repo"] for entry in made["paths"] if entry["kind"] == "checkout"] == [str(repo.resolve())]
     status, said = record("dates", checkout, "checkout", "--repo", str(tmp_path), "--branch", "roadmap/dates", "--remote-host", "oci-box")
     assert status == 2 and "is not this machine's repository of" in said
+
+
+def test_a_repository_around_the_recorded_one_does_not_answer_for_it(hosted):
+    """The recorded repository lost its .git, and its folder lies in another repository, which git finds instead."""
+    repo, folder, checkout, scratch, trial, backup = hosted
+    git(repo.parent, "init", "--quiet", "--initial-branch", "main")
+    git(repo.parent, "fetch", "--quiet", str(repo), "+main:main", "roadmap/prices:roadmap/prices", "--update-head-ok")
+    (repo / ".git").rename(repo.parent / "away")
+    result = clean("prices", "--remote-host", "oci-box")
+    assert (checkout / "two").exists() and "is not the top folder of a git repository" in kept(result)[str(checkout)]
+    assert "roadmap/prices" in git(repo.parent, "branch")
 
 
 def test_the_callers_git_variables_do_not_reach_the_removal_on_either_machine(hosted, tmp_path, monkeypatch):

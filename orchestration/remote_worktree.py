@@ -43,7 +43,7 @@ HOST_SCRIPT = r'''
 import json, os, shutil, subprocess, sys
 for name in [name for name in os.environ if name.startswith("GIT_")]:
     del os.environ[name]  # a caller's GIT_DIR or GIT_INDEX_FILE would make git answer for something else
-os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
+os.environ.update(GIT_NO_REPLACE_OBJECTS="1", GIT_GRAFT_FILE=os.devnull)  # history as it was made, not as somebody patched it
 action, item, package = sys.argv[1:4]
 CACHES = ("__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache")
 home = os.path.realpath(os.path.expanduser("~"))
@@ -162,7 +162,7 @@ def refuse(message: str) -> handoff.HandoffError:
 def _run(argv: list[str], *, timeout: float = SECONDS, stdin: str = "") -> subprocess.CompletedProcess[str]:
     # Without the caller's own git variables: a GIT_DIR would make every answer that of another repository.
     inherited = {name: value for name, value in handoff_launcher._process_env().items() if not name.startswith("GIT_")}  # noqa: SLF001
-    environment = {**inherited, "GIT_SSH_COMMAND": " ".join(SSH), "GIT_TERMINAL_PROMPT": "0", "GIT_NO_REPLACE_OBJECTS": "1"}
+    environment = {**inherited, "GIT_SSH_COMMAND": " ".join(SSH), "GIT_TERMINAL_PROMPT": "0", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull}
     try:
         return subprocess.run(argv, input=stdin, capture_output=True, text=True, env=environment, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -193,6 +193,12 @@ def _commit(repo: Path, branch: str) -> str | None:
 def _is_in(repo: Path, commit: str, branch: str) -> bool:
     """Say whether this machine's branch holds the commit.  A commit that is unknown here is not in it."""
     return _run(["git", "-C", str(repo), "merge-base", "--is-ancestor", commit, f"refs/heads/{branch}"]).returncode == 0
+
+
+def _top_of_a_repository(repo: Path) -> None:
+    """Refuse a folder that is no repository itself: git would answer for one around it."""
+    if not repo.is_dir() or os.path.realpath(_git(repo, "rev-parse", "--show-toplevel")) != str(repo):
+        raise refuse(f"{repo} is not the top folder of a git repository")
 
 
 def _is_held(repo: Path, commit: str) -> bool:
@@ -291,6 +297,7 @@ def remove(
     in the run that deletes, whether the path is still the recorded object, holds nothing protected and is used by
     nobody.  ``dry_run`` makes every check and deletes nothing.
     """
+    _top_of_a_repository(repo)
     seen = _own(_host_script(host, "inspect", item, repo.name, removing=True), item, repo.name, branch)
     faults = []
     if seen["head_branch"] != branch:
@@ -396,8 +403,7 @@ def main(argv: list[str] | None = None) -> int:
         repo = args.repo.expanduser().resolve()
         if not ITEM.fullmatch(repo.name):
             raise refuse(f"the folder name of {repo} must be of letters, digits, dots, - and _")
-        if not repo.is_dir() or os.path.realpath(_git(repo, "rev-parse", "--show-toplevel")) != str(repo):
-            raise refuse(f"{repo} is not the top folder of a git repository")
+        _top_of_a_repository(repo)
         if args.action == "create":
             result = create(host, repo, args.item, args.branch, args.source)
         elif args.action == "send":

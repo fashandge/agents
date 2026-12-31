@@ -86,7 +86,7 @@ def clean(
         its_branch = checkout.get("branch")
         if host is None:
             result["kept"].append({**entry, "reason": "a checkout is on a host: clean it from the machine that has its repository, with --remote-host"})
-        elif its_repo is None or not its_repo.is_absolute() or not its_repo.is_dir() or not its_branch:
+        elif its_repo is None or not its_repo.is_absolute() or its_repo.resolve() != its_repo or not its_repo.is_dir() or not its_branch:
             result["kept"].append({**entry, "reason": f"this machine's repository of it is not at {its_repo}, as its record says: record the checkout again with --repo and --branch"})
         else:
             try:

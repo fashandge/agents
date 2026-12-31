@@ -51,7 +51,7 @@ LSOF = ("/usr/sbin/lsof", "/usr/bin/lsof")
 HELPER = re.compile(r"(\d+)@(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)")
 MAC_MAIN = "refs/remotes/mac/"  # where a checkout on a host has the main branch of the machine that made it
 # Without git's own variables: a caller's GIT_DIR would make every answer that of another repository.
-ENVIRONMENT = {**{key: value for key, value in os.environ.items() if not key.startswith("GIT_")}, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1"}
+ENVIRONMENT = {**{key: value for key, value in os.environ.items() if not key.startswith("GIT_")}, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull}
 
 
 class Refused(Exception):
@@ -89,6 +89,8 @@ def everything_in(top):
     It goes everywhere that a deletion would, also into the stores of git; no link is followed.  The first thing that
     cannot be read, or that lies on another file system, ends the look: whoever asks then does not know.
     """
+    if type_of(top) == "file" and not os.access(top, os.R_OK):
+        raise Unknown(top + " could not be read, so what is in it is not known")
     if type_of(top) != "folder":
         return
     own, pending = device(top), [top]
@@ -343,12 +345,19 @@ def other_records(item):
     return found
 
 
-def checked_path(path):
-    """Return a path that may be recorded or kept, or refuse it."""
+def plain(path):
+    """A path as a caller gave it, whole; one with ".." is refused: behind a link that names another place than it seems to."""
     path = os.path.expanduser(path)
     if not os.path.isabs(path):
         raise Refused(path + " is not an absolute path")
-    path = os.path.normpath(path)
+    if ".." in path.split(os.sep):
+        raise Refused(path + " has .. in it: write the path that is meant")
+    return os.path.normpath(path)
+
+
+def checked_path(path):
+    """Return a path that may be recorded or kept, or refuse it."""
+    path = plain(path)
     if type_of(path) is None:
         raise Refused(path + " does not exist: record a thing when it is there")
     if real(path) != path:
@@ -620,7 +629,7 @@ def keep(item, path, because=None, no_longer=False, kept_at=None):
 
 
 def _keep(item, path, because, no_longer, kept_at=None):
-    path = os.path.normpath(os.path.expanduser(path))
+    path = plain(path)
     mine = read_record(item)
     if no_longer:
         before = [entry for entry in mine["kept"] if entry["path"] == path]  # as list prints it: no other spelling
@@ -669,7 +678,7 @@ def forget(item, path, recorded_at=None):
     recorded again.  ``the_one`` says which record goes, and refuses where that is not clear.
     """
     with locked(item):
-        path = os.path.normpath(os.path.expanduser(path))
+        path = plain(path)
         mine = read_record(item)
         found = [entry for entry in mine["paths"] if entry["path"] == path]
         if not found:
@@ -869,27 +878,47 @@ class Users:
 def main_refs(record_paths, main_branch, records):
     """Where a commit counts as merged: the main branch of each repository that the item has a worktree or a checkout of.
 
-    Such a repository lies outside of everything recorded: one inside a folder that goes, such as a trial clone that a
-    worktree was made of, would answer for its own commits.  A checkout answers with its copy of the main branch of
-    the machine that made it.
+    Such a repository stands at its recorded path itself, and it and every store that it borrows objects from lie
+    outside of everything recorded: one inside a folder that goes, such as a trial clone that a worktree was made of,
+    would answer for its own commits.  A checkout answers with its copy of the main branch of the machine that made it.
     """
     recorded = [entry["path"] for one in records for entry in one["paths"] if entry["kind"] != "backup" and type_of(entry["path"])]
+
+    def goes(path):
+        return any(same_place(path, top) or lies_under(path, top) for top in recorded)
+
     refs = []
     for entry in record_paths:
-        if entry["kind"] == "worktree" and entry.get("repo"):
-            if any(same_place(entry["repo"], path) or lies_under(entry["repo"], path) for path in recorded):
-                continue
-            refs.append((entry["repo"], "refs/heads/" + main_branch))
-        elif entry["kind"] == "checkout":
+        if entry["kind"] == "worktree" and is_repository(entry.get("repo")) and not goes(entry["repo"]):
+            if not any(goes(real(store)) for store in borrowed_stores(entry["repo"])):
+                refs.append((entry["repo"], "refs/heads/" + main_branch))
+        elif entry["kind"] == "checkout" and is_repository(entry["path"]):
             refs.append((entry["path"], MAC_MAIN + main_branch))
     return refs
+
+
+def is_repository(path):
+    """Say whether a repository of its own stands at a path itself, not behind a link, and git answers for it."""
+    if not path or type_of(path) != "folder" or real(path) != path or type_of(os.path.join(path, ".git")) != "folder":
+        return False
+    return same_place(git(path, "rev-parse", "--absolute-git-dir").strip(), os.path.join(path, ".git"))
+
+
+def borrowed_stores(repo):
+    """The stores of other repositories that a repository reads objects from (git clone --shared)."""
+    objects = os.path.join(repo, ".git", "objects")
+    try:
+        with open(os.path.join(objects, "info", "alternates"), encoding="utf-8", errors="surrogateescape") as lines:
+            return [os.path.join(objects, line) for line in lines.read().splitlines() if line and not line.startswith("#")]
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError as exc:
+        raise Unknown("what " + repo + " borrows cannot be read: " + str(exc))
 
 
 def merged(commit, refs):
     """Say whether one of the main branches has the commit."""
     for folder, ref in refs:
-        if not os.path.isdir(folder):
-            continue
         if run(["git", "-C", folder, "cat-file", "-e", commit + "^{commit}"]).returncode != 0:
             continue
         if run(["git", "-C", folder, "merge-base", "--is-ancestor", commit, ref]).returncode == 0:
@@ -900,7 +929,7 @@ def merged(commit, refs):
 def held(commit, refs):
     """Say whether any ref of the item's repositories still contains a commit."""
     for folder, _ in refs:
-        if os.path.isdir(folder) and run(["git", "-C", folder, "cat-file", "-e", commit + "^{commit}"]).returncode == 0:
+        if run(["git", "-C", folder, "cat-file", "-e", commit + "^{commit}"]).returncode == 0:
             if git(folder, "for-each-ref", "--count=1", "--contains", commit, "--format=%(refname)").strip():
                 return True
     return False
@@ -1008,8 +1037,10 @@ def repository_store(path, names):
     `.git` that was renamed or copied, the store of a clone with its git folder kept apart.  One that git cannot
     read stays.
     """
-    if not {"HEAD", "objects", "refs"} <= set(names):
+    if not {"head", "objects", "refs"} <= {name.lower() for name in names}:
         return None
+    if not {"HEAD", "objects", "refs"} <= set(names):  # where the file system ignores case, git still takes it for one
+        raise Unknown("it looks like a git store with names in another spelling")
     done = run(["git", "--git-dir", path, "rev-parse", "--is-bare-repository"])
     if done.returncode:
         raise Unknown("it looks like a git store, and git cannot read it: " + done.stderr.strip())
@@ -1030,6 +1061,8 @@ def repositories_in(top, refs, itself=True):
         try:
             if ".git" in names:
                 work = repository_work(folder, refs)
+            elif ".git" in {name.lower() for name in names}:
+                work = ["its .git is spelled otherwise, and is not judged"]
             elif os.path.basename(folder) == ".git":
                 continue  # the store of the repository around it, which is judged there
             else:
@@ -1063,7 +1096,7 @@ def worktree_faults(entry, main_branch, discard_ignored, refs):
     faults = []
     if type_of(os.path.join(path, ".git")) != "file":
         return ["it is not a git worktree any more"]
-    if not repo or not os.path.isdir(repo):
+    if not is_repository(repo):
         return ["its repository " + str(repo) + " is not there"]
     listed = git(repo, "worktree", "list", "--porcelain")
     if "worktree " + path + "\n" not in listed + "\n":
@@ -1200,8 +1233,7 @@ def slow_faults(entry, main_branch, discard_ignored, refs, users):
     try:
         if kind == "worktree":
             reasons += worktree_faults(entry, main_branch, discard_ignored, refs)
-        elif kind in EMPTIED:
-            reasons += work_of_a_repository(path)
+        reasons += work_of_a_repository(path)
         # A checkout's files, stashes and every ref are remote_worktree's to judge, against the machine that made it.
     except (Unknown, OSError) as exc:
         reasons.append("it could not be looked at: " + str(exc))
@@ -1308,9 +1340,9 @@ def hand_over(item, one, main_branch):
     The folder is then no longer this item's, and its record goes, so that the other work's cleanup can take it.
     """
     repo, branch, path = one.get("repo"), one.get("branch"), one["path"]
-    if not repo or not branch or not os.path.isdir(repo) or not os.path.isfile(os.path.join(path, ".git")):
-        return {}
     try:
+        if not branch or not is_repository(repo) or type_of(os.path.join(path, ".git")) != "file":
+            return {}
         on = git(path, "symbolic-ref", "--short", "--quiet", "HEAD", nothing=(1,)).strip()
     except Unknown:
         return {}

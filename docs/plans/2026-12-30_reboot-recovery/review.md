@@ -4,7 +4,7 @@
 
 NEEDS: nothing
 
-**State (2026-12-30 18:37):** built on `reboot-recovery` in both worktrees; 1,049 tests pass. **The skill is approved by Astra (round 9, 18:16, `fd55a3c`)**, the plan's change D2 too (17:57). Round 13 on the code, for which Astra read the module as a whole, was REVISE (three blockers, three majors), none against the design; all fixed and sent back as round 14. Rehearsals passed: R1, R1b (the Mac restarts), R3 and R4 simulated (a worker on the box; the box's herdr and the Mac's side restart). Ready but not run: R2 (the cleanup on real folders, on the Mac and on the box, after the approval) and the real restart of the box, for which I wait for "you may write now". After the approval: the request for the write slot for "Going live" and the merge. Nothing is installed, and nothing live is changed.
+**State (2026-12-30 18:43):** built on `reboot-recovery` in both worktrees; 1,058 tests pass. **The skill is approved by Astra (round 9, 18:16, `fd55a3c`)**, the plan's change D2 too (17:57). The code goes on round by round: 13 and 14, each a read of the whole module, were REVISE (six findings each), none against the design; all fixed, round 15 is with Astra. Rehearsals passed: R1, R1b (the Mac restarts), R3 and R4 simulated (a worker on the box; the box's herdr and the Mac's side restart). Ready but not run: R2 (the cleanup on real folders, on the Mac and on the box, after the approval) and the real restart of the box, for which I wait for "you may write now". After the approval: the request for the write slot for "Going live" and the merge. Nothing is installed, and nothing live is changed.
 
 - **`NEEDS (5)`, answered (the orchestrator, 2026-12-30 evening): A.** One walk for every question of safety, one question for the type of a thing, and any error ends the look with nothing deleted. **The stop rule from now on counts only findings against the design:** the rule "whole or not at all", what counts as something to keep, and the records. A finding about a single wrong or hidden answer I repair in the one walk and send the next round without asking, as many as it takes (Q57). Near an approval Astra reads the module once as a whole, so that the approval is of all of it.
 - **`NEEDS (3)`, answered (the orchestrator's decision, 2026-12-30 evening; the user is told and has not seen it yet): A.** A recorded folder goes whole or stays whole; what must stay in it keeps it, listed with its size and the reason, until somebody moves that thing out, which is the item's worker's task before it reports that it is finished. The limit is accepted and goes into the documentation, the skill and the prompt to Astra. The stop rule stays: two rounds in a row with findings in code that the round before added, and I stop.
@@ -490,3 +490,16 @@ Commit `67c2832`, the module read as a whole. **VERDICT: REVISE**, three blocker
 6. [major] A single file that may not be read went with the folder. **FIXED.**
 
 From my own read, two more of the kind: a repository whose settings name another folder for its files, and git's replacement refs, which can make a commit look merged. Both closed.
+
+## Code, round 14 — gpt-6.3-astra (high), 2026-12-30 18:39
+
+Commit `80a86e5`. **VERDICT: REVISE**, four blockers and two majors, all true, none against the design. Each has a test, and each repair was switched off once.
+
+1. [blocker] A link where the item's repository was let a clone in the scratch folder answer for itself. **FIXED:** only a repository that stands at its recorded path itself counts; also none that borrows its objects from a folder that goes (my addition).
+2. [blocker] `a/link/../b` was taken for `a/b`. **FIXED:** a path with `..` is refused in every call.
+3. [blocker] On the Mac, a `.git` or a store whose names were changed in their case was not seen. **FIXED:** it is seen, and kept as not judged.
+4. [blocker] A checkout's repository that lost its `.git` was answered for by one around it. **FIXED:** the check of the other command now stands in the removal itself.
+5. [major] A worktree or checkout inside another work tree was not asked about that one. **FIXED:** reason 6 for every kind.
+6. [major] On Linux a single recorded file that may not be read went. **FIXED.**
+
+From my own read: git's old file of grafts can make a commit look merged, like replacement refs; closed on both machines.
