@@ -1439,7 +1439,7 @@ def test_a_git_folder_that_is_none_is_not_answered_for_by_the_repository_around_
     assert "answers for" in kept(clean())[str(trial)]
 
 
-@pytest.mark.parametrize("how", ["it lies there", "it is reached through a link", "its objects are borrowed from there", "they are borrowed over another one", "its store is a link to that one"])
+@pytest.mark.parametrize("how", ["it lies there", "it is reached through a link", "its objects are borrowed from there", "they are borrowed over another one", "its store is a link to that one", "one object is a link into it"])
 def test_a_clone_in_the_scratch_folder_does_not_answer_for_its_own_commits(mac, how):
     """A worktree of it was recorded and is gone: its main is no other place where the commits are."""
     folder, worktree, scratch, trial, backup = mac.item()
@@ -1457,6 +1457,12 @@ def test_a_clone_in_the_scratch_folder_does_not_answer_for_its_own_commits(mac, 
             git(mac.home, "clone", "--quiet", str(clone), str(outside))
             shutil.rmtree(outside / ".git" / "objects")
             (outside / ".git" / "objects").symlink_to(clone / ".git" / "objects")
+        elif how == "one object is a link into it":
+            git(mac.home, "clone", "--quiet", "--no-hardlinks", str(clone), str(outside))
+            one = git(outside, "rev-parse", "HEAD")
+            loose = pathlib.Path(".git", "objects", one[:2], one[2:])
+            (outside / loose).unlink()
+            (outside / loose).symlink_to(clone / loose)
         else:
             source = clone
             if how == "they are borrowed over another one":
@@ -1559,8 +1565,8 @@ def test_a_process_that_cannot_be_looked_into_keeps_everything_but_a_logins_own_
         assert str(scratch) in deleted(result)
 
 
-@pytest.mark.parametrize("what", ["a folder that may not be changed", "a locked file", "a socket"])
-def test_what_a_deletion_would_stop_at_keeps_the_folder_whole(mac, what):
+@pytest.mark.parametrize("what", ["a folder that may not be changed", "a locked file", "an access list", "a thing of another user", "a socket"])
+def test_what_a_deletion_would_stop_at_keeps_the_folder_whole(mac, monkeypatch, what):
     import socket
 
     folder, worktree, scratch, trial, backup = mac.item()
@@ -1581,6 +1587,17 @@ def test_what_a_deletion_would_stop_at_keeps_the_folder_whole(mac, what):
         if not hasattr(os, "chflags"):
             pytest.skip("this system has no such flags")
         os.chflags(inner, 2)  # uchg
+    elif what == "an access list":
+        if sys.platform != "darwin":
+            pytest.skip("only the Mac has these")
+        subprocess.run(["/bin/chmod", "+a", "everyone deny delete", str(inner)], check=True)
+    elif what == "a thing of another user":
+        real = host_part.held_fast
+
+        class Theirs:
+            st_uid = os.getuid() + 1
+
+        monkeypatch.setattr(host_part, "held_fast", lambda path, seen: real(path, Theirs if path == str(inner) else seen))
     before = tree_of(scratch) if what != "a socket" else None
     try:
         result = clean()
@@ -1590,6 +1607,8 @@ def test_what_a_deletion_would_stop_at_keeps_the_folder_whole(mac, what):
         inner.parent.chmod(0o755)
         if what == "a locked file":
             os.chflags(inner, 0)
+        if what == "an access list":
+            subprocess.run(["/bin/chmod", "-N", str(inner)], check=True)
         if listening:
             listening.close()
 
@@ -1601,9 +1620,57 @@ def test_a_branch_that_moved_or_that_only_the_present_head_has_is_not_deleted(ma
     git(mac.repo, "branch", "only-in-side")
     assert "not merged into main" in host_part.delete_merged_branch(str(mac.repo), "only-in-side", "main")
     git(mac.repo, "switch", "--quiet", "main")
-    assert "checked out in a worktree" in host_part.delete_merged_branch(str(mac.repo), "roadmap/prices", "main")
+    assert str(worktree) in host_part.delete_merged_branch(str(mac.repo), "roadmap/prices", "main")  # git says who has it
     assert "only-in-side" in git(mac.repo, "branch") and str(worktree) in deleted(clean())
     assert "roadmap/prices" not in git(mac.repo, "branch")
+
+
+class LinuxStat:
+    """What a stat gives on Linux: no flags."""
+    st_uid, st_mode = os.getuid(), 0o100644
+
+
+@pytest.mark.parametrize("flags, word", [(0, ""), (0x10, "is locked"), (0x20, "is locked"), (0x80000, ""), (OSError(25, "no such ioctl"), ""), (OSError(5, "Input/output error"), None)])
+def test_on_linux_a_locked_file_is_known_by_its_flags(tmp_path, monkeypatch, flags, word):
+    (tmp_path / "f").write_text("x")
+
+    def ioctl(descriptor, request, buffer):
+        if isinstance(flags, OSError):
+            raise flags
+        return flags.to_bytes(8, sys.byteorder)
+
+    monkeypatch.setattr(host_part.fcntl, "ioctl", ioctl)
+    monkeypatch.setattr(host_part.errno, "ENOTTY", 25)
+    if word is None:
+        with pytest.raises(host_part.Unknown, match="is locked cannot be looked at"):
+            host_part.held_fast(str(tmp_path / "f"), LinuxStat)
+    else:
+        assert host_part.held_fast(str(tmp_path / "f"), LinuxStat).startswith(word) and (word or not host_part.held_fast(str(tmp_path / "f"), LinuxStat))
+
+
+def test_the_main_branch_and_a_branch_that_points_to_it_are_never_deleted(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    git(mac.repo, "switch", "--quiet", "-c", "elsewhere")  # nobody has main checked out
+    for name in ("main", "Main"):
+        assert "it is the main branch" == host_part.delete_merged_branch(str(mac.repo), name, "main")
+    git(mac.repo, "symbolic-ref", "refs/heads/alias", "refs/heads/main")
+    assert "it only points to another branch" == host_part.delete_merged_branch(str(mac.repo), "alias", "main")
+    of_main = folder / "of-main"
+    git(mac.repo, "worktree", "add", "--quiet", str(of_main), "main")
+    assert record("prices", of_main, "worktree", "--repo", str(mac.repo), "--branch", "main")["changed"]
+    result = clean()
+    assert [entry["branch_kept_because"] for entry in result["deleted"] if entry["path"] == str(of_main)] == ["it is the main branch"]
+    assert git(mac.repo, "rev-parse", "--verify", "refs/heads/main")
+
+
+def test_a_branch_that_a_worktree_rebases_is_not_deleted(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    other = mac.home / "rebasing"
+    git(mac.repo, "branch", "side", "main")
+    git(mac.repo, "worktree", "add", "--quiet", str(other), "side")
+    subprocess.run(["git", "-C", str(other), "rebase", "--quiet", "-x", "false", "HEAD~1"], capture_output=True)  # it stops there
+    assert "detached" in git(mac.repo, "worktree", "list", "--porcelain")
+    assert host_part.delete_merged_branch(str(mac.repo), "side", "main") and "side" in git(mac.repo, "branch")
 
 
 def test_a_shared_worktree_is_handed_over_also_after_a_rename_of_its_case(mac):

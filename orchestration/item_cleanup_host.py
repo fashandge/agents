@@ -30,7 +30,9 @@ who changes something inside the folder in the second in which it is deleted.
 """
 
 import contextlib
+import ctypes
 import datetime
+import errno
 import fcntl
 import json
 import os
@@ -48,6 +50,7 @@ KINDS = ("worktree", "checkout", "scratch", "trial-data", "backup")
 EMPTIED = ("scratch", "trial-data")  # kinds whose folder goes with what is in it
 CACHES = ("__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache")
 LSOF = ("/usr/sbin/lsof", "/usr/bin/lsof")
+GET_FLAGS, LOCKED_FLAGS = 0x80086601, 0x10 | 0x20  # Linux: FS_IOC_GETFLAGS; immutable, append only
 # What lsof writes where it could not look: "/proc/4456/cwd (readlink: Permission denied)".
 UNSEEN = re.compile(r" \((?:readlink|opendir|stat|lstat|open|read): [^()]*\)$")
 # Services of a login that hide themselves from every other process, and work in no folder of the user's.
@@ -923,10 +926,7 @@ def borrows(repo):
     objects = os.path.join(repo, ".git", "objects")
     if type_of(objects) != "folder" or type_of(os.path.join(objects, "info", "alternates")):
         return True
-    for folder in [objects] + [os.path.join(objects, name) for name in ("info", "pack")]:
-        if type_of(folder) == "folder" and any(type_of(os.path.join(folder, name)) == "link" for name in os.listdir(folder)):
-            return True
-    return False
+    return any(type_of(os.path.join(folder, name)) == "link" for folder, names in everything_in(objects) for name in names)
 
 
 def merged(commit, refs):
@@ -1062,6 +1062,41 @@ def repository_store(path, names):
     return "bare" if done.stdout.strip() == "true" else "of a work tree elsewhere"
 
 
+def held_fast(path, seen):
+    """Why the system would not let this user delete one thing, beyond the permissions of its folder; or nothing."""
+    if seen.st_uid != os.getuid():
+        return "belongs to another user"
+    if hasattr(seen, "st_flags"):  # the Mac: flags in every stat, and access lists, which can forbid a deletion
+        if seen.st_flags & (stat.UF_IMMUTABLE | stat.UF_APPEND | stat.SF_IMMUTABLE | stat.SF_APPEND):
+            return "is locked against changes"
+        return "has an access list, which can forbid it" if has_access_list(path) else ""
+    if stat.S_ISREG(seen.st_mode) or stat.S_ISDIR(seen.st_mode):  # Linux: the flags of chattr, asked of the open file
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            try:
+                flags = int.from_bytes(fcntl.ioctl(descriptor, GET_FLAGS, bytes(8)), sys.byteorder)
+            finally:
+                os.close(descriptor)
+        except OSError as exc:
+            if exc.errno in (errno.ENOTTY, errno.EOPNOTSUPP, errno.EINVAL):
+                return ""  # this file system has no such flags
+            raise Unknown("whether " + path + " is locked cannot be looked at: " + str(exc))
+        if flags & LOCKED_FLAGS:
+            return "is locked against changes"
+    return ""
+
+
+def has_access_list(path):
+    """Say whether a thing on the Mac has an access list (ls -le)."""
+    system = ctypes.CDLL(None)
+    system.acl_get_link_np.restype, system.acl_get_link_np.argtypes = ctypes.c_void_p, [ctypes.c_char_p, ctypes.c_int]
+    system.acl_free.argtypes = [ctypes.c_void_p]
+    found = system.acl_get_link_np(os.fsencode(path), 0x100)  # ACL_TYPE_EXTENDED
+    if found:
+        system.acl_free(found)
+    return bool(found)
+
+
 def not_to_be_deleted(folder, names):
     """What in a folder a deletion would fail at, or must not take: reasons.  It would stop halfway, with the rest gone."""
     reasons = []
@@ -1074,8 +1109,9 @@ def not_to_be_deleted(folder, names):
             continue
         except OSError as exc:
             raise Unknown("what " + path + " is cannot be looked at: " + str(exc))
-        if getattr(seen, "st_flags", 0) & (stat.UF_IMMUTABLE | stat.UF_APPEND | stat.SF_IMMUTABLE | stat.SF_APPEND):
-            reasons.append(path + " is locked against changes, so the deletion would stop there")
+        why = held_fast(path, seen)
+        if why:
+            reasons.append(path + " " + why + ", so the deletion would stop there")
         if stat.S_ISSOCK(seen.st_mode):
             reasons.append(path + " is a socket: a program may be listening there. If none is, delete it")
     return reasons
@@ -1378,22 +1414,19 @@ def _clean(item, idle_sessions, helpers, discard_ignored, main_branch, dry_run, 
 def delete_merged_branch(repo, branch, main_branch):
     """Delete a branch that the main branch has; return why it stays, or nothing.
 
-    ``git branch -d`` alone is not enough: it also takes a branch that only its upstream or the present HEAD has.  It
-    is deleted as the commit that was asked about, so one that moves in between stays.
+    ``git branch -d`` does it, with its own protections, such as for a branch that a worktree has or rebases.  Asked
+    right before it: that this is a branch of its own, and that the main branch has it, because git also takes one
+    that only its upstream or the present HEAD has.
     """
     name = "refs/heads/" + branch
-    commit = git(repo, "rev-parse", "--verify", "--quiet", name, nothing=(1,)).strip()
-    if not commit:
-        return "it is not there"
-    if run(["git", "-C", repo, "merge-base", "--is-ancestor", commit, "refs/heads/" + main_branch]).returncode != 0:
+    if branch.lower() == main_branch.lower():  # one name where the file system ignores case
+        return "it is the main branch"
+    if git(repo, "symbolic-ref", "--quiet", name, nothing=(1,)).strip():
+        return "it only points to another branch"
+    if run(["git", "-C", repo, "merge-base", "--is-ancestor", name, "refs/heads/" + main_branch]).returncode != 0:
         return "it is not merged into " + main_branch
-    if "branch " + name in git(repo, "worktree", "list", "--porcelain").splitlines():
-        return "it is checked out in a worktree of " + repo
-    done = run(["git", "-C", repo, "update-ref", "-d", name, commit])
-    if done.returncode:
-        return (done.stderr or done.stdout).strip()
-    run(["git", "-C", repo, "config", "--remove-section", "branch." + branch])  # its upstream, as git branch -d does
-    return ""
+    done = run(["git", "-C", repo, "branch", "-d", branch])
+    return (done.stderr or done.stdout).strip() if done.returncode else ""
 
 
 def hand_over(item, one, main_branch):
