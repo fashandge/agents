@@ -337,7 +337,7 @@ This replaces what section D says about emptying a folder around what stays, abo
 
 **The rule.** A recorded path is deleted whole, or it stays whole and is listed with its size and every reason. Nothing is deleted out of a folder. What a folder holds that nobody recorded or marked goes with it: that is what recording a folder as scratch or trial data means.
 
-**A recorded scratch folder, trial copy, worktree or checkout stays when one of these holds.** They are asked for each path by itself; no path's answer depends on another's.
+**A recorded scratch folder, trial copy, worktree or checkout stays when one of these holds.** They are asked for each path by itself; no path's answer depends on another's, with one exception (round 24 of the code's review): a checkout on a host answers for the clones there, so it goes after every other recorded path of the item that holds a repository.
 
 1. **The machine is not settled:** a backup or a marked path of any item, or any recorded path of another item, does not stand at its recorded place as the recorded object. Then every path stays, and no branch is deleted. The reason names each such record; a call settles it (below). Nobody searches for the missing thing: moved, also to another disk, saved anew or deleted, it stops the cleanup in the same way. The closed item's own scratch folder, trial copy, worktree or checkout does not count here: gone, its record is dropped; replaced, that path stays (2).
 2. **It is not, for certain, the recorded object** (inode number and time of making; what cannot be compared counts as no).

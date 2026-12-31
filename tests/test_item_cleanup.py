@@ -1443,7 +1443,7 @@ def test_a_git_folder_that_is_none_is_not_answered_for_by_the_repository_around_
     assert "answers for" in kept(clean())[str(trial)]
 
 
-@pytest.mark.parametrize("how", ["it lies there", "it is reached through a link", "its objects are borrowed from there", "they are borrowed over another one", "its store is a link to that one", "one object is a link into it", "its store names that one as its own", "that one is mounted over it"])
+@pytest.mark.parametrize("how", ["it lies there", "it is reached through a link", "its objects are borrowed from there", "they are borrowed over another one", "its store is a link to that one", "one object is a link into it", "its store names that one as its own", "that one is mounted over it", "the store of that one is mounted over its own"])
 def test_a_clone_in_the_scratch_folder_does_not_answer_for_its_own_commits(mac, monkeypatch, how):
     """A worktree of it was recorded and is gone: its main is no other place where the commits are."""
     folder, worktree, scratch, trial, backup = mac.item()
@@ -1461,7 +1461,7 @@ def test_a_clone_in_the_scratch_folder_does_not_answer_for_its_own_commits(mac, 
             git(mac.home, "clone", "--quiet", str(clone), str(outside))
             shutil.rmtree(outside / ".git" / "objects")
             (outside / ".git" / "objects").symlink_to(clone / ".git" / "objects")
-        elif how in ("its store names that one as its own", "that one is mounted over it"):
+        elif how in ("its store names that one as its own", "that one is mounted over it", "the store of that one is mounted over its own"):
             git(mac.home, "clone", "--quiet", str(clone), str(outside))
         elif how == "one object is a link into it":
             git(mac.home, "clone", "--quiet", "--no-hardlinks", str(clone), str(outside))
@@ -1478,6 +1478,10 @@ def test_a_clone_in_the_scratch_folder_does_not_answer_for_its_own_commits(mac, 
         git(outside, "worktree", "add", "--quiet", "-b", "side", str(other), "main")
         assert record("prices", other, "worktree", "--repo", str(outside), "--branch", "side")["changed"]
         git(outside, "worktree", "remove", str(other))
+        if how == "the store of that one is mounted over its own":
+            git(outside, "fetch", "--quiet", str(clone), "+main:main", "--update-head-ok")
+            monkeypatch.setattr(host_part, "SECOND_PLACES", True)
+            monkeypatch.setattr(host_part, "mounts", lambda: [("/", False), (str(outside / ".git"), True)])
         if how == "that one is mounted over it":
             git(outside, "fetch", "--quiet", str(clone), "+main:main", "--update-head-ok")
             monkeypatch.setattr(host_part, "SECOND_PLACES", True)
@@ -1738,6 +1742,7 @@ def test_a_branch_stays_if_the_machine_is_not_settled_any_more_when_its_turn_com
 @pytest.mark.parametrize("listed, found", [
     ("22 1 8:1 / / rw - xfs /dev/sda rw\n23 22 8:1 /home/x /top/scratch/live\\040data rw - xfs /dev/sda rw\n", [("/", False), ("/top/scratch/live data", True)]),
     ("22 1 8:1 / / rw - xfs /dev/sda rw\n23 22 8:1 /home/a\u00a0b\u2028c /top/scratch/live rw - xfs /dev/sda rw\n", [("/", False), ("/top/scratch/live", True)]),
+    ("22 1 8:1 / / rw - xfs /dev/sda rw\n23 22 8:16 / /mnt/disk rw - xfs /dev/sdb rw\n24 22 8:1 / /mirror rw - xfs /dev/sda rw\n", [("/", False), ("/mnt/disk", False), ("/mirror", True)]),
     ("nothing of the kind\n", None),
 ])
 def test_on_linux_the_mounts_are_read_from_the_system(monkeypatch, listed, found):
@@ -2204,6 +2209,34 @@ def test_each_checkout_of_an_item_is_removed_by_its_own_record(hosted, box, tmp_
     assert (checkout / "three").exists() and "is not in main" in kept(result)[str(checkout)]
     assert not there.exists() and str(there) in deleted(result)
     assert "roadmap/prices-lib" not in git(library, "branch") and "roadmap/prices" in git(repo, "branch")
+
+
+@pytest.mark.parametrize("order", ["as recorded", "the other way round"])
+def test_a_checkout_goes_after_the_one_that_holds_a_clone_of_it(hosted, box, tmp_path, order):
+    repo, folder, checkout, scratch, trial, backup = hosted
+    library, other = second_checkout(hosted, box, tmp_path)
+    assert remote_worktree.main(["send", "prices", "--repo", str(repo), "--remote-host", "oci-box"]) == 0  # its main, with the merge
+    (other / ".git" / "info" / "exclude").write_text("*.db\n")
+    git(box, "clone", "--quiet", str(checkout), str(other / "copy.db"))  # ignored there by its name
+    if order == "the other way round":
+        of = folder.parent.parent / ".local/state/agents/item_cleanup/prices.json"
+        one = json.loads(of.read_text())
+        one["paths"].reverse()
+        of.write_text(json.dumps(one))
+    result = clean("prices", "--remote-host", "oci-box", "--discard-ignored")
+    assert not checkout.exists() and not other.exists(), kept(result)
+
+
+def test_a_checkout_waits_for_a_clone_in_the_scratch_folder_that_something_else_holds(hosted):
+    repo, folder, checkout, scratch, trial, backup = hosted
+    assert remote_worktree.main(["send", "prices", "--repo", str(repo), "--remote-host", "oci-box"]) == 0  # its main, with the merge
+    git(scratch, "clone", "--quiet", str(checkout), str(scratch / "clone"))
+    call("keep", "prices", scratch / "prompt.txt", "--because", "F1", "--remote-host", "oci-box")
+    result = clean("prices", "--remote-host", "oci-box")
+    assert (checkout / "two").exists() and "that goes first" in kept(result)[str(checkout)]
+    call("keep", "prices", scratch / "prompt.txt", "--no-longer", "--remote-host", "oci-box")
+    result = clean("prices", "--remote-host", "oci-box")
+    assert not checkout.exists() and not scratch.exists(), kept(result)
 
 
 def test_a_removal_of_another_path_than_the_one_judged_is_refused(hosted, box, tmp_path, capsys):

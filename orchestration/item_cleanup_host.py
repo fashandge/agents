@@ -98,10 +98,10 @@ def lines_of(text):
 
 
 def mounts():
-    """What is mounted on this machine: (place, whether it shows only a part of its file system).
+    """What is mounted on this machine: (place, whether it is a second place of what is somewhere else already).
 
-    A folder can be mounted a second time somewhere else on the same disk (Linux, mount --bind), which no device number
-    shows: what is in it then has two paths.
+    On Linux a folder can be mounted a second time somewhere else on the same disk (mount --bind), and a whole disk
+    too, which no device number shows: what is in it then has two paths.  The first place of a disk is its own.
     """
     if sys.platform == "darwin":
         found = [(match[1], False) for match in (re.search(r" on (/.*) \([^()]*\)$", line) for line in lines_of(run(["/sbin/mount"]).stdout)) if match]
@@ -109,7 +109,10 @@ def mounts():
         try:
             with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape", newline="\n") as text:
                 fields = [line.split(" ") for line in lines_of(text.read())]  # only the plain space parts them; others are written \040
-            found = [(re.sub(r"\\([0-7]{3})", lambda code: chr(int(code[1], 8)), one[4]), one[3] != "/") for one in fields]
+            found, disks = [], set()
+            for one in fields:
+                found.append((re.sub(r"\\([0-7]{3})", lambda code: chr(int(code[1], 8)), one[4]), one[3] != "/" or one[2] in disks))
+                disks.add(one[2])
         except (OSError, IndexError) as exc:
             raise Unknown("what is mounted on this machine cannot be looked at: " + str(exc))
     if "/" not in [place for place, _ in found]:  # it always is: the list was not understood
@@ -966,7 +969,10 @@ def is_repository(path):
     """Say whether a repository of its own stands at a path itself, not behind a link, and git answers for it."""
     if not path or type_of(path) != "folder" or real(path) != path or in_a_second_place(path) or type_of(os.path.join(path, ".git")) != "folder":
         return False
-    return not another_store(path, os.path.join(path, ".git"))
+    own = os.path.join(path, ".git")
+    if SECOND_PLACES and any(under(place, own) for place, _ in mounts()):
+        return False  # its store, or a part of it, is mounted there from somewhere else
+    return not another_store(path, own)
 
 
 def another_store(path, own):
@@ -1402,6 +1408,17 @@ def slow_faults(entry, main_branch, discard_ignored, refs, users):
     return reasons, could
 
 
+def holds_a_repository(path):
+    """Say whether there is a git repository somewhere below a path, whatever it holds."""
+    for folder, names in everything_in(path):
+        lower = {name.lower() for name in names}
+        if folder != path and ".git" in lower or folder == path and type_of(os.path.join(path, ".git")) is None and {"head", "objects", "refs"} <= lower:
+            return True
+        if folder != path and os.path.basename(folder).lower() != ".git" and {"head", "objects", "refs"} <= lower:
+            return True
+    return False
+
+
 def guard_faults(guard):
     """The last look before a host's checkout is deleted: say why it must stay after all.
 
@@ -1420,6 +1437,14 @@ def guard_faults(guard):
     paths = again["paths"]
     if len(paths) != 1 or paths[0]["action"] != "remove checkout":
         return [paths[0].get("reason", "it is not recorded as this item's checkout any more") if paths else "it is not recorded for this item any more"]
+    # Clones on this machine are judged against the checkout: it goes after them, whatever the order of the records.
+    try:
+        mine = read_record(guard["item"])
+        waiting = [entry["path"] for entry in mine["paths"] if entry["kind"] != "backup" and type_of(entry["path"]) and not same_place(entry["path"], guard["path"]) and holds_a_repository(entry["path"])]
+    except (Unknown, OSError) as exc:
+        return ["the last look failed: " + str(exc)]
+    if waiting:
+        return ["there is a repository in " + waiting[0] + ", which is judged against this checkout: that goes first, then run the command again"]
     if (paths[0]["repo"], paths[0]["branch"]) != (guard.get("repo"), guard.get("branch")):
         return ["its record names another repository or branch by now than the one that it was judged against: run the command again"]
     return []
@@ -1491,6 +1516,8 @@ def _clean(item, idle_sessions, helpers, discard_ignored, main_branch, dry_run, 
         "item": item, "dry_run": dry_run, "deleted": deleted, "kept": kept, "checkouts": checkouts,
         "freed_bytes": sum(d["bytes"] for d in deleted), "helpers_you_could_name": plan["helpers_you_could_name"], "notes": plan["notes"],
     }
+    # Those that hold a clone first: it can be one of another checkout, which has to be there until then.
+    checkouts.sort(key=lambda one: not holds_a_repository(one["path"]))
     if not dry_run:
         result.update(_finish(item, idle_sessions, helpers, herdr))
     else:
