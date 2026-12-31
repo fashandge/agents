@@ -1352,6 +1352,9 @@ def look(item, idle_sessions=(), helpers=(), discard_ignored=False, main_branch=
         if state == "there":
             reasons, could = slow_faults({**entry, "path": path}, main_branch, discard_ignored, refs, users)
             candidates += [c for c in could if c not in candidates]
+            if kind == "checkout" and only is not None:  # right before it goes: nothing that holds a repository is left beside it
+                beside = [other for other in mine["paths"] if other is not entry and other["kind"] != "backup" and not surely_gone(other["path"])]
+                reasons += [waits_for(other["path"]) for other in beside if holds_a_repository(other["path"], itself=other["kind"] in EMPTIED)][:1]
         # The quick questions come last: nothing slow stands between them and the deletion.
         try:
             stopped = not_settled(item, records)
@@ -1369,10 +1372,49 @@ def look(item, idle_sessions=(), helpers=(), discard_ignored=False, main_branch=
             judged.append({**one, "action": "keep", "reason": "; ".join(reasons)})
         else:
             judged.append({**one, "action": {"worktree": "remove worktree", "checkout": "remove checkout"}.get(kind, "delete")})
+    if only is None:
+        checkouts_go_last(judged)
     return {
         "item": item, "paths": judged, "helpers_you_could_name": candidates, "notes": users.notes if not users.failed else [users.failed],
         "stopped": bool(not_settled(item, records)),
     }
+
+
+def holds_a_repository(path, itself):
+    """Say whether there is a git repository somewhere below a path; with ``itself``, or at it.  Not to be told is a yes."""
+    try:
+        for folder, names in everything_in(path):
+            lower = {name.lower() for name in names}
+            if folder == path and not itself or os.path.basename(folder).lower() == ".git":
+                continue
+            if ".git" in lower or {"head", "objects", "refs"} <= lower:
+                return True
+    except (Unknown, OSError):
+        return True
+    return False
+
+
+def checkouts_go_last(judged):
+    """Keep each checkout in a plan that clones elsewhere are still judged against, because they stay.
+
+    A checkout on a host answers for the clones there, so it goes after every other recorded path that holds one.
+    Two checkouts that both hold clones wait for each other: which clone is whose is not asked.
+    """
+    going = [one for one in judged if one["action"] == "remove checkout"]
+    if not going:
+        return
+    for one in going:
+        one["holds"] = holds_a_repository(one["path"], itself=False)
+    holders = [one for one in going if one["holds"]]
+    staying = [one["path"] for one in judged if one["action"] == "keep" and one["kind"] != "backup" and holds_a_repository(one["path"], itself=one["kind"] in EMPTIED)]
+    for one in going:
+        first = staying + ([other["path"] for other in holders if other is not one] if one["holds"] or len(holders) > 1 else [])
+        if first:
+            one.update(action="keep", reason=waits_for(first[0]))
+
+
+def waits_for(path):
+    return "a repository in " + path + " is judged against this checkout: that goes first, or is deleted by hand, then run the command again"
 
 
 def stop_reason(open_records):
@@ -1408,17 +1450,6 @@ def slow_faults(entry, main_branch, discard_ignored, refs, users):
     return reasons, could
 
 
-def holds_a_repository(path):
-    """Say whether there is a git repository somewhere below a path, whatever it holds."""
-    for folder, names in everything_in(path):
-        lower = {name.lower() for name in names}
-        if folder != path and ".git" in lower or folder == path and type_of(os.path.join(path, ".git")) is None and {"head", "objects", "refs"} <= lower:
-            return True
-        if folder != path and os.path.basename(folder).lower() != ".git" and {"head", "objects", "refs"} <= lower:
-            return True
-    return False
-
-
 def guard_faults(guard):
     """The last look before a host's checkout is deleted: say why it must stay after all.
 
@@ -1437,14 +1468,6 @@ def guard_faults(guard):
     paths = again["paths"]
     if len(paths) != 1 or paths[0]["action"] != "remove checkout":
         return [paths[0].get("reason", "it is not recorded as this item's checkout any more") if paths else "it is not recorded for this item any more"]
-    # Clones on this machine are judged against the checkout: it goes after them, whatever the order of the records.
-    try:
-        mine = read_record(guard["item"])
-        waiting = [entry["path"] for entry in mine["paths"] if entry["kind"] != "backup" and type_of(entry["path"]) and not same_place(entry["path"], guard["path"]) and holds_a_repository(entry["path"])]
-    except (Unknown, OSError) as exc:
-        return ["the last look failed: " + str(exc)]
-    if waiting:
-        return ["there is a repository in " + waiting[0] + ", which is judged against this checkout: that goes first, then run the command again"]
     if (paths[0]["repo"], paths[0]["branch"]) != (guard.get("repo"), guard.get("branch")):
         return ["its record names another repository or branch by now than the one that it was judged against: run the command again"]
     return []
@@ -1479,7 +1502,7 @@ def _clean(item, idle_sessions, helpers, discard_ignored, main_branch, dry_run, 
             continue
         if action == "remove checkout":
             # Its removal belongs to the machine that has the repository: it is handed the guard for the last look.
-            checkouts.append({"path": path, "kind": "checkout", "bytes": one["bytes"], "repo": one.get("repo"), "branch": one.get("branch"), "guard": {"item": item, "path": path, "repo": one.get("repo"), "branch": one.get("branch"), **{key: identity(path)[key] for key in ("dev", "ino", "born")}, **options}})
+            checkouts.append({"path": path, "kind": "checkout", "bytes": one["bytes"], "repo": one.get("repo"), "branch": one.get("branch"), "holds": one["holds"], "guard": {"item": item, "path": path, "repo": one.get("repo"), "branch": one.get("branch"), **{key: identity(path)[key] for key in ("dev", "ino", "born")}, **options}})
             continue
         if dry_run:
             deleted.append({"path": path, "kind": one["kind"], "bytes": one["bytes"], "would": action})
@@ -1516,8 +1539,7 @@ def _clean(item, idle_sessions, helpers, discard_ignored, main_branch, dry_run, 
         "item": item, "dry_run": dry_run, "deleted": deleted, "kept": kept, "checkouts": checkouts,
         "freed_bytes": sum(d["bytes"] for d in deleted), "helpers_you_could_name": plan["helpers_you_could_name"], "notes": plan["notes"],
     }
-    # Those that hold a clone first: it can be one of another checkout, which has to be there until then.
-    checkouts.sort(key=lambda one: not holds_a_repository(one["path"]))
+    checkouts.sort(key=lambda one: not one["holds"])  # those with a clone in them first (checkouts_go_last)
     if not dry_run:
         result.update(_finish(item, idle_sessions, helpers, herdr))
     else:

@@ -79,12 +79,15 @@ def clean(
         host, "clean", item=item, idle_sessions=idle_sessions or [], helpers=helpers or [],
         discard_ignored=discard_ignored, main_branch=main_branch, dry_run=dry_run,
     )
-    removed = False
+    removed, holding = False, ""
     for checkout in result.pop("checkouts"):
         entry = {key: checkout[key] for key in ("path", "kind", "bytes")}
         its_repo = Path(checkout["repo"]).expanduser() if checkout.get("repo") else None
         its_branch = checkout.get("branch")
-        if host is None:
+        stays = len(result["kept"])
+        if holding:  # what the real call's last look on the host would say; a dry run has none
+            result["kept"].append({**entry, "reason": item_cleanup_host.waits_for(holding)})
+        elif host is None:
             result["kept"].append({**entry, "reason": "a checkout is on a host: clean it from the machine that has its repository, with --remote-host"})
         elif its_repo is None or not its_repo.is_absolute() or its_repo.resolve() != its_repo or not its_repo.is_dir() or not its_branch:
             result["kept"].append({**entry, "reason": f"this machine's repository of it is not at {its_repo}, as its record says: record the checkout again with --repo and --branch"})
@@ -101,6 +104,8 @@ def clean(
             else:
                 removed = removed or not dry_run
                 result["deleted"].append({**entry, **({"would": "remove checkout"} if dry_run else outcome)})
+        if checkout["holds"] and len(result["kept"]) > stays:
+            holding = checkout["path"]
     if removed:
         result.update(on_machine(host, "finish", item=item, idle_sessions=idle_sessions or [], helpers=helpers or []))
     result["freed_bytes"] = sum(entry["bytes"] for entry in result["deleted"])

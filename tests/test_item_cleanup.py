@@ -2227,16 +2227,68 @@ def test_a_checkout_goes_after_the_one_that_holds_a_clone_of_it(hosted, box, tmp
     assert not checkout.exists() and not other.exists(), kept(result)
 
 
-def test_a_checkout_waits_for_a_clone_in_the_scratch_folder_that_something_else_holds(hosted):
+@pytest.mark.parametrize("where", ["in the scratch folder", "the scratch folder itself"])
+def test_a_checkout_waits_for_a_clone_in_the_scratch_folder_that_something_else_holds(hosted, where):
     repo, folder, checkout, scratch, trial, backup = hosted
     assert remote_worktree.main(["send", "prices", "--repo", str(repo), "--remote-host", "oci-box"]) == 0  # its main, with the merge
-    git(scratch, "clone", "--quiet", str(checkout), str(scratch / "clone"))
-    call("keep", "prices", scratch / "prompt.txt", "--because", "F1", "--remote-host", "oci-box")
-    result = clean("prices", "--remote-host", "oci-box")
-    assert (checkout / "two").exists() and "that goes first" in kept(result)[str(checkout)]
-    call("keep", "prices", scratch / "prompt.txt", "--no-longer", "--remote-host", "oci-box")
+    git(folder, "clone", "--quiet", str(checkout), str(folder / "new"))
+    if where == "in the scratch folder":
+        (folder / "new").rename(scratch / "clone")
+        needed = scratch / "prompt.txt"
+    else:
+        for one in (folder / "new").iterdir():
+            one.rename(scratch / one.name)
+        (folder / "new").rmdir()
+        (scratch / "prompt.txt").unlink()
+        needed = scratch / "one"
+    call("keep", "prices", needed, "--because", "F1", "--remote-host", "oci-box")
+    for more in (["--dry-run"], []):  # the dry run says what the real call does
+        result = clean("prices", "--remote-host", "oci-box", *more)
+        assert str(checkout) not in deleted(result) and "that goes first" in kept(result)[str(checkout)]
+    assert (checkout / "two").exists()
+    call("keep", "prices", needed, "--no-longer", "--remote-host", "oci-box")
+    assert str(checkout) in deleted(clean("prices", "--remote-host", "oci-box", "--dry-run"))
     result = clean("prices", "--remote-host", "oci-box")
     assert not checkout.exists() and not scratch.exists(), kept(result)
+
+
+@pytest.mark.parametrize("why", ["both hold clones", "the one with the clone has work of its own"])
+def test_a_dry_run_over_two_checkouts_says_what_the_real_call_does(hosted, box, tmp_path, why):
+    repo, folder, checkout, scratch, trial, backup = hosted
+    library, other = second_checkout(hosted, box, tmp_path)
+    assert remote_worktree.main(["send", "prices", "--repo", str(repo), "--remote-host", "oci-box"]) == 0
+    for one in (checkout, other):
+        (one / ".git" / "info" / "exclude").write_text("*.db\n")
+    git(box, "clone", "--quiet", str(checkout), str(other / "copy.db"))
+    if why == "both hold clones":
+        git(box, "clone", "--quiet", str(other), str(checkout / "copy.db"))
+    else:
+        commit(other, "only-here.txt")
+    planned = clean("prices", "--remote-host", "oci-box", "--discard-ignored", "--dry-run")
+    real = clean("prices", "--remote-host", "oci-box", "--discard-ignored")
+    for result in (planned, real):
+        assert {str(checkout), str(other)} <= set(kept(result)) and not {str(checkout), str(other)} & set(deleted(result))
+    assert "that goes first" in kept(planned)[str(checkout)] and "that goes first" in kept(real)[str(checkout)]
+    assert planned["freed_bytes"] == real["freed_bytes"] and checkout.exists() and other.exists()
+
+
+def test_a_checkout_that_is_replaced_during_the_last_look_at_what_is_beside_it_stays(mac, monkeypatch):
+    folder, worktree, scratch, trial, backup = mac.item()
+    (folder / "host").mkdir()
+    checkout = clone_in(mac, folder / "host", "shop")
+    record("prices", checkout, "checkout", "--repo", str(mac.repo), "--branch", "roadmap/prices")
+    guard = {"item": "prices", "path": str(checkout), "repo": str(mac.repo), "branch": "roadmap/prices", **{key: host_part.identity(str(checkout))[key] for key in ("dev", "ino", "born")}}
+    assert host_part.guard_faults(guard) == []
+    real = host_part.holds_a_repository
+
+    def slow(path, itself):
+        if checkout.exists() and not (folder / "away").exists():
+            checkout.rename(folder / "away")
+            clone_in(mac, folder / "host", "shop")
+        return real(path, itself)
+
+    monkeypatch.setattr(host_part, "holds_a_repository", slow)
+    assert "another object than the one recorded" in host_part.guard_faults(guard)[0]
 
 
 def test_a_removal_of_another_path_than_the_one_judged_is_refused(hosted, box, tmp_path, capsys):
