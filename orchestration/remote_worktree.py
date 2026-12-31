@@ -79,8 +79,8 @@ def inspect():
     seen["mark"] = {key: git("config", "--local", "remoteworktree." + key, nothing=(1,)).strip() for key in ("item", "package", "branch")}
     seen["head"] = git("rev-parse", "--verify", "--quiet", "HEAD", nothing=(1,)).strip()
     seen["head_branch"] = git("symbolic-ref", "--short", "--quiet", "HEAD", nothing=(1,)).strip()
-    refs = git("for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/tags").splitlines()
-    seen["refs"] = {name: commit for commit, name in (line.split(" ", 1) for line in refs)}
+    refs = git("for-each-ref", "--format=%(objectname) %(refname)").splitlines()  # every ref: notes and copies too
+    seen["refs"] = {name: commit for commit, name in (line.split(" ", 1) for line in refs) if name != "refs/stash"}
     seen["stashes"] = len(git("stash", "list").splitlines())
     seen["worktrees"] = git("worktree", "list", "--porcelain").count("worktree ")
     entries = [e for e in git("status", "--porcelain", "-z", "--ignored", "--untracked-files=normal", "--no-renames").split("\0") if e]
@@ -88,6 +88,11 @@ def inspect():
     ignored = [e[3:] for e in entries if e.startswith("!!")]
     kept = [name for name in ignored if os.path.basename(name.rstrip("/")) not in CACHES and not name.endswith(".pyc")]
     seen["ignored"] = [{"path": name, "bytes": size(name)} for name in kept]
+    if checks:  # for a removal: what git's status does not tell
+        try:
+            seen["not_judged"] = checks["not_judged"](path)
+        except checks["Unknown"] as exc:
+            raise Unknown(str(exc))
     return seen
 
 def make(branch):
@@ -184,9 +189,18 @@ def _is_in(repo: Path, commit: str, branch: str) -> bool:
     return _run(["git", "-C", str(repo), "merge-base", "--is-ancestor", commit, f"refs/heads/{branch}"]).returncode == 0
 
 
-def _host_script(host: str, *arguments: str, checks: str = "") -> dict[str, Any]:
-    """Run the host's script.  ``checks`` is source that defines ``guard_faults``; it gets a namespace of its own."""
-    prelude = f"CHECKS = {checks!r}\nchecks = {{'__name__': 'checks'}}\nexec(CHECKS, checks)\nguard_faults = checks['guard_faults']\n" if checks else ""
+def _is_held(repo: Path, commit: str) -> bool:
+    """Say whether any ref of this machine's repository contains the commit."""
+    done = _run(["git", "-C", str(repo), "for-each-ref", "--count=1", f"--contains={commit}", "--format=%(refname)"])
+    return done.returncode == 0 and bool(done.stdout.strip())
+
+
+def _host_script(host: str, *arguments: str, removing: bool = False) -> dict[str, Any]:
+    """Run the host's script.  For a removal the cleanup's own checks go with it, in a namespace of their own."""
+    prelude = "checks = {}\n"
+    if removing:
+        source = Path(item_cleanup_host.__file__).read_text(encoding="utf-8")
+        prelude = f"CHECKS = {source!r}\nchecks = {{'__name__': 'checks'}}\nexec(CHECKS, checks)\nguard_faults = checks['guard_faults']\n"
     # Looking at a large checkout and deleting it can take minutes, and a deletion that is under way is not to be left.
     seen = json.loads(_on_host(host, ["python3", "-c", prelude + HOST_SCRIPT, *arguments], timeout=TRANSFER_SECONDS))
     if "unknown" in seen:
@@ -271,7 +285,7 @@ def remove(
     in the run that deletes, whether the path is still the recorded object, holds nothing protected and is used by
     nobody.  ``dry_run`` makes every check and deletes nothing.
     """
-    seen = _own(_host_script(host, "inspect", item, repo.name), item, repo.name, branch)
+    seen = _own(_host_script(host, "inspect", item, repo.name, removing=True), item, repo.name, branch)
     faults = []
     if seen["head_branch"] != branch:
         faults.append(f"it is on {seen['head_branch'] or 'no branch'}, not on {branch}")
@@ -282,8 +296,11 @@ def remove(
     if seen["worktrees"] > 1:
         faults.append("other worktrees that belong to it (git worktree list)")
     for name, commit in {"HEAD": seen["head"], **seen["refs"]}.items():
-        if not commit or not _is_in(repo, commit, main_branch):
-            faults.append(f"{name} ({commit[:9] or 'no commit'}) is not in {main_branch} of {repo}")
+        # A remote-tracking ref is a copy, such as the one that ``send`` made: it may go while any ref here has its commit.
+        copy = name.startswith("refs/remotes/")
+        if not commit or not (_is_in(repo, commit, main_branch) or copy and _is_held(repo, commit)):
+            faults.append(f"{name} ({commit[:9] or 'no commit'}) is not in {'any ref' if copy else main_branch} of {repo}")
+    faults += seen["not_judged"]
     if seen["ignored"] and not discard_ignored:
         listed = ", ".join(f"{entry['path']} ({entry['bytes']} bytes)" for entry in seen["ignored"])
         faults.append(f"files that git ignores, which --discard-ignored would delete: {listed}")
@@ -299,13 +316,7 @@ def remove(
         raise refuse(f"nothing was deleted: the cleanup judged {guard.get('path')}, and this removal is of {seen['path']} on {host}")
     if dry_run:
         return {"would_remove": seen["path"]}
-    if guard is None:
-        result = _host_script(host, "delete", item, repo.name, json.dumps(seen))
-    else:
-        result = _host_script(
-            host, "delete", item, repo.name, json.dumps(seen), json.dumps(guard),
-            checks=Path(item_cleanup_host.__file__).read_text(encoding="utf-8"),
-        )
+    result = _host_script(host, "delete", item, repo.name, json.dumps(seen), *([json.dumps(guard)] if guard is not None else []), removing=True)
     if result.get("guard"):
         raise refuse(f"nothing was deleted: {seen['path']} on {host} must stay: " + "; ".join(result["guard"]))
     if not result["deleted"]:

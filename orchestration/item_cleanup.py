@@ -33,7 +33,7 @@ KIND_HELP = {
     "checkout": "the item's repository of its own on a host (remote_worktree.sh create), with --repo and --branch",
     "scratch": "a folder of files that only the work needed: prompts, scripts, results",
     "trial-data": "a copy of data that was made to try something on",
-    "backup": "a backup of live data. Never deleted: the user's. It lies beside the data, not in a folder that is emptied",
+    "backup": "a backup of live data. Never deleted: the user's. It lies beside the data, not in a recorded folder",
 }
 
 
@@ -151,7 +151,6 @@ def as_text(action: str, result: dict[str, Any]) -> str:
     for one in result["deleted"]:
         more = "; ".join(
             text for text in (
-                "emptied around what stays" if one.get("emptied") or one.get("would") == "empty" else "",
                 f"branch {one['branch_deleted']} deleted" if isinstance(one.get("branch_deleted"), str) else "its branch deleted" if one.get("branch_deleted") else "",
                 f"its branch stays: {one['branch_kept_because']}" if one.get("branch_kept_because") else "",
             ) if text
@@ -187,16 +186,18 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         epilog=(
             "kinds:\n" + "\n".join(f"  {kind:<11} {text}" for kind, text in KIND_HELP.items())
-            + "\n\nclean deletes only what a record names, and keeps what is protected: a backup; a path marked with keep; a\n"
-            "path that is another object than the one recorded; a path of another item; a path that a process uses; a\n"
-            "worktree with work that is not committed or not merged; a repository inside a deleted folder that holds\n"
-            "work of its own; a repository that has or had submodules. A folder that contains something protected is\n"
-            "emptied around it. What is kept is listed with its size and the reason. Run it with --dry-run first and\n"
-            "read what it says.\n"
-            "\nclean deletes nothing at all while a backup or a kept path on record, of any item on the machine, is not at\n"
-            "its recorded place as the recorded object: it does not search for one that was moved. It names each; settle\n"
-            "it by record or keep on the thing where it lies now, or, once the user has said that it is gone, by forget\n"
-            "or keep --no-longer.\n"
+            + "\n\nclean deletes a recorded path whole, or leaves it whole and lists it with its size and every reason. It stays\n"
+            "while something on record is not at its place (a backup or kept path of any item, any path of another item:\n"
+            "then nothing is deleted on the machine, and each is named); while it is not for certain the recorded thing;\n"
+            "while another record or a mark names it or something in it; while something in it cannot be read or is on\n"
+            "another disk; while a repository in it has work of its own, submodules or an unfinished operation, and a\n"
+            "worktree or checkout work that is not committed or not merged; while git around it does not ignore all of it;\n"
+            "and while a process uses it. What must outlive the item is moved out first; what a folder holds that nobody\n"
+            "recorded or marked goes with it. Run it with --dry-run first and read what it says.\n"
+            "\nTo settle a record: record or keep the thing where it lies now, or, once somebody has said that it is gone,\n"
+            "take its record out with forget (a kept path: keep --no-longer).\n"
+            "\nThe limit: clean guards against what was moved before it looks, not against somebody who changes something\n"
+            "inside a folder in the second in which it is deleted.\n"
             "\nexit status: 0 with a result, also when paths were kept; 2 for a refusal or a wrong argument, with the\n"
             "reason on standard error; 6 if a look failed (then nothing more was deleted).\n"
             "\nexamples:\n"
@@ -221,7 +222,7 @@ def build_parser() -> argparse.ArgumentParser:
         "Note that the item made this path. Refused: a path that does not exist or is reached through a link; the home\n"
         "folder, a project's main checkout or a folder around one; a path inside a .git; a path that another item\n"
         "has (except a worktree that two items share, each with its branch). The same call again changes nothing.\n"
-        "fields: recorded, kind, changed; misplaced for a backup that lies inside a folder that is emptied",
+        "fields: recorded, kind, changed; misplaced for a backup that lies inside a recorded folder",
     )
     record.add_argument("path", help="the path, absolute or with ~; on a host, its path there")
     record.add_argument("--kind", required=True, choices=item_cleanup_host.KINDS, help="what it is; --help of the command lists the kinds")

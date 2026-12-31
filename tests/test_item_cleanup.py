@@ -5,6 +5,7 @@ Most tests are about what must stay.  Processes are real ones, started here; her
 
 import json
 import os
+import pathlib
 import signal
 import subprocess
 import sys
@@ -144,7 +145,7 @@ def deleted(result):
     return [entry["path"] for entry in result["deleted"]]
 
 
-BLOCKED = "nothing is deleted on this machine while a backup or kept path on record is not at its place"
+BLOCKED = "nothing is deleted on this machine while something on record is not at its place"
 
 
 # ---- what goes
@@ -222,71 +223,6 @@ def test_record_refuses_what_is_never_an_items_to_delete(mac, tmp_path):
 
 
 # ---- backups, and what is kept
-
-
-def test_a_backup_inside_the_scratch_folder_is_recorded_protected_and_called_misplaced(mac):
-    folder, worktree, scratch, trial, backup = mac.item()
-    (scratch / "sub").mkdir()
-    inner = scratch / "sub" / "old-table.db"
-    inner.write_text("another backup\n")
-    said = record("prices", inner, "backup")
-    assert said["changed"] and "which the cleanup empties" in said["misplaced"]
-    result = clean()
-    assert inner.read_text() == "another backup\n" and not (scratch / "prompt.txt").exists()
-    assert kept(result)[str(inner)] == "a backup: the user's to delete"
-    assert [entry for entry in result["deleted"] if entry["path"] == str(scratch)][0]["emptied"]
-    assert folder.exists()
-
-
-def test_a_kept_path_stays_with_the_folders_that_lead_to_it(mac):
-    folder, worktree, scratch, trial, backup = mac.item()
-    (scratch / "a" / "b").mkdir(parents=True)
-    (scratch / "a" / "b" / "result.txt").write_text("F12 needs this\n")
-    (scratch / "a" / "other.txt").write_text("x")
-    assert call("keep", "prices", scratch / "a" / "b", "--because", "F12 reads it")["changed"]
-    result = clean()
-    assert (scratch / "a" / "b" / "result.txt").exists() and not (scratch / "a" / "other.txt").exists()
-    assert kept(result)[str(scratch / "a" / "b")] == "kept: F12 reads it"
-    call("keep", "prices", scratch / "a" / "b", "--no-longer")
-    assert str(scratch) in deleted(clean()) and not scratch.exists()
-
-
-@pytest.mark.parametrize("discard", [[], ["--discard-ignored"]])
-def test_a_kept_file_inside_a_worktree_keeps_the_worktree_whole(mac, discard):
-    folder, worktree, scratch, trial, backup = mac.item()
-    (worktree / "result.db").write_text("ignored by git, and needed\n")
-    call("keep", "prices", worktree / "result.db", "--because", "F3")
-    result = clean("prices", *discard)
-    assert (worktree / "result.db").exists() and (worktree / "prices.txt").exists()
-    assert "kept: F3" in kept(result)[str(worktree)] or "files that git ignores" in kept(result)[str(worktree)]
-    assert "roadmap/prices" in git(mac.repo, "branch")
-
-
-@pytest.mark.parametrize("order", ["inner first", "outer first"])
-@pytest.mark.parametrize("outer_is", ["kept", "backup", "another item's"])
-def test_nothing_below_a_protected_folder_is_deleted_also_with_a_record_of_its_own(mac, order, outer_is):
-    folder = mac.home / "worktrees" / "prices"
-    outer, inner = mac.live / "outer", mac.live / "outer" / "inner"
-    inner.mkdir(parents=True)
-    (inner / "rows.db").write_text("x")
-    top = mac.live / "top"
-    steps = {
-        "inner": lambda: record("prices", inner, "trial-data"),
-        "outer": {
-            "kept": lambda: (record("prices", mac.live / "top", "trial-data"), call("keep", "prices", outer, "--because", "F9")),
-            "backup": lambda: record("prices", outer, "backup"),
-            "another item's": lambda: record("dates", outer, "trial-data"),
-        }[outer_is],
-    }
-    if outer_is == "kept":  # a kept path lies inside something recorded: here the whole folder moves below "top"
-        top.mkdir()
-        outer.rename(top / "outer")
-        outer, inner = top / "outer", top / "outer" / "inner"
-    for name in (["inner", "outer"] if order == "inner first" else ["outer", "inner"]):
-        steps[name]()
-    result = clean()
-    assert (inner / "rows.db").exists(), result
-    assert str(inner) not in deleted(result)
 
 
 def test_a_path_that_is_another_object_now_stays(mac):
@@ -484,21 +420,6 @@ def test_a_folder_that_holds_another_items_branch_stays_and_only_the_closed_item
     assert str(worktree) in deleted(clean("next")) and not worktree.exists()
 
 
-def test_another_items_path_inside_or_around_keeps_a_path(mac):
-    folder, worktree, scratch, trial, backup = mac.item()
-    (trial / "theirs").mkdir()
-    (trial / "theirs" / "x.db").write_text("x")
-    record("dates", trial / "theirs", "trial-data")
-    big = mac.live / "big"
-    (big / "mine").mkdir(parents=True)
-    record("dates", big, "trial-data")
-    record("prices", big / "mine", "trial-data")
-    result = clean()
-    assert (trial / "theirs" / "x.db").exists() and not (trial / "copy.db").exists()
-    assert kept(result)[str(trial / "theirs")] == "item dates has recorded it"
-    assert (big / "mine").exists() and f"it lies inside {big}, which is protected (item dates has recorded it)" in kept(result)[str(big / "mine")]
-
-
 def test_a_change_between_the_look_and_the_deletion_keeps_the_path(mac, monkeypatch):
     folder, worktree, scratch, trial, backup = mac.item()
     look = host_part.look
@@ -565,27 +486,6 @@ def spoiled(how):
     }[how]
 
 
-@pytest.mark.parametrize("how", [
-    "a changed file", "an unknown file", "a commit that is in no main", "a commit pushed only to a branch of a remote",
-    "a detached HEAD", "a tag", "a stash", "a worktree of its own", "a bare repository with a commit",
-])
-def test_a_repository_with_work_of_its_own_inside_the_scratch_folder_stays(mac, how):
-    folder, worktree, scratch, trial, backup = mac.item()
-    repository = spoiled(how)(mac, scratch)
-    result = clean()
-    assert repository.exists() and not (scratch / "prompt.txt").exists(), result
-    assert "a repository with work of its own" in kept(result)[str(repository)]
-    assert [entry for entry in result["deleted"] if entry["path"] == str(scratch)][0]["emptied"]
-
-
-def test_a_worktree_of_another_repository_inside_the_scratch_folder_stays(mac):
-    folder, worktree, scratch, trial, backup = mac.item()
-    inner = scratch / "preview"
-    git(mac.repo, "worktree", "add", "--quiet", "--detach", str(inner))
-    result = clean()
-    assert (inner / "one").exists() and "it is a worktree of another repository" in kept(result)[str(inner)]
-
-
 def test_a_clone_that_holds_nothing_of_its_own_goes_with_the_folder(mac):
     folder, worktree, scratch, trial, backup = mac.item()
     clone_in(mac, scratch)
@@ -605,18 +505,6 @@ def test_a_link_goes_as_a_link_and_what_it_points_at_stays(mac):
     result = clean()
     assert not scratch.exists() and (outside / "keep.txt").read_text() == "not the item's\n"
     assert str(scratch) in deleted(result)
-
-
-def test_a_folder_on_another_file_system_inside_the_scratch_folder_stays(mac, monkeypatch):
-    folder, worktree, scratch, trial, backup = mac.item()
-    mounted = scratch / "mounted"
-    mounted.mkdir()
-    (mounted / "theirs.txt").write_text("on another disk\n")
-    real = host_part.device
-    monkeypatch.setattr(host_part, "device", lambda path: 99 if host_part.under(path, str(mounted)) else real(path))
-    result = clean()
-    assert (mounted / "theirs.txt").exists() and not (scratch / "prompt.txt").exists()
-    assert kept(result)[str(mounted)] == f"it is on another file system than {scratch}"
 
 
 def test_a_second_process_beside_a_named_helper_still_keeps_the_folder(mac):
@@ -641,61 +529,6 @@ def test_a_second_process_beside_a_named_helper_still_keeps_the_folder(mac):
     assert str(scratch) in deleted(both) and not scratch.exists()
 
 
-def test_a_repository_in_an_ignored_folder_of_a_clean_clone_keeps_that_clone(mac):
-    folder, worktree, scratch, trial, backup = mac.item()
-    clone = clone_in(mac, scratch)  # nothing of its own, by git status
-    hidden = clone / "cache.db"  # a folder that the clone's .gitignore hides, with a repository in it
-    hidden.mkdir()
-    git(hidden, "init", "--quiet", "--initial-branch", "main")
-    commit(hidden, "work.txt")
-    result = clean()
-    assert (hidden / "work.txt").exists() and not (scratch / "prompt.txt").exists()
-    assert "inside it: " in kept(result)[str(clone)] and str(hidden) in kept(result)[str(clone)]
-
-
-def test_a_recorded_folder_inside_a_repository_that_must_stay_is_not_deleted(mac):
-    """Protection that only a look finds reaches down too: here a clone with a changed file."""
-    folder, worktree, scratch, trial, backup = mac.item()
-    clone = clone_in(mac, scratch)
-    (clone / "one").write_text("changed\n")
-    inner = clone / "trial.db"
-    inner.mkdir()
-    (inner / "rows").write_text("x")
-    assert record("prices", inner, "trial-data")["changed"]
-    result = clean()
-    assert (inner / "rows").exists() and (clone / "one").read_text() == "changed\n"
-    assert f"it lies inside {clone}, which is protected" in kept(result)[str(inner)]
-
-
-def test_a_recorded_folder_inside_a_folder_that_a_process_uses_is_not_deleted(mac):
-    folder, worktree, scratch, trial, backup = mac.item()
-    inner = scratch / "inner"
-    inner.mkdir()
-    (inner / "rows").write_text("x")
-    record("prices", inner, "trial-data")
-    (scratch / "elsewhere").mkdir()
-    mac.process("import time; print('ready', flush=True); time.sleep(60)", cwd=scratch / "elsewhere").stdout.readline()
-    result = clean()
-    assert (inner / "rows").exists() and "in use: PID" in kept(result)[str(scratch)]
-    assert f"it lies inside {scratch}, which is protected" in kept(result)[str(inner)]
-
-
-def test_a_path_spelled_in_another_case_is_the_same_path(mac):
-    folder, worktree, scratch, trial, backup = mac.item()
-    shouted = scratch.parent / "SCRATCH"
-    if not shouted.exists():
-        pytest.skip("this file system tells the two spellings apart")
-    (scratch / "Old-Table.db").write_text("a backup\n")
-    said = record("prices", shouted / "old-table.DB", "backup")
-    assert said["recorded"] == str(scratch / "Old-Table.db") and "misplaced" in said
-    status, refused = record("dates", shouted, "scratch")
-    assert status == 2 and "is recorded for item prices" in refused
-    status, refused = call("list", "PRICES")
-    assert status == 2 and "the item is recorded as 'prices'" in refused
-    result = clean()
-    assert (scratch / "Old-Table.db").read_text() == "a backup\n" and not (scratch / "prompt.txt").exists()
-
-
 def test_records_made_at_the_same_time_all_stay(mac):
     import threading
 
@@ -714,41 +547,6 @@ def test_records_made_at_the_same_time_all_stay(mac):
     listed = call("list", "prices")["items"][0]
     assert {str(path) for path in paths} <= {entry["path"] for entry in listed["paths"]}
     assert [entry["path"] for entry in listed["kept"]] == [str(scratch / "prompt.txt")]
-
-
-def test_a_recorded_folder_with_files_that_git_tracks_is_the_repositorys_work(mac):
-    """Inside a work tree a folder is disposable only if git ignores all of it."""
-    folder, worktree, scratch, trial, backup = mac.item()
-    tracked = worktree / "fixtures"
-    tracked.mkdir()
-    commit(worktree, "fixtures/rows.txt")
-    git(mac.repo, "merge", "--quiet", "--ff-only", "roadmap/prices")
-    (tracked / "rows.txt").write_text("changed and not committed\n")
-    loose = worktree / "notes"
-    loose.mkdir()
-    (loose / "todo.txt").write_text("git neither tracks nor ignores this\n")
-    ignored = worktree / "cache.db"
-    ignored.mkdir()
-    (ignored / "rows").write_text("x")
-    for path in (tracked, loose, ignored):
-        assert record("prices", path, "trial-data")["changed"]
-    result = clean("prices", "--discard-ignored")
-    assert (tracked / "rows.txt").read_text() == "changed and not committed\n" and (loose / "todo.txt").exists()
-    assert "1 file(s) in it that git tracks" in kept(result)[str(tracked)]
-    assert "git neither tracks nor ignores" in kept(result)[str(loose)]
-    # The worktree itself stays for its uncommitted work, and then nothing inside it goes, also not what git ignores.
-    assert worktree.exists() and (ignored / "rows").exists()
-    assert f"it lies inside {worktree}, which is protected" in kept(result)[str(ignored)]
-
-
-def test_a_recorded_folder_that_git_ignores_goes_before_its_clean_worktree(mac):
-    folder, worktree, scratch, trial, backup = mac.item()
-    ignored = worktree / "cache.db"
-    ignored.mkdir()
-    (ignored / "rows").write_text("x")
-    assert record("prices", ignored, "trial-data")["changed"]
-    result = clean()
-    assert deleted(result).index(str(ignored)) < deleted(result).index(str(worktree)) and not worktree.exists()
 
 
 def test_a_folder_that_is_swapped_while_it_is_looked_at_stays(mac, monkeypatch):
@@ -781,42 +579,6 @@ def test_a_clone_with_work_inside_a_cache_folder_keeps_the_worktree_without_any_
     assert (hidden / "work.txt").exists() and "a repository with work of its own" in kept(result)[str(worktree)]
 
 
-def test_a_recorded_folder_around_a_worktree_does_not_excuse_its_ignored_files(mac):
-    folder, worktree, scratch, trial, backup = mac.item()
-    (worktree / "result.db").write_text("ignored by git\n")
-    assert record("prices", folder, "scratch")["changed"]  # the whole item folder, around the worktree
-    result = clean()
-    assert (worktree / "result.db").exists() and "files that git ignores, which --discard-ignored would delete: result.db" in kept(result)[str(worktree)]
-
-
-def test_a_backup_that_was_renamed_only_in_its_case_stays(mac):
-    folder, worktree, scratch, trial, backup = mac.item()
-    inner = scratch / "Before.db"
-    inner.write_text("a backup\n")
-    record("prices", inner, "backup")
-    inner.rename(scratch / "before.db")
-    if not inner.exists():
-        pytest.skip("this file system tells the two spellings apart")
-    result = clean()
-    assert (scratch / "before.db").read_text() == "a backup\n" and not (scratch / "prompt.txt").exists()
-    assert kept(result)[str(scratch / "before.db")] == "a backup: the user's to delete"
-
-
-def test_a_worktree_that_stays_for_something_in_it_keeps_everything_in_it(mac):
-    """A repository leaves only whole: a recorded folder beside the kept one stays too."""
-    folder, worktree, scratch, trial, backup = mac.item()
-    (worktree / "result.db").write_text("ignored by git, and needed\n")
-    call("keep", "prices", worktree / "result.db", "--because", "F3")
-    sibling = worktree / "cache.db"
-    sibling.mkdir()
-    (sibling / "rows").write_text("x")
-    record("prices", sibling, "trial-data")
-    result = clean("prices", "--discard-ignored")
-    assert (sibling / "rows").exists() and (worktree / "result.db").exists()
-    assert kept(result)[str(worktree)].startswith(f"it contains {worktree / 'result.db'} (kept: F3)")
-    assert f"it lies inside {worktree}, which is protected" in kept(result)[str(sibling)]
-
-
 def test_a_second_record_for_a_path_that_was_renamed_only_in_its_case_is_refused(mac):
     folder, worktree, scratch, trial, backup = mac.item()
     inner = mac.live / "Before.db"
@@ -833,16 +595,6 @@ def test_a_second_record_for_a_path_that_was_renamed_only_in_its_case_is_refused
     assert (mac.live / "before.db").read_text() == "a backup\n"
 
 
-def test_two_records_that_are_one_path_now_delete_nothing(mac):
-    folder, worktree, scratch, trial, backup = mac.item()
-    one = host_part.read_record("prices")
-    twin = {**next(e for e in one["paths"] if e["kind"] == "backup"), "kind": "trial-data"}  # as an older version might have left it
-    one["paths"].append(twin)
-    host_part.write_record(one)
-    result = clean()
-    assert backup.read_text() == "the table before\n" and "two records name this path" in kept(result)[str(backup)]
-
-
 def test_an_ignored_folder_where_another_disk_is_mounted_keeps_the_worktree(mac, monkeypatch):
     folder, worktree, scratch, trial, backup = mac.item()
     mounted = worktree / "mount.db"  # ignored by its name
@@ -852,26 +604,6 @@ def test_an_ignored_folder_where_another_disk_is_mounted_keeps_the_worktree(mac,
     monkeypatch.setattr(host_part, "device", lambda path: 99 if host_part.under(path, str(mounted)) else real(path))
     result = clean("prices", "--discard-ignored")
     assert (mounted / "theirs.txt").exists() and f"{mounted} inside it is it is on another file system" in kept(result)[str(worktree)]
-
-
-def test_a_repository_that_git_cannot_read_is_never_taken_for_none(mac):
-    folder, worktree, scratch, trial, backup = mac.item()
-    broken = scratch / "broken"
-    (broken / "sub").mkdir(parents=True)
-    (broken / ".git").write_text("gitdir: /nowhere/at/all\n")
-    bare = scratch / "half.git"
-    for name in ("objects", "refs"):
-        (bare / name).mkdir(parents=True)
-    (bare / "HEAD").write_text("not a ref\n")
-    result = clean()
-    assert (broken / "sub").exists() and (bare / "HEAD").exists() and not (scratch / "prompt.txt").exists()
-    assert "a worktree of another repository" in kept(result)[str(broken)]  # a .git file: it stays, whatever it points at
-    assert "it could not be looked at" in kept(result)[str(bare)]
-
-    inside = broken / "sub"
-    assert record("prices", inside, "trial-data")["changed"]
-    again = clean()
-    assert inside.exists()  # a folder inside something that looks like a repository and cannot be read
 
 
 def test_a_record_of_another_item_waits_while_a_cleanup_holds_the_lock(mac):
@@ -893,184 +625,6 @@ def test_a_record_of_another_item_waits_while_a_cleanup_holds_the_lock(mac):
     assert done and done[0]["changed"]
 
 
-def test_a_backup_that_was_moved_and_recorded_again_is_protected_where_it_is_now(mac):
-    folder, worktree, scratch, trial, backup = mac.item()
-    moved = scratch / "table.before.db"
-    backup.rename(moved)
-    said = record("prices", moved, "backup")
-    assert said["changed"] and said["moved_from"] == str(backup) and "which the cleanup empties" in said["misplaced"]
-    listed = [entry["path"] for entry in call("list", "prices")["items"][0]["paths"]]
-    assert str(moved) in listed and str(backup) not in listed
-    result = clean()
-    assert moved.read_text() == "the table before\n" and not (scratch / "prompt.txt").exists()
-    assert kept(result)[str(moved)] == "a backup: the user's to delete"
-
-
-def test_a_stash_in_a_repository_without_a_work_tree_keeps_it(mac):
-    folder, worktree, scratch, trial, backup = mac.item()
-    bare = scratch / "origin.git"
-    git(mac.home, "clone", "--quiet", "--bare", str(mac.repo), str(bare))
-    assert str(scratch) in deleted(clean("prices", "--dry-run"))  # as it is, it holds nothing of its own
-    git(bare, "update-ref", "refs/stash", git(bare, "rev-parse", "main"))
-    result = clean()
-    assert bare.exists() and "stashed changes (refs/stash)" in kept(result)[str(bare)]
-
-
-def test_the_items_empty_folder_stays_while_a_process_sits_in_it_or_another_item_has_it_on_record(mac):
-    folder, worktree, scratch, trial, backup = mac.item()
-    sitter = mac.process("import time; print('ready', flush=True); time.sleep(60)", cwd=folder)
-    sitter.stdout.readline()
-    result = clean()
-    assert not worktree.exists() and not scratch.exists() and folder.exists()
-    assert f"PID {sitter.pid} " in result["item_folder"]["kept_because"]
-    sitter.kill()
-    sitter.wait()
-    time.sleep(0.3)
-    assert record("dates", folder, "scratch")["changed"]
-    again = clean()
-    assert folder.exists() and f"item dates has {folder} on record" in again["item_folder"]["kept_because"]
-
-
-def test_a_backup_and_a_kept_file_that_were_moved_stop_every_deletion_until_they_are_recorded_where_they_lie(mac):
-    """Moved with the folder around them, or alone into a folder that is emptied: the cleanup does not search, it stops."""
-    folder, worktree, scratch, trial, backup = mac.item()
-    inner = trial / "table.before.db"
-    inner.write_text("a backup inside the trial copy\n")
-    record("prices", inner, "backup")
-    (trial / "needed.db").write_text("F7 needs this\n")
-    call("keep", "prices", trial / "needed.db", "--because", "F7")
-    moved = mac.live / "prices_trial_moved"
-    trial.rename(moved)
-    backup.rename(scratch / "the-other-backup.db")  # and the item's other backup, alone, into the scratch folder
-
-    first = clean()
-    assert (moved / "copy.db").exists() and first["deleted"] == [] and (scratch / "prompt.txt").exists() and worktree.exists()
-    assert BLOCKED in kept(first)[str(scratch)] and BLOCKED in kept(first)[str(worktree)]
-    assert str(backup) in kept(first)[str(scratch)] and "record or keep it there" in kept(first)[str(scratch)]
-    assert (scratch / "the-other-backup.db").read_text() == "the table before\n"
-
-    # The backup that lies in the scratch folder keeps its record: forget refuses, and says where the backup is.
-    status, said = call("forget", "prices", backup)
-    assert status == 2 and "its thing lies at " + str(scratch / "the-other-backup.db") in said and "Record or keep it there" in said
-    moved_record = record("prices", scratch / "the-other-backup.db", "backup")
-    assert moved_record["moved_from"] == str(backup) and "misplaced" in moved_record
-
-    # The folder's old record went with its old place, so nothing in the folder is the item's until it is recorded
-    # where it lies now.  The backup and the kept file inside it are still on record at their old places, so still
-    # nothing goes, and their records do not go either: they lie in a recorded folder.
-    assert record("prices", moved, "trial-data")["changed"]
-    still = clean()
-    assert still["deleted"] == [] and (moved / "copy.db").exists() and BLOCKED in kept(still)[str(moved)]
-    status, said = call("forget", "prices", inner)
-    assert status == 2 and "its thing lies at " + str(moved / "table.before.db") in said
-    status, said = call("keep", "prices", trial / "needed.db", "--no-longer")
-    assert status == 2 and "its thing lies at " + str(moved / "needed.db") in said
-    assert record("prices", moved / "table.before.db", "backup")["moved_from"] == str(inner)
-    assert call("keep", "prices", moved / "needed.db", "--because", "F7")["changed"]
-    second = clean()
-    assert (moved / "table.before.db").read_text() == "a backup inside the trial copy\n"
-    assert (moved / "needed.db").read_text() == "F7 needs this\n" and not (moved / "copy.db").exists()
-    assert kept(second)[str(moved / "table.before.db")] == "a backup: the user's to delete"
-    assert kept(second)[str(moved / "needed.db")] == "kept: F7"
-    assert not (scratch / "prompt.txt").exists() and kept(second)[str(scratch / "the-other-backup.db")] == "a backup: the user's to delete"
-
-    # A backup's record goes only when somebody takes it out.
-    states = {entry["path"]: entry["state"] for entry in call("list", "prices")["items"][0]["paths"]}
-    assert states[str(scratch / "the-other-backup.db")] == "there"
-    status, said = call("forget", "prices", mac.live / "never-recorded")
-    assert status == 2 and "is not on record for item prices" in said
-
-
-def test_a_kept_folder_that_was_moved_and_recorded_anew_is_kept_again_where_it_lies(mac):
-    folder, worktree, scratch, trial, backup = mac.item()
-    call("keep", "prices", trial, "--because", "F9 reads the whole copy")
-    moved = mac.live / "prices_trial_moved"
-    trial.rename(moved)
-    clean()  # the trial copy's own record goes with its old place; the keep stays, and names the object
-    assert record("prices", moved, "trial-data")["changed"]
-    inner = moved / "part.db"
-    inner.mkdir()
-    (inner / "rows").write_text("x")
-    assert record("prices", inner, "trial-data")["changed"]
-    result = clean()
-    assert (moved / "copy.db").exists() and (inner / "rows").exists() and (scratch / "prompt.txt").exists()
-    assert BLOCKED in kept(result)[str(moved)] and "the kept path " + str(trial) in kept(result)[str(moved)]
-    # Kept again where it lies: the mark follows the object, and the old place has none left.
-    assert call("keep", "prices", moved, "--because", "F9 reads the whole copy")["changed"]
-    assert [entry["path"] for entry in call("list", "prices")["items"][0]["kept"]] == [str(moved)]
-    result = clean()
-    assert (moved / "copy.db").exists() and (inner / "rows").exists() and not (scratch / "prompt.txt").exists()
-    assert kept(result)[str(moved)] == "kept: F9 reads the whole copy"
-    assert f"it lies inside {moved}, which is protected" in kept(result)[str(inner)]
-
-
-def test_another_items_thing_that_was_moved_into_this_items_folder_stays(mac):
-    folder, worktree, scratch, trial, backup = mac.item()
-    theirs = mac.live / "dates_trial"
-    theirs.mkdir()
-    (theirs / "rows.db").write_text("the other item's rows\n")
-    assert record("dates", theirs, "trial-data")["changed"]
-    theirs.rename(scratch / "dates_trial")
-    result = clean()
-    assert (scratch / "dates_trial" / "rows.db").read_text() == "the other item's rows\n" and not (scratch / "prompt.txt").exists()
-    assert "item dates recorded it as" in kept(result)[str(scratch / "dates_trial")]
-
-
-def test_a_folder_that_cannot_be_read_is_not_searched_past(mac):
-    folder, worktree, scratch, trial, backup = mac.item()
-    closed = scratch / "closed"
-    closed.mkdir()
-    backup.rename(closed / "table.before.db")  # the item's backup, moved where nobody can look
-    closed.chmod(0)
-    try:
-        result = clean()
-        # The backup is not at its place: nothing goes.  And its record is not forgotten either, because the backup
-        # may be in the folder that cannot be read.
-        assert closed.exists() and result["deleted"] == [] and (scratch / "prompt.txt").exists()
-        assert BLOCKED in kept(result)[str(scratch)]
-        status, said = call("forget", "prices", backup)
-        assert status == 2 and "its thing lies at " + str(closed) in said
-    finally:
-        closed.chmod(0o755)
-    assert (closed / "table.before.db").read_text() == "the table before\n"
-    assert record("prices", closed / "table.before.db", "backup")["moved_from"] == str(backup)
-    again = clean()  # recorded where it lies: it stays there, and the rest goes
-    assert kept(again)[str(closed / "table.before.db")] == "a backup: the user's to delete" and not (scratch / "prompt.txt").exists()
-
-
-def test_a_path_that_is_used_again_has_a_record_for_each_object(mac):
-    """A kept file and a backup that were moved, and new ones at their old paths: all four stay, and nothing goes until each is settled."""
-    folder, worktree, scratch, trial, backup = mac.item()
-    kept_one = trial / "needed.db"
-    kept_one.write_text("the first kept file\n")
-    call("keep", "prices", kept_one, "--because", "F7")
-    kept_one.rename(scratch / "needed-moved.db")
-    kept_one.write_text("its replacement at the old path\n")
-    assert "keep " + str(kept_one) + " --no-longer --kept-at " in call("keep", "prices", kept_one, "--because", "F8")["also_kept"]
-
-    backup.rename(scratch / "backup-moved.db")
-    backup.write_text("a second backup at the old path\n")
-    second = record("prices", backup, "backup")  # a record of its own; the first backup's record stays, and is not settled
-    assert second["changed"] and "Nothing is deleted on this machine until that record is settled" in second["also_on_record"]
-    backup.rename(scratch / "second-backup-moved.db")
-
-    files = (("needed-moved.db", "the first kept file\n"), ("backup-moved.db", "the table before\n"), ("second-backup-moved.db", "a second backup at the old path\n"))
-    result = clean()
-    assert result["deleted"] == [] and (scratch / "prompt.txt").exists() and BLOCKED in kept(result)[str(scratch)]
-    for name, text in files:
-        assert (scratch / name).read_text() == text, name
-
-    # Each is recorded or kept where it lies: the record follows its object.
-    assert call("keep", "prices", scratch / "needed-moved.db", "--because", "F7")["changed"]
-    assert record("prices", scratch / "backup-moved.db", "backup")["moved_from"] == str(backup)
-    assert record("prices", scratch / "second-backup-moved.db", "backup")["moved_from"] == str(backup)
-    result = clean()
-    for name, text in files:
-        assert (scratch / name).read_text() == text, name
-    assert kept_one.read_text() == "its replacement at the old path\n" and not (scratch / "prompt.txt").exists()
-    assert not (trial / "copy.db").exists() and "kept: F8" in kept(result)[str(kept_one)]
-
-
 def test_a_recorded_path_where_another_object_stands_is_recorded_again_only_after_forget(mac):
     folder, worktree, scratch, trial, backup = mac.item()
     trial.rename(mac.live / "moved-away")
@@ -1084,121 +638,6 @@ def test_a_recorded_path_where_another_object_stands_is_recorded_again_only_afte
     assert (trial / "live.db").exists()  # without a record nothing there is the item's to delete
 
 
-def test_the_items_folder_stays_if_it_is_another_items_recorded_thing_that_was_moved_there(mac):
-    folder, worktree, scratch, trial, backup = mac.item()
-    theirs = mac.live / "dates_scratch"
-    theirs.mkdir()
-    assert record("dates", theirs, "scratch")["changed"]
-    clean()  # the item's folder is gone now
-    assert not folder.exists()
-    theirs.rename(folder)  # and the other item's empty folder is moved to that very place
-    faults = host_part.folder_faults("prices")
-    assert any("item dates recorded it as" in fault for fault in faults), faults
-
-
-def test_a_restart_that_gives_the_disk_another_device_number_changes_nothing(mac):
-    """The Mac numbers its disks anew at some starts: an object is known by its inode and the time it was made."""
-    folder, worktree, scratch, trial, backup = mac.item()
-    call("keep", "prices", scratch / "prompt.txt", "--because", "F2")
-    one = host_part.read_record("prices")
-    for entry in one["paths"] + one["kept"]:
-        entry["dev"] += 3  # as if all of it had been recorded before the restart
-    host_part.write_record(one)
-    listed = call("list", "prices")["items"][0]
-    assert {entry["state"] for entry in listed["paths"] + listed["kept"]} == {"there"}
-    # A moved backup is still known as the recorded object, and a kept file too.
-    backup.rename(scratch / "moved-backup.db")
-    assert record("prices", scratch / "moved-backup.db", "backup")["moved_from"] == str(backup)
-    (scratch / "prompt.txt").rename(trial / "moved-prompt.db")
-    assert call("keep", "prices", trial / "moved-prompt.db", "--because", "F2")["changed"]
-    assert [entry["path"] for entry in call("list", "prices")["items"][0]["kept"]] == [str(trial / "moved-prompt.db")]
-    result = clean()
-    assert (scratch / "moved-backup.db").read_text() == "the table before\n" and (trial / "moved-prompt.db").exists()
-    assert str(worktree) in deleted(result) and not (trial / "copy.db").exists()
-
-
-def test_a_file_that_was_saved_anew_at_its_path_and_then_moved_is_still_protected(mac):
-    """Saving by writing a new file in its place gives the path a new object; the next call of the command notes it."""
-    folder, worktree, scratch, trial, backup = mac.item()
-    results = scratch / "results.db"
-    results.write_text("first\n")
-    call("keep", "prices", results, "--because", "F4")
-    for path, text in ((results, "edited\n"), (backup, "the table before, saved again\n")):
-        new = path.with_suffix(".new")
-        new.write_text(text)
-        os.replace(new, path)  # as an editor saves
-    assert call("list", "prices")["items"][0]["kept"]  # any call that changes the record notes the new objects ...
-    assert record("prices", scratch, "scratch") == {"recorded": str(scratch), "kind": "scratch", "changed": False}
-    results.rename(scratch / "results-moved.db")
-    backup.rename(scratch / "backup-moved.db")
-    result = clean()
-    assert (scratch / "results-moved.db").read_text() == "edited\n"
-    assert (scratch / "backup-moved.db").read_text() == "the table before, saved again\n"
-
-
-def test_a_backup_recorded_under_another_spelling_does_not_take_the_old_backups_record(mac):
-    folder, worktree, scratch, trial, backup = mac.item()
-    shouted = backup.parent / backup.name.upper()
-    backup.rename(scratch / "the-first-backup.db")
-    shouted.write_text("a new backup at the old place, spelled otherwise\n")
-    if not backup.exists():
-        pytest.skip("this file system tells the two spellings apart")
-    assert record("prices", shouted, "backup")["changed"] is not None
-    result = clean()
-    assert (scratch / "the-first-backup.db").read_text() == "the table before\n"
-    assert shouted.read_text() == "a new backup at the old place, spelled otherwise\n"
-
-
-def test_a_git_store_under_any_name_is_a_repository(mac):
-    """A .git that was renamed or copied, or kept apart from its work tree, is not bare and is still a repository."""
-    folder, worktree, scratch, trial, backup = mac.item()
-    clone = clone_in(mac, scratch, "work")
-    commit(clone, "new.txt")
-    (clone / ".git").rename(scratch / "saved-git")
-    import shutil
-
-    shutil.rmtree(clone)
-    result = clean()
-    assert (scratch / "saved-git" / "HEAD").exists() and not (scratch / "prompt.txt").exists()
-    assert "it is the git store of a work tree that is elsewhere" in kept(result)[str(scratch / "saved-git")]
-
-
-def test_work_in_a_submodule_of_a_clean_clone_keeps_the_clone(mac):
-    folder, worktree, scratch, trial, backup = mac.item()
-    library = mac.home / "library"
-    library.mkdir()
-    git(library, "init", "--quiet", "--initial-branch", "main")
-    commit(library, "lib.txt")
-    clone = clone_in(mac, scratch)
-    subprocess.run(
-        ["git", "-C", str(clone), "-c", "protocol.file.allow=always", "submodule", "add", "--quiet", str(library), "lib"],
-        check=True, capture_output=True,
-    )
-    git(clone, "commit", "--quiet", "-m", "a submodule")
-    git(mac.repo, "pull", "--quiet", str(clone), "main")  # the clone itself holds nothing that main lacks
-    commit(clone / "lib", "work-in-the-submodule.txt")
-    git(clone / "lib", "branch", "saved")
-    git(clone / "lib", "reset", "--quiet", "--hard", "HEAD~1")  # the outer status is clean again
-    assert git(clone, "status", "--porcelain") == ""
-    result = clean()
-    assert (clone / "lib" / "lib.txt").exists() and "inside it: " in kept(result)[str(clone)]
-
-
-def test_a_backup_that_is_gone_keeps_everything_until_its_record_is_taken_out(mac):
-    """Deleted by the user, or saved anew and moved where no search knows it: the command cannot tell which."""
-    folder, worktree, scratch, trial, backup = mac.item()
-    replacement = backup.with_suffix(".new")
-    replacement.write_text("saved anew\n")
-    os.replace(replacement, backup)  # another object at the backup's path, which no call of the command has seen
-    backup.rename(scratch / "moved.db")
-    result = clean()
-    assert (scratch / "moved.db").read_text() == "saved anew\n" and result["deleted"] == [] and worktree.exists()
-    assert BLOCKED in kept(result)[str(scratch)] and "forget" in kept(result)[str(scratch)]
-    assert record("prices", scratch / "moved.db", "backup")["changed"]  # it is found, and recorded where it is
-    assert call("forget", "prices", backup)["changed"]
-    assert str(worktree) in deleted(clean()) and (scratch / "moved.db").exists()
-
-
 # ---- round 8: the cleanup stops where it cannot know, and does not search
 
 
@@ -1207,58 +646,6 @@ def saved_anew(path, text):
     new = path.with_suffix(".new")
     new.write_text(text)
     os.replace(new, path)
-
-
-def test_finding_an_older_backup_does_not_hide_that_a_newer_one_is_missing(mac):
-    """Two backups recorded at one path; the first moved into scratch, the second saved anew and moved there too."""
-    folder, worktree, scratch, trial, backup = mac.item()
-    backup.rename(scratch / "first.db")
-    backup.write_text("the second backup\n")
-    assert record("prices", backup, "backup")["changed"]
-    saved_anew(backup, "the second backup, saved anew\n")  # no call of the command has seen this object
-    backup.rename(scratch / "second.db")
-    result = clean()
-    assert result["deleted"] == [] and BLOCKED in kept(result)[str(scratch)]
-    assert (scratch / "first.db").read_text() == "the table before\n"
-    assert (scratch / "second.db").read_text() == "the second backup, saved anew\n"
-    # Recording the first where it lies settles the first only: the second still stops everything.
-    assert record("prices", scratch / "first.db", "backup")["moved_from"] == str(backup)
-    result = clean()
-    assert result["deleted"] == [] and BLOCKED in kept(result)[str(scratch)] and (scratch / "second.db").exists()
-
-
-def test_another_items_backup_that_is_not_at_its_place_stops_this_items_cleanup(mac):
-    """Saved anew and moved into this item's scratch folder: no record knows the object, so nothing here is emptied."""
-    folder, worktree, scratch, trial, backup = mac.item()
-    theirs = mac.live / "dates.before.db"
-    theirs.write_text("the other item's backup\n")
-    assert record("dates", theirs, "backup")["changed"]
-    saved_anew(theirs, "the other item's backup, saved anew\n")
-    theirs.rename(scratch / "dates.before.db")
-    result = clean()
-    assert result["deleted"] == [] and worktree.exists() and (scratch / "prompt.txt").exists()
-    assert BLOCKED in kept(result)[str(scratch)] and "item dates, the backup " + str(theirs) in kept(result)[str(scratch)]
-    assert (scratch / "dates.before.db").read_text() == "the other item's backup, saved anew\n"
-    # The other item records it where it lies; then this item's cleanup goes on, around it.
-    assert record("dates", scratch / "dates.before.db", "backup")["changed"]
-    assert call("forget", "dates", theirs)["changed"]
-    result = clean()
-    assert str(worktree) in deleted(result) and not (scratch / "prompt.txt").exists()
-    assert (scratch / "dates.before.db").read_text() == "the other item's backup, saved anew\n"
-
-
-def test_another_items_kept_path_that_is_not_at_its_place_stops_this_items_cleanup(mac):
-    folder, worktree, scratch, trial, backup = mac.item()
-    theirs = mac.live / "dates_trial"
-    theirs.mkdir()
-    (theirs / "needed.db").write_text("F3 needs this\n")
-    record("dates", theirs, "trial-data")
-    call("keep", "dates", theirs / "needed.db", "--because", "F3")
-    (theirs / "needed.db").unlink()
-    result = clean()
-    assert result["deleted"] == [] and "item dates, the kept path " + str(theirs / "needed.db") + " (gone)" in kept(result)[str(scratch)]
-    assert call("keep", "dates", theirs / "needed.db", "--no-longer")["changed"]
-    assert str(worktree) in deleted(clean())
 
 
 def backups_on_record(item="prices"):
@@ -1285,22 +672,6 @@ def test_forget_takes_out_one_record_which_the_caller_names_where_a_path_has_sev
     assert call("forget", "prices", backup)["recorded_at"] == second  # one record is left: nothing to name
 
 
-def test_forgetting_the_backup_that_is_gone_leaves_the_record_of_the_other_that_nobody_can_find(mac):
-    """The first was deleted; the second was saved anew and moved into scratch: neither is at the path or known anywhere."""
-    folder, worktree, scratch, trial, backup = mac.item()
-    backup.unlink()
-    backup.write_text("the second backup\n")
-    assert record("prices", backup, "backup")["changed"]
-    saved_anew(backup, "the second backup, saved anew\n")
-    backup.rename(scratch / "second.db")
-    first, second = [made for made, _ in backups_on_record()]
-    assert call("forget", "prices", backup)[0] == 2
-    assert call("forget", "prices", backup, "--recorded-at", first)["changed"]
-    result = clean()
-    assert result["deleted"] == [] and BLOCKED in kept(result)[str(scratch)]
-    assert (scratch / "second.db").read_text() == "the second backup, saved anew\n"
-
-
 def test_forget_never_takes_the_record_of_a_backup_that_lies_in_a_recorded_folder(mac):
     """A path that was used again: the first backup was moved into scratch, the second was deleted by the user."""
     folder, worktree, scratch, trial, backup = mac.item()
@@ -1317,115 +688,7 @@ def test_forget_never_takes_the_record_of_a_backup_that_lies_in_a_recorded_folde
     assert result["deleted"] == [] and BLOCKED in kept(result)[str(scratch)] and (scratch / "first.db").exists()
     assert record("prices", scratch / "first.db", "backup")["moved_from"] == str(backup)
     result = clean()
-    assert (scratch / "first.db").read_text() == "the table before\n" and not (scratch / "prompt.txt").exists()
-
-
-@pytest.mark.parametrize("how", ["record", "forget", "keep", "no longer"])
-def test_no_call_takes_a_record_away_from_another_thing_that_stands_at_its_path_in_a_folder_that_goes(mac, how):
-    """A recorded folder or a kept one was moved out of scratch, and somebody put other data at its old path."""
-    folder, worktree, scratch, trial, backup = mac.item()
-    inner = scratch / "inner"
-    inner.mkdir()
-    if how in ("record", "forget"):
-        record("prices", inner, "trial-data")
-    else:
-        call("keep", "prices", inner, "--because", "F7")
-    moved = trial / "inner-moved" if how == "keep" else mac.live / "inner-moved"
-    inner.rename(moved)
-    inner.mkdir()
-    (inner / "other.db").write_text("nobody has said that this may go\n")
-    status, said = {
-        "record": lambda: record("prices", moved, "trial-data"),
-        "forget": lambda: call("forget", "prices", inner),
-        "keep": lambda: call("keep", "prices", moved, "--because", "F7"),
-        "no longer": lambda: call("keep", "prices", inner, "--no-longer"),
-    }[how]()
-    assert status == 2 and "something else stands at " + str(inner) in said and "mark it first" in said
-    clean()
-    assert (inner / "other.db").exists()
-    # Marked, as the refusal says, it has a record of its own, and the call goes through.
-    assert call("keep", "prices", inner, "--because", "F8")["changed"]
-    if how == "record":
-        assert record("prices", moved, "trial-data")["moved_from"] == str(inner)
-    elif how == "forget":
-        assert call("forget", "prices", inner)["changed"]
-    elif how == "keep":
-        assert call("keep", "prices", moved, "--because", "F7")["moved_from"] == str(inner)
-    else:
-        first = call("list", "prices")["items"][0]["kept"][0]["at"]
-        assert call("keep", "prices", inner, "--no-longer", "--kept-at", first)["changed"]
-    result = clean()
-    assert (inner / "other.db").exists() and kept(result)[str(inner)] == "kept: F8" and not (scratch / "prompt.txt").exists()
-
-
-def test_a_kept_file_that_was_moved_into_another_items_folder_is_kept_there(mac):
-    folder, worktree, scratch, trial, backup = mac.item()
-    needed = scratch / "needed.db"
-    needed.write_text("F7 needs this\n")
-    call("keep", "prices", needed, "--because", "F7")
-    theirs = mac.item("dates")[2]
-    needed.rename(theirs / "needed.db")
-    assert clean("dates")["deleted"] == [] and call("keep", "prices", needed, "--no-longer")[0] == 2
-    assert call("keep", "prices", theirs / "needed.db", "--because", "F7")["moved_from"] == str(needed)
-    result = clean("dates")
-    assert (theirs / "needed.db").read_text() == "F7 needs this\n" and not (theirs / "prompt.txt").exists()
-    assert "kept by item prices: F7" in kept(result)[str(theirs / "needed.db")]
-    # Moved to where no cleanup deletes: keep says so, and names the way to settle the old mark.
-    (theirs / "needed.db").rename(mac.live / "needed.db")
-    status, said = call("keep", "prices", mac.live / "needed.db", "--because", "F7")
-    assert status == 2 and "nothing would delete it there" in said and "--no-longer" in said
-    assert call("keep", "prices", theirs / "needed.db", "--no-longer")["changed"]
-    assert str(worktree) in deleted(clean())
-
-
-def test_a_backup_whose_spelling_cannot_be_read_stops_the_cleanup(mac):
-    """Renamed only in its case, and closed to reading: its name in the folder is not the recorded one, and cannot be told."""
-    folder, worktree, scratch, trial, backup = mac.item()
-    inner = scratch / "table.db"
-    inner.write_text("a backup in the scratch folder\n")
-    record("prices", inner, "backup")
-    if not (scratch / "TABLE.db").exists():
-        pytest.skip("this file system tells the two spellings apart")
-    inner.rename(scratch / "TABLE.db")
-    inner.chmod(0)
-    try:
-        status, said = clean()
-        assert status == 6 and "how the file system spells" in said
-    finally:
-        inner.chmod(0o644)
-    assert (scratch / "TABLE.db").read_text() == "a backup in the scratch folder\n" and (scratch / "prompt.txt").exists()
-    clean()
-    assert (scratch / "TABLE.db").exists() and not (scratch / "prompt.txt").exists()
-
-
-def test_a_backup_that_is_moved_during_the_second_look_is_still_missed_right_before_the_deletion(mac, monkeypatch):
-    """The scratch folder's own second look has seen every backup at its place; one is moved while that look asks git."""
-    folder, worktree, scratch, trial, backup = mac.item()
-    look, repositories_in, judging = host_part.look, host_part.repositories_in, []
-
-    def noting(item, *arguments, only=None, **options):
-        judging.append(only)
-        return look(item, *arguments, only=only, **options)
-
-    def slow(top, refs, own=None):
-        if judging[-1] == str(scratch) and backup.exists():
-            backup.rename(scratch / "moved-meanwhile.db")
-        return repositories_in(top, refs, own)
-
-    monkeypatch.setattr(host_part, "look", noting)
-    monkeypatch.setattr(host_part, "repositories_in", slow)
-    result = clean()
-    assert (scratch / "moved-meanwhile.db").read_text() == "the table before\n"
-    assert "is not at its place any more" in kept(result)[str(scratch)] and str(backup) in kept(result)[str(scratch)]
-
-
-def test_a_hosts_checkout_is_looked_at_once_more_after_its_last_look(mac, monkeypatch):
-    folder, worktree, scratch, trial, backup = mac.item()
-    guard = {"item": "prices", "path": str(scratch), **{key: host_part.identity(str(scratch))[key] for key in ("dev", "ino", "born")}}
-    monkeypatch.setattr(host_part, "look", lambda *arguments, **options: {"paths": [{"action": "remove checkout"}]})
-    assert host_part.guard_faults(guard) == []
-    backup.rename(scratch / "moved-meanwhile.db")
-    assert "is not at its place any more" in host_part.guard_faults(guard)[0]
+    assert (scratch / "first.db").read_text() == "the table before\n" and "a backup of item prices" in kept(result)[str(scratch)] and str(worktree) in deleted(result)
 
 
 def test_no_branch_is_deleted_while_the_cleanup_is_stopped(mac):
@@ -1476,29 +739,6 @@ def test_on_linux_the_time_an_object_was_made_is_read_with_its_fraction(monkeypa
     assert host_part.same_object({"dev": 1, "ino": 7, "born": first}, {"dev": 9, "ino": 7, "born": first}) is True
 
 
-def test_an_object_whose_time_of_making_cannot_be_read_now_is_not_deleted_and_is_still_protected(mac, monkeypatch):
-    """The record knows when the object was made; the question for it fails now.  That is not a yes for a deletion."""
-    assert host_part.same_object({"dev": 1, "ino": 7, "born": 5.0}, {"dev": 1, "ino": 7, "born": None}) is None
-    assert host_part.same_object({"dev": 1, "ino": 7, "born": None}, {"dev": 1, "ino": 7, "born": 5.0}) is None
-    assert host_part.same_object({"dev": 1, "ino": 7, "born": None}, {"dev": 1, "ino": 7, "born": None}) is True
-    folder, worktree, scratch, trial, backup = mac.item()
-    real = host_part.born
-    monkeypatch.setattr(host_part, "born", lambda path, seen: None if str(path) == str(trial) else real(path, seen))
-    result = clean()
-    assert (trial / "copy.db").exists() and "not known to be the recorded object" in kept(result)[str(trial)]
-    assert str(worktree) in deleted(result)  # the rest is known, and goes
-    # For a protection it counts as a yes: a backup that was moved, and whose time cannot be read where it lies.
-    folder, worktree, scratch, trial, backup = mac.item("dates")
-    moved = scratch / "moved.db"
-    backup.rename(moved)
-    monkeypatch.setattr(host_part, "born", lambda path, seen: None if str(path) == str(moved) else real(path, seen))
-    its_record = [entry for entry in host_part.read_record("dates")["paths"] if entry["kind"] == "backup"][0]
-    assert host_part.lies_now(its_record, [host_part.read_record("dates")]) == [str(moved)]
-    status, said = call("forget", "dates", backup)
-    assert status == 2 and "its thing lies at " + str(moved) in said
-    assert clean("dates")["deleted"] == [] and moved.exists()
-
-
 def with_a_submodule(mac, clone):
     library = mac.home / "library"
     library.mkdir()
@@ -1511,62 +751,615 @@ def with_a_submodule(mac, clone):
     git(clone, "commit", "--quiet", "-m", "a submodule")
 
 
-def test_a_clone_whose_submodule_was_emptied_still_has_the_submodules_repository_and_stays(mac):
-    """git submodule deinit leaves the submodule's repository in .git/modules, with its branches and stashes."""
-    folder, worktree, scratch, trial, backup = mac.item()
+# ---- a folder goes whole or stays whole: each reason by itself
+
+
+def tree_of(*tops):
+    """Everything in some folders: names, and what is in the files."""
+    return {str(p): p.read_bytes() if p.is_file() and not p.is_symlink() else None for top in tops for p in [top, *sorted(top.rglob("*"))]}
+
+
+def stays_whole(mac, change, reason, undo=None, item="prices", kind="scratch", options=()):
+    """One thing in one of the item's folders keeps that folder whole, and nothing else; without the thing it goes."""
+    folder, worktree, scratch, trial, backup = mac.item(item)
+    top = {"scratch": scratch, "worktree": worktree}[kind]
+    change(mac, top)
+    before = tree_of(top)
+    result = clean(item, *options)
+    assert tree_of(top) == before
+    assert reason in kept(result)[str(top)], kept(result)[str(top)]
+    assert str(trial) in deleted(result) and str(scratch if kind == "worktree" else worktree) in deleted(result)
+    assert backup.exists()
+    if undo is not None:
+        undo(mac, top)
+        assert str(top) in deleted(clean(item, *options)) and not top.exists()
+
+
+def test_a_kept_file_deep_in_the_scratch_folder_keeps_all_of_it(mac):
+    def change(mac, scratch):
+        (scratch / "a" / "b").mkdir(parents=True)
+        (scratch / "a" / "b" / "result.txt").write_text("F12 needs this\n")
+        assert call("keep", "prices", scratch / "a" / "b", "--because", "F12 reads it")["changed"]
+
+    stays_whole(
+        mac, change, f"in it is {mac.home}/worktrees/prices/scratch/a/b: kept by item prices: F12 reads it",
+        lambda mac, scratch: call("keep", "prices", scratch / "a" / "b", "--no-longer"),
+    )
+
+
+def test_a_backup_in_the_scratch_folder_is_called_misplaced_and_keeps_all_of_it_until_it_is_moved_out(mac):
+    def change(mac, scratch):
+        (scratch / "Old.db").write_text("a backup\n")
+        said = record("prices", scratch / "Old.db", "backup")
+        assert said["changed"] and "That folder stays as long as the backup is in it" in said["misplaced"]
+
+    def undo(mac, scratch):
+        (scratch / "Old.db").rename(mac.live / "Old.db")
+        assert record("prices", mac.live / "Old.db", "backup")["moved_from"] == str(scratch / "Old.db")
+
+    stays_whole(mac, change, "Old.db: a backup of item prices, the user's to delete", undo)
+    assert (mac.live / "Old.db").read_text() == "a backup\n"
+
+
+def test_a_backup_renamed_only_in_its_case_still_keeps_the_folder(mac):
+    def change(mac, scratch):
+        (scratch / "Old.db").write_text("a backup\n")
+        record("prices", scratch / "Old.db", "backup")
+        (scratch / "Old.db").rename(scratch / "OLD.db")
+        if not (scratch / "Old.db").exists():
+            pytest.skip("this file system tells the two spellings apart")
+
+    stays_whole(mac, change, "a backup of item prices")
+
+
+@pytest.mark.parametrize("discard", [[], ["--discard-ignored"]])
+def test_a_kept_file_in_the_worktree_keeps_the_worktree_and_its_branch(mac, discard):
+    def change(mac, worktree):
+        (worktree / "result.db").write_text("ignored by git, and needed\n")
+        call("keep", "prices", worktree / "result.db", "--because", "F3")
+
+    stays_whole(mac, change, "result.db: kept by item prices: F3", kind="worktree", options=discard)
+    assert "roadmap/prices" in git(mac.repo, "branch")
+
+
+def test_a_folder_on_another_file_system_and_one_that_cannot_be_read(mac, monkeypatch):
+    real = host_part.device
+    monkeypatch.setattr(host_part, "device", lambda path: 99 if str(path).endswith("/mounted") else real(path))
+
+    def mount(mac, scratch):
+        (scratch / "mounted").mkdir()
+        (scratch / "mounted" / "theirs.txt").write_text("on another disk\n")
+
+    stays_whole(mac, mount, "it is on another file system")
+    folder, worktree, scratch, trial, backup = mac.item("dates")
+    closed = scratch / "closed"
+    closed.mkdir()
+    closed.chmod(0)
+    try:
+        result = clean("dates")
+        assert (scratch / "prompt.txt").exists() and "could not be read, so what is in it is not known" in kept(result)[str(scratch)]
+        assert str(trial) in deleted(result)
+    finally:
+        closed.chmod(0o755)
+    assert str(scratch) in deleted(clean("dates"))
+
+
+REPOSITORIES = {
+    "a changed file": "1 file(s) changed or unknown to git", "an unknown file": "1 file(s) changed or unknown to git",
+    "a commit that is in no main": "not in any main: ", "a commit pushed only to a branch of a remote": "not in any main: ",
+    "a detached HEAD": "not in any main: ", "a tag": "refs/tags/kept", "a stash": "stashed changes",
+    "a worktree of its own": "worktrees of its own", "a bare repository with a commit": "not in any main: ",
+    "a bare repository with a stash": "stashed changes", "notes": "refs/notes/commits", "a ref of another name": "refs/saved/one",
+    "a copy of a branch that its source has no more": "refs/remotes/origin/feature",
+    "a rebase that is not finished": "a git operation in it is not finished", "a merge that is not finished": "a git operation in it is not finished",
+    "a change that git was told not to report": "git was told not to report changes to 1 file(s) in it",
+    "a file left out of the work tree": "git was told not to report changes to 1 file(s) in it",
+    "a submodule with work": "it has submodules", "a submodule that was emptied": "it has submodules (lib)",
+    "a git store under another name": "it is the git store of a work tree that is elsewhere",
+    "a linked worktree": "it is a worktree of another repository", "a .git file that leads nowhere": "it is a worktree of another repository",
+    "a store that git cannot read": "it could not be looked at", "a repository in a folder that a clone ignores": "inside it: ",
+}
+
+
+def spoil(how, mac, scratch):
+    import shutil
+
+    if how in ("a commit pushed only to a branch of a remote", "a changed file", "an unknown file", "a commit that is in no main", "a detached HEAD", "a tag", "a stash", "a worktree of its own", "a bare repository with a commit"):
+        return spoiled(how)(mac, scratch)
+    if how == "a linked worktree":
+        return git(mac.repo, "worktree", "add", "--quiet", "--detach", str(scratch / "preview"))
+    if how == "a .git file that leads nowhere":
+        (scratch / "broken").mkdir()
+        return (scratch / "broken" / ".git").write_text("gitdir: /nowhere/at/all\n")
+    if how == "a store that git cannot read":
+        for name in ("objects", "refs"):
+            (scratch / "half.git" / name).mkdir(parents=True)
+        return (scratch / "half.git" / "HEAD").write_text("not a ref\n")
+    if how == "a bare repository with a stash":
+        git(mac.home, "clone", "--quiet", "--bare", str(mac.repo), str(scratch / "origin.git"))
+        return git(scratch / "origin.git", "update-ref", "refs/stash", git(mac.repo, "rev-parse", "main"))
+    if how == "a copy of a branch that its source has no more":
+        git(mac.repo, "switch", "--quiet", "-c", "feature")
+        commit(mac.repo, "feature.txt")
+        git(mac.repo, "switch", "--quiet", "main")
+        clone_in(mac, scratch)
+        return git(mac.repo, "branch", "-D", "feature")
     clone = clone_in(mac, scratch)
-    with_a_submodule(mac, clone)
-    commit(clone / "lib", "work-in-the-submodule.txt")
-    git(clone / "lib", "branch", "saved")
-    git(clone / "lib", "reset", "--quiet", "--hard", "HEAD~1")
-    git(clone, "submodule", "deinit", "--quiet", "--force", "lib")
-    git(clone, "rm", "--quiet", "-f", "lib")
-    git(clone, "rm", "--quiet", "-f", ".gitmodules")
-    git(clone, "commit", "--quiet", "-m", "the submodule is gone")
-    git(mac.repo, "pull", "--quiet", str(clone), "main")  # the clone itself holds nothing that main lacks
-    assert git(clone, "status", "--porcelain") == "" and not (clone / ".gitmodules").exists() and not (clone / "lib").exists()
-    result = clean()
-    assert (clone / ".git" / "modules" / "lib" / "HEAD").exists() and not (scratch / "prompt.txt").exists()
-    assert "it has submodules (lib), which the cleanup does not judge" in kept(result)[str(clone)]
+    if how == "notes":
+        git(clone, "notes", "add", "-m", "a thought")
+    elif how == "a ref of another name":
+        head = commit(clone, "x.txt")
+        git(clone, "reset", "--quiet", "--hard", "HEAD~1")
+        git(clone, "update-ref", "refs/saved/one", head)
+    elif how == "a rebase that is not finished":
+        (clone / ".git" / "rebase-merge").mkdir()
+        (clone / ".git" / "rebase-merge" / "autostash").write_text("0" * 40)
+    elif how == "a merge that is not finished":
+        (clone / ".git" / "MERGE_HEAD").write_text(git(clone, "rev-parse", "HEAD"))
+    elif how == "a change that git was told not to report":
+        git(clone, "update-index", "--assume-unchanged", "one")
+        (clone / "one").write_text("an edit that git status does not show\n")
+    elif how == "a file left out of the work tree":
+        git(clone, "update-index", "--skip-worktree", "one")
+        (clone / "one").write_text("an edit that git status does not show\n")
+    elif how == "a repository in a folder that a clone ignores":
+        hidden = clone / "cache.db"
+        hidden.mkdir()
+        git(hidden, "init", "--quiet", "--initial-branch", "main")
+        commit(hidden, "work.txt")
+    elif how == "a git store under another name":
+        commit(clone, "new.txt")
+        (clone / ".git").rename(scratch / "saved-git")
+        shutil.rmtree(clone)
+    elif how.startswith("a submodule"):
+        with_a_submodule(mac, clone)
+        commit(clone / "lib", "work-in-the-submodule.txt")
+        git(clone / "lib", "branch", "saved")
+        git(clone / "lib", "reset", "--quiet", "--hard", "HEAD~1")
+        if how == "a submodule that was emptied":
+            git(clone, "submodule", "deinit", "--quiet", "--force", "lib")
+            git(clone, "rm", "--quiet", "-f", "lib")
+            git(clone, "rm", "--quiet", "-f", ".gitmodules")
+            git(clone, "commit", "--quiet", "-m", "the submodule is gone")
+        git(mac.repo, "pull", "--quiet", str(clone), "main")
+        assert git(clone, "status", "--porcelain") == ""
+    else:
+        raise AssertionError(how)
 
 
-def test_a_worktree_with_a_submodule_is_not_removed(mac):
+@pytest.mark.parametrize("how", list(REPOSITORIES))
+def test_a_repository_with_something_of_its_own_keeps_the_scratch_folder_whole(mac, how):
+    stays_whole(mac, lambda mac, scratch: spoil(how, mac, scratch), REPOSITORIES[how])
+
+
+def test_a_clone_with_all_branches_of_its_source_goes_while_the_source_has_them(mac):
     folder, worktree, scratch, trial, backup = mac.item()
-    with_a_submodule(mac, worktree)
-    git(mac.repo, "merge", "--quiet", "--ff-only", "roadmap/prices")
-    result = clean()
-    assert worktree.exists() and "it has submodules" in kept(result)[str(worktree)]
+    git(mac.repo, "switch", "--quiet", "-c", "feature")
+    commit(mac.repo, "feature.txt")
+    git(mac.repo, "switch", "--quiet", "main")
+    clone_in(mac, scratch)
+    assert "refs/remotes/origin/feature" in git(scratch / "clone", "for-each-ref")
+    assert str(scratch) in deleted(clean())
 
 
-def test_a_path_that_cannot_be_looked_at_now_is_not_gone(mac, monkeypatch):
+@pytest.mark.parametrize("what, reason", [
+    ("a rebase", "a git operation in it is not finished"), ("a hidden change", "git was told not to report changes"), ("a submodule", "it has submodules"),
+])
+def test_the_items_own_worktree_stays_for_what_git_status_does_not_tell(mac, what, reason):
+    def change(mac, worktree):
+        if what == "a rebase":
+            os.mkdir(os.path.join(git(worktree, "rev-parse", "--absolute-git-dir"), "rebase-merge"))
+        elif what == "a hidden change":
+            git(worktree, "update-index", "--assume-unchanged", "one")
+        else:
+            with_a_submodule(mac, worktree)
+            git(mac.repo, "merge", "--quiet", "--ff-only", "roadmap/prices")
+
+    stays_whole(mac, change, reason, kind="worktree")
+
+
+def test_other_branches_of_the_repository_do_not_keep_the_items_worktree(mac):
     folder, worktree, scratch, trial, backup = mac.item()
-    real = os.lstat
-
-    def no_access(path, *arguments, **options):
-        if str(path) == str(backup):
-            raise PermissionError(13, "Permission denied", str(path))
-        return real(path, *arguments, **options)
-
-    monkeypatch.setattr(host_part.os, "lstat", no_access)
-    result = clean()
-    assert "it is not to be looked at now" in kept(result)[str(backup)]
-    assert result["deleted"] == [] and BLOCKED in kept(result)[str(scratch)]  # and with it, everything else
-    monkeypatch.setattr(host_part.os, "lstat", real)
-    assert "backup" in [entry["kind"] for entry in call("list", "prices")["items"][0]["paths"]]  # its record stayed
-    again = clean()
-    assert backup.exists() and kept(again)[str(backup)] == "a backup: the user's to delete" and str(worktree) in deleted(again)
+    git(mac.repo, "switch", "--quiet", "-c", "feature")
+    commit(mac.repo, "feature.txt")
+    git(mac.repo, "switch", "--quiet", "main")
+    assert str(worktree) in deleted(clean())
 
 
-def test_the_items_folder_in_another_spelling_is_the_same_folder(mac):
+def test_a_trial_copy_that_git_tracks_or_does_not_ignore_is_the_repositorys_work(mac):
+    """Inside a work tree a recorded folder is disposable only if git ignores all of it."""
     folder, worktree, scratch, trial, backup = mac.item()
-    shouted = folder.parent / "PRICES"
+    tracked, loose = mac.repo / "fixtures", mac.repo / "notes"
+    tracked.mkdir()
+    commit(mac.repo, "fixtures/rows.txt")
+    loose.mkdir()
+    (loose / "todo.txt").write_text("git neither tracks nor ignores this\n")
+    record("prices", tracked, "trial-data")
+    record("prices", loose, "trial-data")
+    result = clean()
+    assert (tracked / "rows.txt").exists() and "1 file(s) in it that git tracks" in kept(result)[str(tracked)]
+    assert (loose / "todo.txt").exists() and "git neither tracks nor ignores" in kept(result)[str(loose)]
+    assert str(trial) in deleted(result)
+
+
+# ---- records do not lie inside each other
+
+
+def test_record_refuses_a_path_inside_or_around_another_recorded_one(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    for inner in (worktree / "cache.db", scratch / "inner", mac.live / "saved" / "inner"):
+        inner.mkdir(parents=True)
+    assert record("prices", mac.live / "saved", "backup")["changed"]
+    for item, path, kind, word in (
+        ("prices", worktree / "cache.db", "trial-data", "lies inside"), ("prices", scratch / "inner", "trial-data", "lies inside"),
+        ("dates", scratch / "inner", "scratch", "lies inside"), ("dates", folder, "scratch", "lies around"),
+        ("prices", mac.live / "saved" / "inner", "trial-data", "lies inside"), ("dates", mac.live, "backup", "lies around"),
+    ):
+        status, said = record(item, path, kind)
+        assert status == 2 and word in said and "Records do not lie inside each other" in said, (path, said)
+    # A trial copy inside the item's worktree needs no record: it goes with the worktree.
+    (worktree / "cache.db" / "rows").write_text("x")
+    result = clean()
+    assert worktree.exists() and "cache.db" in kept(result)[str(worktree)]
+    assert str(worktree) in deleted(clean("prices", "--discard-ignored"))
+
+
+def test_another_spelling_is_the_same_path_also_for_that_refusal(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    shouted = folder / "SCRATCH"
     if not shouted.exists():
         pytest.skip("this file system tells the two spellings apart")
-    assert record("dates", shouted, "scratch")["recorded"] == str(folder)
+    (scratch / "Old-Table.db").write_text("a backup\n")
+    said = record("prices", shouted / "old-table.DB", "backup")
+    assert said["recorded"] == str(scratch / "Old-Table.db") and "misplaced" in said
+    status, refused = record("dates", shouted, "scratch")
+    assert status == 2 and "is recorded for item prices" in refused
+    status, refused = record("dates", folder.parent / "PRICES", "scratch")
+    assert status == 2 and "lies around" in refused
+    status, refused = call("list", "PRICES")
+    assert status == 2 and "the item is recorded as 'prices'" in refused
+    scratch.rename(folder / "Scratch")  # the folder itself, renamed only in its case: still the recorded one
     result = clean()
-    # Everything of "prices" lies inside a folder that "dates" has on record, however it is spelled: nothing goes.
-    assert folder.exists() and scratch.exists() and worktree.exists()
-    assert f"it lies inside {folder}, which is protected (item dates has recorded it)" in kept(result)[str(scratch)]
+    assert (scratch / "Old-Table.db").read_text() == "a backup\n" and "a backup of item prices" in kept(result)[str(folder / "Scratch")]
+
+
+def test_two_records_of_one_thing_delete_nothing(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    one = host_part.read_record("prices")
+    one["paths"].append({**next(e for e in one["paths"] if e["kind"] == "backup"), "kind": "trial-data"})  # as nothing here would make it
+    host_part.write_record(one)
+    result = clean()
+    assert backup.read_text() == "the table before\n" and "a backup of item prices" in " ".join(entry["reason"] for entry in result["kept"] if entry["kind"] == "trial-data")
+
+
+# ---- everything on record stands at its place, or nothing is deleted
+
+
+def deletes_nothing(item="prices"):
+    """A real cleanup that is stopped: what it says of the scratch folder."""
+    top = pathlib.Path(os.environ["HOME"])
+    before = tree_of(top / "worktrees", top / "projects")
+    result = clean(item)
+    assert result["deleted"] == [] and tree_of(top / "worktrees", top / "projects") == before
+    reason = kept(result)[str(top / "worktrees" / item / "scratch")]
+    assert BLOCKED in reason
+    return reason
+
+
+@pytest.mark.parametrize("how", ["moved into scratch", "saved anew", "saved anew and moved", "deleted", "not to be looked at", "moved with a case-only twin"])
+def test_a_backup_that_is_not_at_its_place_stops_everything(mac, how, monkeypatch):
+    folder, worktree, scratch, trial, backup = mac.item()
+    if how.startswith("saved anew"):
+        saved_anew(backup, "saved anew\n")
+    if "moved" in how:
+        backup.rename(scratch / "moved.db")
+    if how == "deleted":
+        backup.unlink()
+    if how == "moved with a case-only twin":
+        (backup.parent / backup.name.upper()).write_text("another file\n")
+    real = os.lstat
+    if how == "not to be looked at":
+        def closed(path, *arguments, **options):
+            if str(path) == str(backup):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, *arguments, **options)
+        monkeypatch.setattr(host_part.os, "lstat", closed)
+    assert f"item prices, the backup {backup}" in deletes_nothing() if how != "not to be looked at" else clean()["deleted"] == []
+    monkeypatch.setattr(host_part.os, "lstat", real)
+    # Each has a call that settles it.
+    if how == "moved into scratch":
+        status, said = call("forget", "prices", backup)
+        assert status == 2 and "its thing lies at " + str(scratch / "moved.db") in said
+        assert record("prices", scratch / "moved.db", "backup")["moved_from"] == str(backup)
+    elif how == "saved anew":
+        first = backups_on_record()[0][0]
+        assert "both" not in record("prices", backup, "backup").get("also_on_record", "")
+        assert call("forget", "prices", backup, "--recorded-at", first)["changed"]
+    elif how == "saved anew and moved":
+        assert record("prices", scratch / "moved.db", "backup")["changed"] and BLOCKED in deletes_nothing()
+        assert call("forget", "prices", backup)["changed"]
+    elif how == "deleted":
+        assert call("forget", "prices", backup)["changed"]
+    elif how == "moved with a case-only twin":
+        assert record("prices", scratch / "moved.db", "backup")["moved_from"] == str(backup)
+    result = clean()
+    assert str(worktree) in deleted(result) and str(trial) in deleted(result)
+    if "moved" in how:
+        assert (scratch / "moved.db").exists() and "a backup of item prices" in kept(result)[str(scratch)]
+
+
+@pytest.mark.parametrize("what", ["backup", "kept path", "scratch", "trial-data"])
+@pytest.mark.parametrize("how", ["moved into this item's scratch folder", "moved there from another disk", "deleted", "replaced"])
+def test_a_thing_of_another_item_that_is_not_at_its_place_stops_everything(mac, what, how):
+    folder, worktree, scratch, trial, backup = mac.item()
+    around = mac.live / "dates_trial"
+    around.mkdir()
+    theirs = around / "needed" if what == "kept path" else mac.live / "dates_thing"
+    theirs.mkdir()
+    (theirs / "rows").write_text("the other item's\n")
+    if what == "kept path":
+        record("dates", around, "trial-data")
+        call("keep", "dates", theirs, "--because", "F3")
+    else:
+        record("dates", theirs, what)
+    import shutil
+
+    lies = scratch / "theirs"
+    if how == "moved into this item's scratch folder":
+        theirs.rename(lies)
+    elif how == "moved there from another disk":  # which is a copy and a deletion: another object
+        shutil.copytree(theirs, lies)
+        shutil.rmtree(theirs)
+    elif how == "deleted":
+        shutil.rmtree(theirs)
+    else:
+        theirs.rename(mac.live / "dates_away")
+        theirs.mkdir()
+    assert f"item dates, the {what} {theirs}" in deletes_nothing()
+    # Settled where it lies now, or taken out on the other item's word.
+    if how == "moved into this item's scratch folder" and what == "kept path":
+        assert call("keep", "dates", lies, "--because", "F3")["moved_from"] == str(theirs)
+    elif how == "moved into this item's scratch folder" and what == "backup":
+        assert record("dates", lies, "backup")["moved_from"] == str(theirs)
+    elif how == "moved into this item's scratch folder":
+        assert record("dates", lies, what)[0] == 2  # not inside this item's folder: it goes back to where it was
+        lies.rename(theirs)
+    elif what == "kept path":
+        assert call("keep", "dates", theirs, "--no-longer")["changed"]
+    else:
+        assert call("forget", "dates", theirs)["changed"]
+    result = clean()
+    assert str(worktree) in deleted(result)
+    if how == "moved into this item's scratch folder" and what in ("kept path", "backup"):
+        assert (lies / "rows").exists() and f"in it is {lies}: " in kept(result)[str(scratch)] and "item dates" in kept(result)[str(scratch)]
+
+
+def test_with_two_backups_from_one_path_finding_one_does_not_hide_that_the_other_is_missing(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    backup.rename(scratch / "first.db")
+    backup.write_text("the second backup\n")
+    assert "Nothing is deleted on this machine until that record is settled" in record("prices", backup, "backup")["also_on_record"]
+    saved_anew(backup, "the second backup, saved anew\n")
+    backup.rename(scratch / "second.db")
+    deletes_nothing()
+    assert record("prices", scratch / "first.db", "backup")["moved_from"] == str(backup)
+    deletes_nothing()
+    assert (scratch / "second.db").read_text() == "the second backup, saved anew\n"
+
+
+def test_the_items_own_folder_that_was_moved_is_not_deleted_and_stops_nothing(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    moved = mac.live / "prices_trial_moved"
+    trial.rename(moved)
+    result = clean()
+    assert (moved / "copy.db").exists() and str(worktree) in deleted(result)  # without a record nothing there is the item's
+    assert record("prices", moved, "trial-data")["changed"] and str(moved) in deleted(clean())
+
+
+def test_a_kept_file_that_was_moved_with_its_folder_is_kept_again_where_it_lies(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    (trial / "needed.db").write_text("F7 needs this\n")
+    call("keep", "prices", trial / "needed.db", "--because", "F7")
+    moved = mac.live / "prices_trial_moved"
+    trial.rename(moved)
+    assert "the kept path " + str(trial / "needed.db") in deletes_nothing()
+    assert record("prices", moved, "trial-data")["changed"]
+    status, said = call("keep", "prices", trial / "needed.db", "--no-longer")
+    assert status == 2 and "its thing lies at " + str(moved / "needed.db") in said
+    assert call("keep", "prices", moved / "needed.db", "--because", "F7")["moved_from"] == str(trial / "needed.db")
+    result = clean()
+    assert (moved / "copy.db").exists() and "needed.db: kept by item prices: F7" in kept(result)[str(moved)] and str(worktree) in deleted(result)
+
+
+def test_a_kept_file_that_was_moved_into_another_items_folder_is_kept_there(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    needed = scratch / "needed.db"
+    needed.write_text("F7 needs this\n")
+    call("keep", "prices", needed, "--because", "F7")
+    theirs = mac.item("dates")[2]
+    needed.rename(theirs / "needed.db")
+    assert "item prices, the kept path" in deletes_nothing("dates")
+    assert call("keep", "prices", theirs / "needed.db", "--because", "F7")["moved_from"] == str(needed)
+    result = clean("dates")
+    assert (theirs / "needed.db").exists() and "kept by item prices: F7" in kept(result)[str(theirs)]
+    # Moved to where no cleanup deletes: keep says so, and names the way to settle the old mark.
+    (theirs / "needed.db").rename(mac.live / "needed.db")
+    status, said = call("keep", "prices", mac.live / "needed.db", "--because", "F7")
+    assert status == 2 and "nothing would delete it there" in said and "--no-longer" in said
+    assert call("keep", "prices", theirs / "needed.db", "--no-longer")["changed"]
+    assert str(theirs) in deleted(clean("dates"))
+
+
+def test_a_mark_is_named_as_list_prints_it_also_when_another_name_differs_only_in_case(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    old, new = scratch / "needed.db", scratch / "NEEDED.db"
+    old.write_text("the first\n")
+    call("keep", "prices", old, "--because", "F7")
+    old.unlink()
+    new.write_text("the second\n")
+    if not old.exists():
+        pytest.skip("this file system tells the two spellings apart")
+    said = call("keep", "prices", new, "--because", "F8")
+    assert str(old) + " --no-longer --kept-at " in said["also_kept"]
+    assert {entry["path"]: entry["state"] == "there" for entry in call("list", "prices")["items"][0]["kept"]} == {str(old): False, str(new): True}
+    assert call("keep", "prices", old, "--no-longer")["changed"]
+    assert [entry["path"] for entry in call("list", "prices")["items"][0]["kept"]] == [str(new)]
+    assert "kept by item prices: F8" in kept(clean())[str(scratch)]
+
+
+def test_forgetting_the_backup_that_is_gone_leaves_the_record_of_the_other_that_nobody_can_find(mac):
+    """The first was deleted; the second was saved anew and moved into scratch: neither is at the path or known anywhere."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    backup.unlink()
+    backup.write_text("the second backup\n")
+    assert record("prices", backup, "backup")["changed"]
+    saved_anew(backup, "the second backup, saved anew\n")
+    backup.rename(scratch / "second.db")
+    first, second = [made for made, _ in backups_on_record()]
+    assert call("forget", "prices", backup)[0] == 2
+    assert call("forget", "prices", backup, "--recorded-at", first)["changed"]
+    deletes_nothing()
+
+
+def test_forget_names_only_what_it_has_seen_as_the_place_of_a_backup(mac):
+    """The skill's round 7: a folder that could not be read is not given as the place where the backup is."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    closed = scratch / "closed"
+    closed.mkdir()
+    backup.rename(closed / "table.before.db")
+    closed.chmod(0)
+    try:
+        assert clean()["deleted"] == []
+        status, said = call("forget", "prices", backup)
+        assert status == 2 and "lies at" not in said and "could not be read: " + str(closed) in said and "do not record that place" in said
+    finally:
+        closed.chmod(0o755)
+    status, said = call("forget", "prices", backup)
+    assert status == 2 and "its thing lies at " + str(closed / "table.before.db") in said
+
+
+def test_a_restart_that_gives_the_disk_another_device_number_changes_nothing(mac):
+    """The Mac numbers its disks anew at some starts: an object is known by its inode and the time it was made."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    call("keep", "prices", scratch / "prompt.txt", "--because", "F2")
+    one = host_part.read_record("prices")
+    for entry in one["paths"] + one["kept"]:
+        entry["dev"] += 3  # as if all of it had been recorded before the restart
+    host_part.write_record(one)
+    listed = call("list", "prices")["items"][0]
+    assert {entry["state"] for entry in listed["paths"] + listed["kept"]} == {"there"}
+    backup.rename(mac.live / "moved-backup.db")
+    assert record("prices", mac.live / "moved-backup.db", "backup")["moved_from"] == str(backup)
+    result = clean()
+    assert str(worktree) in deleted(result) and "kept by item prices: F2" in kept(result)[str(scratch)]
+
+
+def test_an_object_whose_time_of_making_cannot_be_read_now_is_not_deleted(mac, monkeypatch):
+    """The record knows when the object was made; the question for it fails now.  That is not a yes for a deletion."""
+    assert host_part.same_object({"dev": 1, "ino": 7, "born": 5.0}, {"dev": 1, "ino": 7, "born": None}) is None
+    assert host_part.same_object({"dev": 1, "ino": 7, "born": None}, {"dev": 1, "ino": 7, "born": 5.0}) is None
+    assert host_part.same_object({"dev": 1, "ino": 7, "born": None}, {"dev": 1, "ino": 7, "born": None}) is True
+    folder, worktree, scratch, trial, backup = mac.item()
+    real = host_part.born
+    monkeypatch.setattr(host_part, "born", lambda path, seen: None if str(path) == str(trial) else real(path, seen))
+    result = clean()
+    assert (trial / "copy.db").exists() and "not known to be the recorded object" in kept(result)[str(trial)]
+    assert str(worktree) in deleted(result)
+    monkeypatch.setattr(host_part, "born", lambda path, seen: None if str(path) == str(backup) else real(path, seen))
+    trial.exists() and deletes_nothing_but_by_reason(clean(), backup)
+
+
+def deletes_nothing_but_by_reason(result, backup):
+    assert result["deleted"] == [] and str(backup) in " ".join(kept(result).values())
+
+
+def test_a_backup_whose_spelling_cannot_be_read_still_keeps_its_folder(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    inner = scratch / "table.db"
+    inner.write_text("a backup in the scratch folder\n")
+    record("prices", inner, "backup")
+    inner.chmod(0)
+    (scratch / "table.db").rename(scratch / "TABLE.db")
+    if not inner.exists():
+        pytest.skip("this file system tells the two spellings apart")
+    try:
+        result = clean()
+        assert (scratch / "prompt.txt").exists() and "a backup of item prices" in kept(result)[str(scratch)]
+    finally:
+        inner.chmod(0o644)
+
+
+# ---- the second look, with the quick questions last
+
+
+@pytest.mark.parametrize("what", ["the item's backup", "another item's folder", "the folder itself"])
+def test_what_is_moved_while_the_second_look_asks_git_is_still_missed(mac, monkeypatch, what):
+    folder, worktree, scratch, trial, backup = mac.item()
+    theirs = mac.live / "dates_scratch"
+    theirs.mkdir()
+    (theirs / "rows").write_text("theirs\n")
+    record("dates", theirs, "scratch")
+    look, slow_faults, judging, moved = host_part.look, host_part.slow_faults, [], []
+
+    def noting(item, *arguments, only=None, **options):
+        judging.append(only)
+        return look(item, *arguments, only=only, **options)
+
+    def slow(entry, *arguments):
+        found = slow_faults(entry, *arguments)
+        if judging[-1] == str(scratch) and not moved:
+            moved.append(what)
+            if what == "the item's backup":
+                backup.rename(scratch / "moved.db")
+            elif what == "another item's folder":
+                theirs.rename(scratch / "theirs")
+            else:
+                scratch.rename(folder / "away")
+                scratch.mkdir()
+                (scratch / "live.txt").write_text("somebody put something else here\n")
+        return found
+
+    monkeypatch.setattr(host_part, "look", noting)
+    monkeypatch.setattr(host_part, "slow_faults", slow)
+    result = clean()
+    assert moved and scratch.exists() and "it changed between the look and the deletion" in kept(result)[str(scratch)]
+    assert {"the item's backup": scratch / "moved.db", "another item's folder": scratch / "theirs" / "rows", "the folder itself": scratch / "live.txt"}[what].exists()
+
+
+def test_the_last_look_at_a_hosts_checkout_asks_the_same(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    checkout = clone_in(mac, folder, "package")
+    record("prices", checkout, "checkout", "--repo", str(mac.repo), "--branch", "roadmap/prices")
+    guard = {"item": "prices", "path": str(checkout), **{key: host_part.identity(str(checkout))[key] for key in ("dev", "ino", "born")}}
+    assert host_part.guard_faults(guard) == []
+    backup.rename(checkout / "moved.db")
+    assert BLOCKED in host_part.guard_faults(guard)[0]
+
+
+# ---- the item's own folder below ~/worktrees
+
+
+def test_the_items_empty_folder_stays_for_a_process_another_items_record_or_a_stop(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    sitter = mac.process("import time; print('ready', flush=True); time.sleep(60)", cwd=folder)
+    sitter.stdout.readline()
+    result = clean()
+    assert not worktree.exists() and not scratch.exists() and folder.exists()
+    assert f"PID {sitter.pid} " in result["item_folder"]["kept_because"]
+    sitter.kill()
+    sitter.wait()
+    time.sleep(0.3)
+    assert record("dates", folder, "scratch")["changed"]
+    again = clean()
+    assert folder.exists() and "item dates has recorded it as scratch" in again["item_folder"]["kept_because"]
+    # The other item's empty folder, moved to that very place: its record is not settled.
+    call("forget", "dates", folder)
+    folder.rmdir()
+    theirs = mac.live / "dates_scratch"
+    theirs.mkdir()
+    assert record("dates", theirs, "scratch")["changed"]
+    theirs.rename(folder)
+    assert any(BLOCKED in fault for fault in host_part.folder_faults("prices"))
 
 
 # ---- the command
@@ -1649,7 +1442,7 @@ def test_a_backup_or_a_kept_file_inside_a_checkout_keeps_it(hosted):
     (checkout / "result.db").write_text("ignored by git")
     assert call("keep", "prices", checkout / "result.db", "--because", "F5", "--remote-host", "oci-box")["changed"]
     result = clean("prices", "--remote-host", "oci-box", "--discard-ignored")
-    assert (checkout / "result.db").exists() and "it contains" in kept(result)[str(checkout)] and "kept: F5" in kept(result)[str(checkout)]
+    assert (checkout / "result.db").exists() and "in it is " in kept(result)[str(checkout)] and "kept by item prices: F5" in kept(result)[str(checkout)]
 
 
 def test_the_checkouts_removal_holds_the_items_lock_from_its_last_look_to_the_deletion(hosted, box, monkeypatch):
@@ -1703,16 +1496,29 @@ def test_a_file_written_into_the_checkout_while_its_removal_waits_for_the_lock_s
     assert (checkout / "late.txt").exists() and "changed during the check" in kept(result)[str(checkout)]
 
 
-def test_a_folder_with_tracked_files_inside_a_checkout_is_not_deleted_before_the_checkout_is_judged(hosted):
+@pytest.mark.parametrize("what, reason", [
+    ("notes", "refs/notes/commits"), ("a copy that the Mac has no more", "refs/remotes/mac/feature"),
+    ("a hidden change", "git was told not to report changes"), ("a rebase", "a git operation in it is not finished"),
+])
+def test_a_checkout_stays_for_work_that_its_branches_do_not_show(hosted, what, reason):
     repo, folder, checkout, scratch, trial, backup = hosted
-    inner = checkout / "fixtures"
-    inner.mkdir()
-    (inner / "rows.txt").write_text("x")
-    git(checkout, "add", "fixtures/rows.txt")
-    assert record("prices", inner, "trial-data", "--remote-host", "oci-box")["changed"]
+    if what == "notes":
+        git(checkout, "notes", "add", "-m", "a thought")
+    elif what == "a copy that the Mac has no more":
+        git(repo, "switch", "--quiet", "-c", "feature")
+        commit(repo, "feature.txt")
+        git(repo, "switch", "--quiet", "main")
+        assert remote_worktree.main(["send", "prices", "--repo", str(repo), "--from", "feature", "--remote-host", "oci-box"]) == 0
+        planned = clean("prices", "--remote-host", "oci-box", "--dry-run")
+        assert str(checkout) in deleted(planned)  # the Mac still has the branch: nothing is lost with the copy
+        git(repo, "branch", "-D", "feature")
+    elif what == "a hidden change":
+        git(checkout, "update-index", "--assume-unchanged", "one")
+        (checkout / "one").write_text("an edit that git status does not show\n")
+    else:
+        (checkout / ".git" / "rebase-merge").mkdir()
     result = clean("prices", "--remote-host", "oci-box")
-    assert (inner / "rows.txt").exists() and "file(s) in it that git tracks" in kept(result)[str(inner)]
-    assert checkout.exists()
+    assert (checkout / "two").exists() and reason in kept(result)[str(checkout)] and str(scratch) in deleted(result)
 
 
 def test_a_clone_with_work_inside_a_checkouts_cache_folder_keeps_it(hosted):

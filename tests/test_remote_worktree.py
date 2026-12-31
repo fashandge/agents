@@ -252,10 +252,10 @@ def test_remove_stops_if_something_changed_after_the_check(checkout, repo, capsy
     merged(repo, checkout, capsys)
     script = remote_worktree._host_script
 
-    def change_first(host, action, *arguments):
+    def change_first(host, action, *arguments, **options):
         if action == "delete":
             (checkout / "late").write_text("x")
-        return script(host, action, *arguments)
+        return script(host, action, *arguments, **options)
 
     monkeypatch.setattr(remote_worktree, "_host_script", change_first)
     status, message = run(capsys, "remove", repo)
