@@ -19,6 +19,7 @@ def box(monkeypatch, tmp_path):
         "#!/bin/sh\n"
         'while [ "$1" = -o ]; do shift 2; done\n'
         f'if [ "$1" != oci-box ] || [ -e \'{home}/down\' ]; then echo "ssh: no route to host" >&2; exit 255; fi\n'
+        "unset AGENTS_STATE_DIR\n"  # this machine's own: ssh does not hand it on
         f"shift; cd '{home}' && HOME='{home}' exec sh -c \"$*\"\n"
     )
     ssh.chmod(0o755)

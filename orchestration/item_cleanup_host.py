@@ -51,7 +51,8 @@ LSOF = ("/usr/sbin/lsof", "/usr/bin/lsof")
 # What lsof writes where it could not look: "/proc/4456/cwd (readlink: Permission denied)".
 UNSEEN = re.compile(r" \((?:readlink|opendir|stat|lstat|open|read): [^()]*\)$")
 # Services of a login that hide themselves from every other process, and work in no folder of the user's.
-HIDDEN_SERVICES = ("(sd-pam)", "sshd", "sshd-session", "ssh-agent", "gnome-keyring-d")
+# Seen on the box, always these three.  A socket in a folder keeps it all the same, whoever listens there.
+HIDDEN_SERVICES = ("(sd-pam)", "sshd", "gnome-keyring-d")
 HELPER = re.compile(r"(\d+)@(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)")
 MAC_MAIN = "refs/remotes/mac/"  # where a checkout on a host has the main branch of the machine that made it
 # Without git's own variables: a caller's GIT_DIR would make every answer that of another repository.
@@ -917,8 +918,15 @@ def is_repository(path):
 
 
 def borrows(repo):
-    """Say whether a repository reads objects of another one (git clone --shared or --reference), directly or over others."""
-    return type_of(os.path.join(repo, ".git", "objects", "info", "alternates")) is not None
+    """Say whether a repository reads objects that lie somewhere else: named in its alternates (git clone --shared), or
+    behind a link in its store."""
+    objects = os.path.join(repo, ".git", "objects")
+    if type_of(objects) != "folder" or type_of(os.path.join(objects, "info", "alternates")):
+        return True
+    for folder in [objects] + [os.path.join(objects, name) for name in ("info", "pack")]:
+        if type_of(folder) == "folder" and any(type_of(os.path.join(folder, name)) == "link" for name in os.listdir(folder)):
+            return True
+    return False
 
 
 def merged(commit, refs):
@@ -1054,6 +1062,25 @@ def repository_store(path, names):
     return "bare" if done.stdout.strip() == "true" else "of a work tree elsewhere"
 
 
+def not_to_be_deleted(folder, names):
+    """What in a folder a deletion would fail at, or must not take: reasons.  It would stop halfway, with the rest gone."""
+    reasons = []
+    if not os.access(folder, os.W_OK | os.X_OK):
+        reasons.append(folder + " may not be changed, so the deletion would stop there")
+    for path in [os.path.join(folder, name) for name in names]:
+        try:
+            seen = os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            raise Unknown("what " + path + " is cannot be looked at: " + str(exc))
+        if getattr(seen, "st_flags", 0) & (stat.UF_IMMUTABLE | stat.UF_APPEND | stat.SF_IMMUTABLE | stat.SF_APPEND):
+            reasons.append(path + " is locked against changes, so the deletion would stop there")
+        if stat.S_ISSOCK(seen.st_mode):
+            reasons.append(path + " is a socket: a program may be listening there. If none is, delete it")
+    return reasons
+
+
 def repositories_in(top, refs, itself=True):
     """The repositories at and below a path that hold something of their own: reasons why it must stay.
 
@@ -1061,8 +1088,9 @@ def repositories_in(top, refs, itself=True):
     caches, in submodules and in the stores of git.  ``itself=False`` leaves out the repository at the path, which is
     a recorded worktree or checkout and has questions of its own.
     """
-    reasons = []
+    reasons = not_to_be_deleted(os.path.dirname(top), [os.path.basename(top)])
     for folder, names in everything_in(top):
+        reasons += not_to_be_deleted(folder, names)
         if folder == top and not itself:
             continue
         try:
@@ -1331,11 +1359,11 @@ def _clean(item, idle_sessions, helpers, discard_ignored, main_branch, dry_run, 
                     kept.append({"path": path, "kind": "worktree", "bytes": one["bytes"], "reason": "git did not remove it: " + (done.stderr or done.stdout).strip()})
                     continue
                 gone = {"path": path, "kind": "worktree", "bytes": one["bytes"]}
-                branch = run(["git", "-C", one["repo"], "branch", "-d", one["branch"]])
-                gone["branch_deleted" if branch.returncode == 0 else "branch_kept_because"] = True if branch.returncode == 0 else (branch.stderr or branch.stdout).strip()
+                why = delete_merged_branch(one["repo"], one["branch"], main_branch)
+                gone["branch_kept_because" if why else "branch_deleted"] = why or True
                 deleted.append(gone)
         except OSError as exc:
-            kept.append({"path": path, "kind": one["kind"], "bytes": size(path), "reason": "the deletion stopped: " + str(exc)})
+            kept.append({"path": path, "kind": one["kind"], "bytes": size(path), "reason": "the deletion stopped halfway, and what is left is not whole: " + str(exc)})
     result = {
         "item": item, "dry_run": dry_run, "deleted": deleted, "kept": kept, "checkouts": checkouts,
         "freed_bytes": sum(d["bytes"] for d in deleted), "helpers_you_could_name": plan["helpers_you_could_name"], "notes": plan["notes"],
@@ -1345,6 +1373,27 @@ def _clean(item, idle_sessions, helpers, discard_ignored, main_branch, dry_run, 
     else:
         result["item_folder"] = folder_left(item, would_go=[d["path"] for d in deleted] + [c["path"] for c in checkouts])
     return result
+
+
+def delete_merged_branch(repo, branch, main_branch):
+    """Delete a branch that the main branch has; return why it stays, or nothing.
+
+    ``git branch -d`` alone is not enough: it also takes a branch that only its upstream or the present HEAD has.  It
+    is deleted as the commit that was asked about, so one that moves in between stays.
+    """
+    name = "refs/heads/" + branch
+    commit = git(repo, "rev-parse", "--verify", "--quiet", name, nothing=(1,)).strip()
+    if not commit:
+        return "it is not there"
+    if run(["git", "-C", repo, "merge-base", "--is-ancestor", commit, "refs/heads/" + main_branch]).returncode != 0:
+        return "it is not merged into " + main_branch
+    if "branch " + name in git(repo, "worktree", "list", "--porcelain").splitlines():
+        return "it is checked out in a worktree of " + repo
+    done = run(["git", "-C", repo, "update-ref", "-d", name, commit])
+    if done.returncode:
+        return (done.stderr or done.stdout).strip()
+    run(["git", "-C", repo, "config", "--remove-section", "branch." + branch])  # its upstream, as git branch -d does
+    return ""
 
 
 def hand_over(item, one, main_branch):
@@ -1364,11 +1413,11 @@ def hand_over(item, one, main_branch):
         return {}
     if run(["git", "-C", repo, "merge-base", "--is-ancestor", "refs/heads/" + branch, "refs/heads/" + main_branch]).returncode != 0:
         return {}
-    done = run(["git", "-C", repo, "branch", "-d", branch])
-    if done.returncode != 0:
-        return {"branch_kept_because": (done.stderr or done.stdout).strip()}
+    why = delete_merged_branch(repo, branch, main_branch)
+    if why:
+        return {"branch_kept_because": why}
     mine = read_record(item)
-    mine["paths"] = [entry for entry in mine["paths"] if entry["path"] != path]
+    mine["paths"] = [entry for entry in mine["paths"] if not (entry["kind"] == "worktree" and entry.get("branch") == branch and same_place(entry["path"], path))]
     write_record(mine)
     return {"branch_deleted": branch, "record_dropped": "the folder is on " + (on or "no branch") + " now and is other work's"}
 

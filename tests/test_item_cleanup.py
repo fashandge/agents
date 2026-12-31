@@ -91,6 +91,14 @@ class Machine:
             started.wait()
 
 
+@pytest.fixture(autouse=True)
+def no_real_records(tmp_path, monkeypatch):
+    """No test of this file reads or writes the records of the machine that it runs on."""
+    monkeypatch.setenv("AGENTS_STATE_DIR", str(tmp_path / "this-machines-state"))
+    yield
+    assert not host_part.state_dir().startswith(os.path.join(os.path.expanduser("~" + os.environ.get("USER", "")), ".local")), "a test used the real records"
+
+
 @pytest.fixture
 def mac(tmp_path, monkeypatch):
     home = tmp_path / "home"
@@ -1431,7 +1439,7 @@ def test_a_git_folder_that_is_none_is_not_answered_for_by_the_repository_around_
     assert "answers for" in kept(clean())[str(trial)]
 
 
-@pytest.mark.parametrize("how", ["it lies there", "it is reached through a link", "its objects are borrowed from there", "they are borrowed over another one"])
+@pytest.mark.parametrize("how", ["it lies there", "it is reached through a link", "its objects are borrowed from there", "they are borrowed over another one", "its store is a link to that one"])
 def test_a_clone_in_the_scratch_folder_does_not_answer_for_its_own_commits(mac, how):
     """A worktree of it was recorded and is gone: its main is no other place where the commits are."""
     folder, worktree, scratch, trial, backup = mac.item()
@@ -1443,6 +1451,12 @@ def test_a_clone_in_the_scratch_folder_does_not_answer_for_its_own_commits(mac, 
         outside.parent.mkdir()
         if how == "it is reached through a link":
             clone.rename(outside)
+        elif how == "its store is a link to that one":
+            import shutil
+
+            git(mac.home, "clone", "--quiet", str(clone), str(outside))
+            shutil.rmtree(outside / ".git" / "objects")
+            (outside / ".git" / "objects").symlink_to(clone / ".git" / "objects")
         else:
             source = clone
             if how == "they are borrowed over another one":
@@ -1543,6 +1557,65 @@ def test_a_process_that_cannot_be_looked_into_keeps_everything_but_a_logins_own_
         assert result["deleted"] == [] and "lsof could not look into PID 999999 node" in kept(result)[str(scratch)]
     else:
         assert str(scratch) in deleted(result)
+
+
+@pytest.mark.parametrize("what", ["a folder that may not be changed", "a locked file", "a socket"])
+def test_what_a_deletion_would_stop_at_keeps_the_folder_whole(mac, what):
+    import socket
+
+    folder, worktree, scratch, trial, backup = mac.item()
+    (scratch / "z").mkdir()
+    inner = scratch / "z" / "last.txt"
+    listening = None
+    if what == "a socket":
+        listening = socket.socket(socket.AF_UNIX)
+        here = os.getcwd()
+        os.chdir(inner.parent)  # the name of a socket has to be short
+        listening.bind("s")
+        os.chdir(here)
+    else:
+        inner.write_text("x")
+    if what == "a folder that may not be changed":
+        inner.parent.chmod(0o555)
+    elif what == "a locked file":
+        if not hasattr(os, "chflags"):
+            pytest.skip("this system has no such flags")
+        os.chflags(inner, 2)  # uchg
+    before = tree_of(scratch) if what != "a socket" else None
+    try:
+        result = clean()
+        assert {"a socket": "is a socket"}.get(what, "so the deletion would stop there") in kept(result)[str(scratch)]
+        assert (scratch / "prompt.txt").exists() and (before is None or tree_of(scratch) == before) and str(trial) in deleted(result)
+    finally:
+        inner.parent.chmod(0o755)
+        if what == "a locked file":
+            os.chflags(inner, 0)
+        if listening:
+            listening.close()
+
+
+def test_a_branch_that_moved_or_that_only_the_present_head_has_is_not_deleted(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    git(mac.repo, "switch", "--quiet", "-c", "side")
+    commit(mac.repo, "side.txt")
+    git(mac.repo, "branch", "only-in-side")
+    assert "not merged into main" in host_part.delete_merged_branch(str(mac.repo), "only-in-side", "main")
+    git(mac.repo, "switch", "--quiet", "main")
+    assert "checked out in a worktree" in host_part.delete_merged_branch(str(mac.repo), "roadmap/prices", "main")
+    assert "only-in-side" in git(mac.repo, "branch") and str(worktree) in deleted(clean())
+    assert "roadmap/prices" not in git(mac.repo, "branch")
+
+
+def test_a_shared_worktree_is_handed_over_also_after_a_rename_of_its_case(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    if not (folder / "SHOP").exists():
+        pytest.skip("this file system tells the two spellings apart")
+    git(worktree, "switch", "--quiet", "-c", "roadmap/other")
+    worktree.rename(folder / "Shop")
+    git(mac.repo, "worktree", "repair", str(folder / "Shop"))
+    result = clean()
+    assert "record_dropped" in [entry for entry in result["kept"] if entry["kind"] == "worktree"][0]
+    assert "worktree" not in [entry["kind"] for entry in call("list", "prices")["items"][0]["paths"]]
 
 
 def test_a_path_that_lsof_cannot_be_asked_for_stays(mac):
@@ -1671,7 +1744,6 @@ def test_the_text_says_what_was_deleted_and_what_stays_with_sizes(mac, capsys):
 @pytest.fixture
 def hosted(box, tmp_path, monkeypatch):
     """This machine's repository, and an item whose checkout, scratch folder, trial copy and backup are on the host."""
-    monkeypatch.delenv("AGENTS_STATE_DIR", raising=False)
     monkeypatch.setitem(host_part.ENVIRONMENT, "GIT_CONFIG_GLOBAL", os.devnull)
     repo = tmp_path / "mac" / "package"
     repo.mkdir(parents=True)
@@ -1931,6 +2003,25 @@ def test_a_backup_missing_on_this_machine_keeps_the_branch_here_and_the_checkout
     assert "nothing was deleted" in kept(result)[str(checkout)] and str(ours) in kept(result)[str(checkout)]
     assert call("forget", "dates", ours)["changed"]
     assert str(checkout) in deleted(clean("prices", "--remote-host", "oci-box")) and "roadmap/prices" not in git(repo, "branch")
+
+
+def test_a_branch_that_moved_while_the_host_deleted_stays(hosted, monkeypatch):
+    repo, folder, checkout, scratch, trial, backup = hosted
+    script = remote_worktree._host_script
+
+    def move_after(host, action, *arguments, **options):
+        result = script(host, action, *arguments, **options)
+        if action == "delete":
+            git(repo, "switch", "--quiet", "roadmap/prices")
+            commit(repo, "later.txt")
+            git(repo, "switch", "--quiet", "-c", "elsewhere")  # HEAD has the commit, main does not
+        return result
+
+    monkeypatch.setattr(remote_worktree, "_host_script", move_after)
+    result = clean("prices", "--remote-host", "oci-box")
+    assert str(checkout) in deleted(result), kept(result)
+    assert "roadmap/prices" in git(repo, "branch")
+    assert "not merged into main" in [entry for entry in result["deleted"] if entry["kind"] == "checkout"][0]["branch_kept_because"]
 
 
 def test_a_repository_around_the_recorded_one_does_not_answer_for_it(hosted):
