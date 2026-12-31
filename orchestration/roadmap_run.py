@@ -8,7 +8,7 @@ holder's pane when it finds the holder's session in a process other than the rec
 **The holder is one process**, not a session ID: the session's ID, its pane, and the agent's process as PID and
 start time.  Two processes that resumed the same conversation are two candidates, and only one can hold the run.
 Whether the recorded process still exists is asked by PID and start time; when that cannot be told, it is never
-taken for dead.
+taken for dead.  Any agent in herdr can hold a run; ``wake`` types into a Claude Code session only.
 
 A record is one JSON file for each run under ``<state>/roadmap_run``, where ``<state>`` is ``~/.local/state/agents``
 or what ``AGENTS_STATE_DIR`` names.  Every change is made under a lock file and written by rename.
@@ -490,6 +490,16 @@ def wake_one(path: Path, world: World, *, dry_run: bool, notify: bool) -> dict[s
     agent = found[0]
     pane = agent["pane_id"]
     process = world.process_of(pane)
+    if holder.get("agent") not in RESUME_COMMANDS:
+        # Codex and others: neither their input line nor their transcript can be read here, so that a line was typed
+        # once, and into an empty line, could not be shown.  The user starts the turn.
+        if agent.get("agent_status") not in ("idle", "done", "blocked"):
+            return done("nothing: the session works")
+        return tell(
+            f"not typed into:{process['pid']}:{process['started_at']}",
+            f"Roadmap run {name}: its orchestrator was resumed after a restart. It runs on {holder.get('agent')}, into which "
+            f"nothing is typed: type any line into tab {tab}, such as \"herdr was restarted, recover the run\".",
+        )
     wake = record.get("wake") or {}
     if not same_process(wake.get("process") or {}, process):
         wake = {}

@@ -12,7 +12,8 @@ have a record, which its orchestrator makes with `scripts/roadmap_run.sh claim <
 does nothing and starts no Python.
 
 What it does and does not do is in `scripts/roadmap_run.sh wake --help`. In short: it types only into the session
-that claimed a run, only when that session's process is a new one, idle, with an empty input line; it resumes that
+that claimed a run, only if that is a Claude Code session (for one of another agent, such as Codex, it tells the user
+instead), only when that session's process is a new one, idle, with an empty input line; it resumes that
 session in a new tab once if herdr was restarted and did not bring it back; and what it cannot settle it leaves
 alone, with one Discord message through `agents.openclaw`.
 

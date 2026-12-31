@@ -297,6 +297,21 @@ def test_a_session_at_work_blocked_or_with_a_draft_gets_nothing_typed(run):
     assert woken(world)["action"] == "woken" and len(world.typed) == 1
 
 
+def test_a_codex_orchestrator_holds_a_run_and_is_never_typed_into(run):
+    """Its input line and its transcript cannot be read here: the user is told once, and starts the turn."""
+    world, roadmap = run
+    world.panes["w1:p1"]["agent"] = "codex"
+    assert roadmap_run.claim(roadmap, world=world)["done"] == "claimed"
+    restart(world, pid=200, agent="codex", status="working")
+    assert woken(world)["action"] == "nothing: the session works"
+    world.panes["w1:p1"]["agent_status"] = "idle"  # with an input line that looks empty
+    said = woken(world)
+    assert said["action"] == "told the user" and "runs on codex" in said["message"] and "type any line into tab" in said["message"]
+    assert woken(world)["action"] == "nothing: the user was told" and world.typed == [] and len(world.told) == 1
+    assert roadmap_run.claim(roadmap, world=world)["done"] == "taken up again after a resume"  # as step 1 says
+    assert woken(world)["action"] == "nothing: the holder is alive"
+
+
 def test_a_screen_without_a_recognised_input_line_is_not_typed_into(run):
     world, roadmap = run
     roadmap_run.claim(roadmap, world=world)
