@@ -420,7 +420,7 @@ def test_a_session_in_two_panes_gets_nothing_typed(run):
     restart(world, pid=200)
     world.pane("w1:p2", session=SESSION, pid=201)
     two = woken(world)
-    assert two["action"] == "told the user" and "two panes (w1:p1, w1:p2)" in two["message"]
+    assert two["action"] == "told the user" and "tab 0.run (pane w1:p1) and 0.run (pane w1:p2)" in two["message"]
     assert world.typed == []
 
 
