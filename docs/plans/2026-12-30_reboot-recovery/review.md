@@ -417,3 +417,11 @@ Commit `a76de02`. **VERDICT: REVISE**, one major, true: the refusal says "its th
 ## R2, first part: a dry run over this run's real leftovers (2026-12-30 17:47)
 
 Eight paths, seven of the roadmap's "Made outside the worktrees" and item 8's scratch folder, recorded in a state folder of the rehearsal's own (`scratch/leftovers_dry.sh`), then `clean --dry-run`; no real call, nothing changed. Kept: all six backups on the Mac, 5.1 GB (three of `security_metadata`, two of the breadth tables, `classifier_dataset_2026-12-28` with 4.8 GB). It would delete `night_conflicts_trial` (249 MB) and item 8's scratch folder (1.5 MB), because only my trial's records name them: item 8 is open and has no record of its own, which shows that the records have to be made when an item starts. No longer there: `backup_check_neon` and `one_price_table_trial`.
+
+## Plan, the change D2, round 1 — gpt-6.3-astra (high), 2026-12-30 17:53
+
+Commit `78031a7`. **VERDICT: REVISE**, two blockers and one major, all taken.
+
+1. [blocker] Another item's recorded folder that is moved in from another disk is a new object, and no reason would hold it. **TAKEN, and it makes the rule simpler:** everything on record of other items has to stand at its place, not only backups and marks. Then the cleanup needs no search for moved objects at all.
+2. [blocker] Work in a repository outside branches, tags and stash: a paused rebase with its own stash, notes. **TAKEN:** every ref but `refs/remotes/`, and no unfinished operation.
+3. [major] By its wording, the rule for repositories inside a folder would hold every recorded worktree. **TAKEN:** a recorded worktree or checkout keeps its own checks.
