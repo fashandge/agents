@@ -917,7 +917,10 @@ def is_repository(path):
     """Say whether a repository of its own stands at a path itself, not behind a link, and git answers for it."""
     if not path or type_of(path) != "folder" or real(path) != path or type_of(os.path.join(path, ".git")) != "folder":
         return False
-    return same_place(git(path, "rev-parse", "--absolute-git-dir").strip(), os.path.join(path, ".git"))
+    if not same_place(git(path, "rev-parse", "--absolute-git-dir").strip(), os.path.join(path, ".git")):
+        return False
+    # Its branches and objects are its own: a file "commondir" in its store would lead git to another one's.
+    return same_place(os.path.join(path, git(path, "rev-parse", "--git-common-dir").strip()), os.path.join(path, ".git"))
 
 
 def borrows(repo):
@@ -1064,8 +1067,11 @@ def repository_store(path, names):
 
 def held_fast(path, seen):
     """Why the system would not let this user delete one thing, beyond the permissions of its folder; or nothing."""
-    if seen.st_uid != os.getuid():
-        return "belongs to another user"
+    return "belongs to another user" if seen.st_uid != os.getuid() else locked_against_changes(path, seen)
+
+
+def locked_against_changes(path, seen):
+    """Why nothing can be changed at a thing, or deleted out of it if it is a folder, whoever owns it; or nothing."""
     if hasattr(seen, "st_flags"):  # the Mac: flags in every stat, and access lists, which can forbid a deletion
         if seen.st_flags & (stat.UF_IMMUTABLE | stat.UF_APPEND | stat.SF_IMMUTABLE | stat.SF_APPEND):
             return "is locked against changes"
@@ -1088,13 +1094,18 @@ def held_fast(path, seen):
 
 def has_access_list(path):
     """Say whether a thing on the Mac has an access list (ls -le)."""
-    system = ctypes.CDLL(None)
+    system = ctypes.CDLL(None, use_errno=True)
     system.acl_get_link_np.restype, system.acl_get_link_np.argtypes = ctypes.c_void_p, [ctypes.c_char_p, ctypes.c_int]
     system.acl_free.argtypes = [ctypes.c_void_p]
+    ctypes.set_errno(0)
     found = system.acl_get_link_np(os.fsencode(path), 0x100)  # ACL_TYPE_EXTENDED
     if found:
         system.acl_free(found)
-    return bool(found)
+        return True
+    failed = ctypes.get_errno()
+    if failed in (errno.ENOENT, errno.EOPNOTSUPP, errno.ENOTSUP) and type_of(path):  # it is there, and has none
+        return False
+    raise Unknown("whether " + path + " has an access list cannot be looked at: " + os.strerror(failed))
 
 
 def not_to_be_deleted(folder, names):
@@ -1124,7 +1135,11 @@ def repositories_in(top, refs, itself=True):
     caches, in submodules and in the stores of git.  ``itself=False`` leaves out the repository at the path, which is
     a recorded worktree or checkout and has questions of its own.
     """
-    reasons = not_to_be_deleted(os.path.dirname(top), [os.path.basename(top)])
+    above = os.path.dirname(top)
+    reasons = not_to_be_deleted(above, [os.path.basename(top)])
+    why = locked_against_changes(above, os.lstat(above))
+    if why:
+        reasons.append(above + " " + why + ", so the deletion would stop there")
     for folder, names in everything_in(top):
         reasons += not_to_be_deleted(folder, names)
         if folder == top and not itself:
@@ -1423,6 +1438,8 @@ def delete_merged_branch(repo, branch, main_branch):
         return "it is the main branch"
     if git(repo, "symbolic-ref", "--quiet", name, nothing=(1,)).strip():
         return "it only points to another branch"
+    if git(repo, "symbolic-ref", "--quiet", "refs/heads/" + main_branch, nothing=(1,)).strip():
+        return main_branch + " only points to another branch, which could be this one"
     if run(["git", "-C", repo, "merge-base", "--is-ancestor", name, "refs/heads/" + main_branch]).returncode != 0:
         return "it is not merged into " + main_branch
     done = run(["git", "-C", repo, "branch", "-d", branch])

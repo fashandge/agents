@@ -1439,7 +1439,7 @@ def test_a_git_folder_that_is_none_is_not_answered_for_by_the_repository_around_
     assert "answers for" in kept(clean())[str(trial)]
 
 
-@pytest.mark.parametrize("how", ["it lies there", "it is reached through a link", "its objects are borrowed from there", "they are borrowed over another one", "its store is a link to that one", "one object is a link into it"])
+@pytest.mark.parametrize("how", ["it lies there", "it is reached through a link", "its objects are borrowed from there", "they are borrowed over another one", "its store is a link to that one", "one object is a link into it", "its store names that one as its own"])
 def test_a_clone_in_the_scratch_folder_does_not_answer_for_its_own_commits(mac, how):
     """A worktree of it was recorded and is gone: its main is no other place where the commits are."""
     folder, worktree, scratch, trial, backup = mac.item()
@@ -1457,6 +1457,8 @@ def test_a_clone_in_the_scratch_folder_does_not_answer_for_its_own_commits(mac, 
             git(mac.home, "clone", "--quiet", str(clone), str(outside))
             shutil.rmtree(outside / ".git" / "objects")
             (outside / ".git" / "objects").symlink_to(clone / ".git" / "objects")
+        elif how == "its store names that one as its own":
+            git(mac.home, "clone", "--quiet", str(clone), str(outside))
         elif how == "one object is a link into it":
             git(mac.home, "clone", "--quiet", "--no-hardlinks", str(clone), str(outside))
             one = git(outside, "rev-parse", "HEAD")
@@ -1472,6 +1474,8 @@ def test_a_clone_in_the_scratch_folder_does_not_answer_for_its_own_commits(mac, 
         git(outside, "worktree", "add", "--quiet", "-b", "side", str(other), "main")
         assert record("prices", other, "worktree", "--repo", str(outside), "--branch", "side")["changed"]
         git(outside, "worktree", "remove", str(other))
+        if how == "its store names that one as its own":  # record refuses such a one, so it comes later
+            (outside / ".git" / "commondir").write_text(str(clone / ".git") + "\n")
         if how == "it is reached through a link":
             outside.rename(clone)
             outside.parent.rmdir()
@@ -1625,6 +1629,28 @@ def test_a_branch_that_moved_or_that_only_the_present_head_has_is_not_deleted(ma
     assert "roadmap/prices" not in git(mac.repo, "branch")
 
 
+def test_a_folder_whose_parent_is_locked_is_not_emptied(mac):
+    if not hasattr(os, "chflags"):
+        pytest.skip("this system has no such flags")
+    folder, worktree, scratch, trial, backup = mac.item()
+    os.chflags(folder, 4)  # uappnd: things can be added there, and none taken out
+    try:
+        assert os.access(folder, os.W_OK | os.X_OK)
+        result = clean()
+        assert (scratch / "prompt.txt").exists() and f"{folder} is locked against changes" in kept(result)[str(scratch)] and str(trial) in deleted(result)
+    finally:
+        os.chflags(folder, 0)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="only the Mac has these")
+def test_an_access_list_that_cannot_be_looked_at_is_not_taken_for_none(tmp_path, monkeypatch):
+    (tmp_path / "f").write_text("x")
+    assert host_part.has_access_list(str(tmp_path / "f")) is False
+    monkeypatch.setattr(host_part.ctypes, "get_errno", lambda: 13)
+    with pytest.raises(host_part.Unknown, match="Permission denied"):
+        host_part.has_access_list(str(tmp_path / "f"))
+
+
 class LinuxStat:
     """What a stat gives on Linux: no flags."""
     st_uid, st_mode = os.getuid(), 0o100644
@@ -1653,6 +1679,9 @@ def test_the_main_branch_and_a_branch_that_points_to_it_are_never_deleted(mac):
     git(mac.repo, "switch", "--quiet", "-c", "elsewhere")  # nobody has main checked out
     for name in ("main", "Main"):
         assert "it is the main branch" == host_part.delete_merged_branch(str(mac.repo), name, "main")
+    git(mac.repo, "branch", "target", "main")
+    git(mac.repo, "symbolic-ref", "refs/heads/pointer", "refs/heads/target")
+    assert "could be this one" in host_part.delete_merged_branch(str(mac.repo), "target", "pointer") and "target" in git(mac.repo, "branch")
     git(mac.repo, "symbolic-ref", "refs/heads/alias", "refs/heads/main")
     assert "it only points to another branch" == host_part.delete_merged_branch(str(mac.repo), "alias", "main")
     of_main = folder / "of-main"
