@@ -1861,6 +1861,14 @@ def test_a_repository_with_links_among_its_hooks_still_answers(mac):
     assert str(scratch) in deleted(clean())
 
 
+def test_a_recorded_folder_that_is_a_mounted_disk_is_not_emptied(mac, monkeypatch):
+    folder, worktree, scratch, trial, backup = mac.item()
+    real = host_part.device
+    monkeypatch.setattr(host_part, "device", lambda path: 99 if host_part.under(str(path), str(scratch)) else real(path))
+    result = clean()
+    assert (scratch / "prompt.txt").exists() and "a disk is mounted there" in kept(result)[str(scratch)] and str(trial) in deleted(result)
+
+
 def test_the_order_of_the_records_decides_nothing(mac):
     folder, worktree, scratch, trial, backup = mac.item()
     clone_in(mac, scratch)

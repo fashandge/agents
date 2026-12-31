@@ -138,7 +138,9 @@ def everything_in(top):
         raise Unknown(top + " could not be read, so what is in it is not known")
     if type_of(top) != "folder":
         return
-    # On the Mac the number of the disk, asked below of every entry, is enough.
+    # On the Mac the number of the disk is enough, asked of the folder itself here and of every entry below.
+    if device(top) != device(os.path.dirname(top)):
+        raise Unknown(top + " is on another file system than the folder that it is in: a disk is mounted there")
     mounted = [place for place, _ in mounts() if under(place, top)] if SECOND_PLACES else []
     if mounted:
         raise Unknown(mounted[0] + " in it is on another file system or a second place of another folder: something is mounted there")
