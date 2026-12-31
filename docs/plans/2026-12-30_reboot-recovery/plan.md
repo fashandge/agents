@@ -331,6 +331,36 @@ outside its worktree, and now adds the kind. So the workers get no new command, 
 Not covered, and said so in the skill: the session's own scratch folder under `/tmp` (the system empties it), and the
 small files that `spawn_worker` and `wait_worker` keep (5 MB in five months).
 
+### D2. The deletion made narrower (2026-12-30, after round 10 of the code's review)
+
+This replaces what section D says about emptying a folder around what stays, about records inside other records' folders, and about finding a backup that was moved. Decided by the user (Q57: narrower, as many rounds as it takes) and the orchestrator (`NEEDS (3)`: a folder goes whole or stays whole). The reason: rounds 8 to 10 found most of their cases in the code for exactly those three things.
+
+**The rule.** A recorded path is deleted whole, or it stays whole and is listed with its size and every reason. Nothing is deleted out of a folder. What a folder holds that nobody recorded or marked goes with it: that is what recording a folder as scratch or trial data means.
+
+**A recorded scratch folder, trial copy, worktree or checkout stays when one of these holds.** They are asked for each path by itself; no path's answer depends on another's.
+
+1. **The machine is not settled:** a backup or a kept path on record, of any item, does not stand at its recorded place as the recorded object. Then every path stays, and no branch is deleted.
+2. **It is not, for certain, the recorded object** (inode number and time of making; what cannot be compared counts as no).
+3. **Something in it, it itself, or a folder around it is an object that another record or a mark names**, of any item: a backup, a kept path, another recorded path. This is asked by the object, never by a path's spelling, in one walk. A shared worktree (two items, each with its branch) is the same case; the closed item's merged branch goes and its record is dropped, as before.
+4. **Something in it cannot be read, or lies on another file system.**
+5. **A repository in it has work of its own** (as in section D), has or had submodules, or was told not to report changes to a file (`assume-unchanged`, `skip-worktree`). The same is asked of a recorded worktree and checkout itself.
+6. **It lies inside a work tree that does not ignore all of it** (as in section D).
+7. **A process uses it** (as in section D: the named idle agent, its shell and its named helpers are passed over).
+
+**When it is asked.** Once for the plan, which is what a dry run prints, and once more for each path right before that path is deleted. In that second time the slow questions come first (processes, git) and 1, 2, 3 and 4 last, so that nothing slow stands between them and the deletion. For a checkout on a host the second time is there, under the lock there, in the run that deletes.
+
+**`record` keeps the records apart:** it refuses a path that lies inside or around another recorded path, of any item. A trial copy inside the item's own worktree gets no record: it goes with the worktree (`--discard-ignored`). A backup inside a recorded folder is recorded all the same, with the answer `misplaced`: until it is moved out, the folder stays. If a recorded folder is later moved into another, reason 3 holds the outer one.
+
+**`forget` and `keep --no-longer`** take out one record. It is named by its path exactly as `list` prints it, and where that path has several, by its time as well. The record of a backup or a kept thing whose object was found in a recorded folder is refused, with the place; where a folder could not be read, the refusal says that instead, and that the thing may be in there: a place that was not seen is never given as the place where the thing is.
+
+**Whose task the moving out is** (the skill): the item's worker, before it reports that it is finished. What must outlive the item goes out of the scratch folder and the trial copies to where it belongs, a backup beside its data; then it is recorded there, or its mark is taken back.
+
+**The limit** (in the documentation, the skill and the command's help): the cleanup guards against what was moved before it looks. It does not guard against somebody who changes something inside the folder in the second in which it is deleted.
+
+**What goes out of the code:** `empty_around`, the action `empty`, the plan's step that repeats until nothing changes, `refuse_to_expose`, `last_moment_faults` (its questions are the last of the second look), and the rules for records inside records. When a record follows its moved object, what stands at the old path now is no longer a question of its own: it cannot lie in another record's folder, except where a backup or a kept thing was inside one; there the other thing is what the folder holds, and nobody marked it.
+
+**Tests:** each of the seven reasons once on its own, each switched off once to see a test fail; the cases of rounds 8 to 10 again, now with "the folder stays whole"; `record`'s refusals (inside, around, another item, a trial copy in the worktree); a mark on a name that differs only in case; and R2 on real folders, where the closed item's folders first stay whole for what is in them, then go after it was moved out, while the open item beside it is unchanged byte for byte.
+
 ## Steps
 
 1. `roadmap_run.py` with tests: claim, each refusal, two processes of one session, a holder whose state is unknown,
