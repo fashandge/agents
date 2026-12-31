@@ -4,7 +4,7 @@
 
 NEEDS: nothing
 
-**State (2026-12-30 18:27):** built on `reboot-recovery` in both worktrees; 1,041 tests pass. **The skill is approved by Astra (round 9, 18:16, `fd55a3c`)**, the plan's change D2 too (17:57). The code is with Astra as round 13, with the request to read the cleanup's module as a whole. Rehearsals passed: R1, R1b (the Mac restarts), R3 and R4 simulated (a worker on the box; the box's herdr and the Mac's side restart). Ready but not run: R2 (the cleanup on real folders, after the approval) and the real restart of the box, for which I wait for "you may write now". After the approval: the request for the write slot for "Going live" and the merge. Nothing is installed, and nothing live is changed.
+**State (2026-12-30 18:37):** built on `reboot-recovery` in both worktrees; 1,049 tests pass. **The skill is approved by Astra (round 9, 18:16, `fd55a3c`)**, the plan's change D2 too (17:57). Round 13 on the code, for which Astra read the module as a whole, was REVISE (three blockers, three majors), none against the design; all fixed and sent back as round 14. Rehearsals passed: R1, R1b (the Mac restarts), R3 and R4 simulated (a worker on the box; the box's herdr and the Mac's side restart). Ready but not run: R2 (the cleanup on real folders, on the Mac and on the box, after the approval) and the real restart of the box, for which I wait for "you may write now". After the approval: the request for the write slot for "Going live" and the merge. Nothing is installed, and nothing live is changed.
 
 - **`NEEDS (5)`, answered (the orchestrator, 2026-12-30 evening): A.** One walk for every question of safety, one question for the type of a thing, and any error ends the look with nothing deleted. **The stop rule from now on counts only findings against the design:** the rule "whole or not at all", what counts as something to keep, and the records. A finding about a single wrong or hidden answer I repair in the one walk and send the next round without asking, as many as it takes (Q57). Near an approval Astra reads the module once as a whole, so that the approval is of all of it.
 - **`NEEDS (3)`, answered (the orchestrator's decision, 2026-12-30 evening; the user is told and has not seen it yet): A.** A recorded folder goes whole or stays whole; what must stay in it keeps it, listed with its size and the reason, until somebody moves that thing out, which is the item's worker's task before it reports that it is finished. The limit is accepted and goes into the documentation, the skill and the prompt to Astra. The stop rule stays: two rounds in a row with findings in code that the round before added, and I stop.
@@ -477,3 +477,16 @@ By `NEEDS (5)`, A. `everything_in` is the only walk for a question of safety: ev
 **A test that failed once** in this run, of the wait for a worker on a host: it restarted its stand-in after a fixed two seconds, and with twelve parts at once the wait had not looked by then. It waits for the first looks now; 36 runs under load pass.
 
 1,041 tests pass; 15 rules switched off once each, every one makes a test fail.
+
+## Code, round 13 — gpt-6.3-astra (high), 2026-12-30 18:30
+
+Commit `67c2832`, the module read as a whole. **VERDICT: REVISE**, three blockers and three majors, all true. None is against the design (the rule, what counts as something to keep, the records): each is a single wrong or hidden answer, so they are repaired without a stop, by `NEEDS (5)`. Each has a test, and each repair was switched off once.
+
+1. [blocker] A trial clone in the scratch folder, of which a worktree had been recorded, answered for its own commits. **FIXED:** only a repository outside of everything recorded counts.
+2. [blocker] The removal of a checkout inherited the caller's git variables. **FIXED** on both machines.
+3. [blocker] After a rename that changed only the case, git did not find its own tracked files. **FIXED:** git is asked for the path in any spelling.
+4. [major] `lsof` writes other characters than plain ASCII in a way of its own, so an open file was not recognized. **FIXED by a refusal:** a recorded path with such characters stays until it is renamed.
+5. [major] A checkout's repository was recorded as given, also when relative. **FIXED:** recorded whole, and refused if it is not a repository of the checkout's name.
+6. [major] A single file that may not be read went with the folder. **FIXED.**
+
+From my own read, two more of the kind: a repository whose settings name another folder for its files, and git's replacement refs, which can make a commit look merged. Both closed.

@@ -51,7 +51,7 @@ LSOF = ("/usr/sbin/lsof", "/usr/bin/lsof")
 HELPER = re.compile(r"(\d+)@(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)")
 MAC_MAIN = "refs/remotes/mac/"  # where a checkout on a host has the main branch of the machine that made it
 # Without git's own variables: a caller's GIT_DIR would make every answer that of another repository.
-ENVIRONMENT = {**{key: value for key, value in os.environ.items() if not key.startswith("GIT_")}, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
+ENVIRONMENT = {**{key: value for key, value in os.environ.items() if not key.startswith("GIT_")}, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1"}
 
 
 class Refused(Exception):
@@ -106,6 +106,8 @@ def everything_in(top):
                 raise Unknown(path + " in it is on another file system than " + top)
             if kind == "folder":
                 pending.append(path)
+            elif kind == "file" and not os.access(path, os.R_OK):
+                raise Unknown(path + " in it could not be read, so what is in it is not known")
         yield folder, names
 
 
@@ -842,6 +844,9 @@ class Users:
         """Return the processes that use a path, and those of a named agent's group that the caller could name as helpers."""
         if self.failed:
             raise Unknown(self.failed)
+        if not (path.isascii() and path.isprintable()) or "\\" in path:
+            # lsof prints such a name in a way of its own, so a user of it would not be recognized.
+            raise Unknown("lsof cannot be asked for a path with other characters than plain ASCII: rename it, and record it again")
         users, candidates = [], []
         for pid, files in self.files.items():
             if pid == os.getpid():
@@ -861,11 +866,19 @@ class Users:
 # ---- repositories inside what would be deleted
 
 
-def main_refs(record_paths, main_branch):
-    """Where a commit counts as merged: the main branch of each repository that the item has a worktree or a checkout of."""
+def main_refs(record_paths, main_branch, records):
+    """Where a commit counts as merged: the main branch of each repository that the item has a worktree or a checkout of.
+
+    Such a repository lies outside of everything recorded: one inside a folder that goes, such as a trial clone that a
+    worktree was made of, would answer for its own commits.  A checkout answers with its copy of the main branch of
+    the machine that made it.
+    """
+    recorded = [entry["path"] for one in records for entry in one["paths"] if entry["kind"] != "backup" and type_of(entry["path"])]
     refs = []
     for entry in record_paths:
         if entry["kind"] == "worktree" and entry.get("repo"):
+            if any(same_place(entry["repo"], path) or lies_under(entry["repo"], path) for path in recorded):
+                continue
             refs.append((entry["repo"], "refs/heads/" + main_branch))
         elif entry["kind"] == "checkout":
             refs.append((entry["path"], MAC_MAIN + main_branch))
@@ -953,6 +966,13 @@ def submodules(path):
     return None
 
 
+def own_work_tree(path):
+    """End the look if git reports on other files than those in the folder, as with a core.worktree that names another."""
+    seen = git(path, "rev-parse", "--show-toplevel").strip()
+    if not same_place(seen, path):
+        raise Unknown("git takes " + seen + " for the files of the repository in " + path)
+
+
 def repository_work(path, refs, bare=False):
     """Say what a repository holds of its own; an empty list means that it may go with the folder around it."""
     work = []
@@ -962,6 +982,8 @@ def repository_work(path, refs, bare=False):
     store = git(path, "rev-parse", "--absolute-git-dir").strip()
     if not same_place(store, own):
         raise Unknown("git does not take " + own + " for its store and answers for " + store + " instead")
+    if not bare:
+        own_work_tree(path)
     work += not_judged(path, bare)
     if not bare:
         changed = [entry for entry in git(path, "status", "--porcelain", "-z", "--untracked-files=normal", "--no-renames").split("\0") if entry]
@@ -1046,6 +1068,7 @@ def worktree_faults(entry, main_branch, discard_ignored, refs):
     listed = git(repo, "worktree", "list", "--porcelain")
     if "worktree " + path + "\n" not in listed + "\n":
         return ["it is not a worktree of " + repo]
+    own_work_tree(path)
     on = git(path, "symbolic-ref", "--short", "--quiet", "HEAD", nothing=(1,)).strip()
     if on != branch:
         faults.append("it is on " + (on or "no branch") + ", not on " + str(branch) + ": other work stands in this folder")
@@ -1087,10 +1110,12 @@ def work_of_a_repository(path):
     if not same_place(top, above):
         raise Unknown("git does not take " + above + " for a repository and answers for " + top + " instead")
     faults = []
-    tracked = [name for name in git(top, "ls-files", "-z", "--", path).split("\0") if name]
+    # In any spelling: after a rename that changes only the case, git still has the old one.
+    asked = ":(icase,literal)" + path
+    tracked = [name for name in git(top, "ls-files", "-z", "--", asked).split("\0") if name]
     if tracked:
         faults.append(str(len(tracked)) + " file(s) in it that git tracks in " + top + ": " + ", ".join(tracked[:3]))
-    loose = [e for e in git(top, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames", "--", path).split("\0") if e]
+    loose = [e for e in git(top, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames", "--", asked).split("\0") if e]
     if loose:
         faults.append(str(len(loose)) + " file(s) in it that git neither tracks nor ignores in " + top + ": " + ", ".join(e[3:] for e in loose[:3]))
     return faults
@@ -1104,7 +1129,7 @@ def look(item, idle_sessions=(), helpers=(), discard_ignored=False, main_branch=
     """
     mine = read_record(item)
     records = [mine] + other_records(item)
-    refs = main_refs(mine["paths"], main_branch)
+    refs = main_refs(mine["paths"], main_branch, records)
     users = Users(idle_sessions, helpers, herdr)
     judged, candidates = [], []
     for entry in mine["paths"]:

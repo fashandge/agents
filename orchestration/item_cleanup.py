@@ -86,7 +86,7 @@ def clean(
         its_branch = checkout.get("branch")
         if host is None:
             result["kept"].append({**entry, "reason": "a checkout is on a host: clean it from the machine that has its repository, with --remote-host"})
-        elif its_repo is None or not its_repo.is_dir() or not its_branch:
+        elif its_repo is None or not its_repo.is_absolute() or not its_repo.is_dir() or not its_branch:
             result["kept"].append({**entry, "reason": f"this machine's repository of it is not at {its_repo}, as its record says: record the checkout again with --repo and --branch"})
         else:
             try:
@@ -292,7 +292,9 @@ def main(argv: list[str] | None = None) -> int:
         host = handoff_launcher._remote_host(args.remote_host) if args.remote_host else None  # noqa: SLF001
         if args.action == "record":
             path = args.path if host else str(Path(args.path).expanduser())
-            repo = str(Path(args.repo).expanduser()) if args.repo else None
+            repo = str(Path(args.repo).expanduser().resolve()) if args.repo else None  # whole: it is used from anywhere later
+            if repo and args.kind == "checkout" and not ((Path(repo) / ".git").is_dir() and Path(repo).name == Path(path).name):
+                raise refuse(f"{repo} is not this machine's repository of {path}: --repo names the clone here that remote_worktree.sh create was given")
             result = on_machine(host, "record", item=args.item, path=path, kind=args.kind, repo=repo, branch=args.branch, note=args.note)
         elif args.action == "keep":
             path = args.path if host else str(Path(args.path).expanduser())

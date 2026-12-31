@@ -41,6 +41,9 @@ TRANSFER_SECONDS = 600
 # for nothing: a git command that fails unexpectedly ends the action before anything is made or deleted.
 HOST_SCRIPT = r'''
 import json, os, shutil, subprocess, sys
+for name in [name for name in os.environ if name.startswith("GIT_")]:
+    del os.environ[name]  # a caller's GIT_DIR or GIT_INDEX_FILE would make git answer for something else
+os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
 action, item, package = sys.argv[1:4]
 CACHES = ("__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache")
 home = os.path.realpath(os.path.expanduser("~"))
@@ -157,7 +160,9 @@ def refuse(message: str) -> handoff.HandoffError:
 
 
 def _run(argv: list[str], *, timeout: float = SECONDS, stdin: str = "") -> subprocess.CompletedProcess[str]:
-    environment = {**handoff_launcher._process_env(), "GIT_SSH_COMMAND": " ".join(SSH), "GIT_TERMINAL_PROMPT": "0"}  # noqa: SLF001
+    # Without the caller's own git variables: a GIT_DIR would make every answer that of another repository.
+    inherited = {name: value for name, value in handoff_launcher._process_env().items() if not name.startswith("GIT_")}  # noqa: SLF001
+    environment = {**inherited, "GIT_SSH_COMMAND": " ".join(SSH), "GIT_TERMINAL_PROMPT": "0", "GIT_NO_REPLACE_OBJECTS": "1"}
     try:
         return subprocess.run(argv, input=stdin, capture_output=True, text=True, env=environment, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as exc:

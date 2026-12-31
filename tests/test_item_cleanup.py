@@ -860,6 +860,7 @@ REPOSITORIES = {
     "a store that git cannot read": "it could not be looked at", "a repository in a folder that a clone ignores": "cache.db: a repository with work of its own",
     "a clone inside a bare repository": "hidden: a repository with work of its own", "a clone inside a clone's store": "hidden: a repository with work of its own",
     "a .git folder that is none": "it could not be looked at",
+    "a repository whose files are elsewhere": "for the files of the repository in", "a commit replaced by a merged one": "not in any main: ",
 }
 
 
@@ -896,6 +897,14 @@ def spoil(how, mac, scratch):
             around = clone_in(mac, scratch) / ".git"
         return (clone_in(mac, around, "hidden") / "one").write_text("changed\n")
     clone = clone_in(mac, scratch)
+    if how == "a repository whose files are elsewhere":
+        git(clone, "config", "core.worktree", str(mac.repo))
+        return (clone / "one").write_text("an edit that git does not look at\n")
+    if how == "a commit replaced by a merged one":
+        head = commit(clone, "x.txt")
+        git(mac.repo, "fetch", "--quiet", str(clone), "main")
+        git(mac.repo, "replace", "--graft", "main", head)  # git takes the commit for a parent of main now
+        return git(mac.repo, "merge-base", "--is-ancestor", head, "main")
     if how == "notes":
         git(clone, "notes", "add", "-m", "a thought")
     elif how == "a ref of another name":
@@ -1405,6 +1414,57 @@ def test_a_git_folder_that_is_none_is_not_answered_for_by_the_repository_around_
     assert "answers for" in kept(clean())[str(trial)]
 
 
+def test_a_clone_in_the_scratch_folder_does_not_answer_for_its_own_commits(mac):
+    """A worktree of it was recorded and is gone: its main is no other place where the commits are."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    clone = clone_in(mac, scratch)
+    commit(clone, "only-here.txt")
+    other = folder / "of-the-clone"
+    git(clone, "worktree", "add", "--quiet", "-b", "side", str(other), "main")
+    assert record("prices", other, "worktree", "--repo", str(clone), "--branch", "side")["changed"]
+    git(clone, "worktree", "remove", str(other))
+    result = clean()
+    assert (clone / "only-here.txt").exists() and "not in any main" in kept(result)[str(scratch)]
+
+
+def test_a_tracked_folder_renamed_only_in_its_case_is_still_the_repositorys_work(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    tracked = mac.repo / "Fix [x]"  # and characters that git would read as a pattern
+    tracked.mkdir()
+    commit(mac.repo, "Fix [x]/rows.txt")
+    if not (mac.repo / "FIX [x]").exists():
+        pytest.skip("this file system tells the two spellings apart")
+    tracked.rename(mac.repo / "fix [x]")
+    (mac.repo / "fix [x]" / "rows.txt").write_text("an edit that nobody committed\n")
+    assert record("prices", mac.repo / "fix [x]", "trial-data")["changed"]
+    result = clean()
+    assert "file(s) in it that git tracks" in kept(result)[str(mac.repo / "fix [x]")]
+
+
+def test_a_path_that_lsof_cannot_be_asked_for_stays(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    named = mac.live / "\u682a\u4fa1"
+    named.mkdir()
+    (named / "copy.db").write_text("rows")
+    record("prices", named, "trial-data")
+    reader = mac.process(f"import time; f = open({str(named / 'copy.db')!r}); print('ready', flush=True); time.sleep(60)", cwd=mac.home)
+    reader.stdout.readline()
+    (scratch / "\u682a.txt").write_text("such a name inside is no problem\n")
+    result = clean()
+    assert (named / "copy.db").exists() and "lsof cannot be asked" in " ".join(kept(result).values()) and str(scratch) in deleted(result)
+
+
+def test_a_file_that_may_not_be_read_keeps_the_folder(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    closed = scratch / "closed.txt"
+    closed.write_text("nobody has looked at this\n")
+    closed.chmod(0)
+    result = clean()
+    assert closed.exists() and "closed.txt in it could not be read" in kept(result)[str(scratch)]
+    closed.chmod(0o644)
+    assert str(scratch) in deleted(clean())
+
+
 def test_a_callers_git_dir_does_not_answer_for_another_repository(mac):
     code = "import json, os, sys; from agents.orchestration import item_cleanup_host as h; print(json.dumps([k for k in h.ENVIRONMENT if k in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE')]))"
     root = pathlib.Path(host_part.__file__).resolve().parents[2]
@@ -1451,7 +1511,8 @@ def test_what_is_moved_while_the_second_look_asks_git_is_still_missed(mac, monke
 
 def test_the_last_look_at_a_hosts_checkout_asks_the_same(mac):
     folder, worktree, scratch, trial, backup = mac.item()
-    checkout = clone_in(mac, folder, "package")
+    (folder / "host").mkdir()
+    checkout = clone_in(mac, folder / "host", "shop")
     record("prices", checkout, "checkout", "--repo", str(mac.repo), "--branch", "roadmap/prices")
     guard = {"item": "prices", "path": str(checkout), **{key: host_part.identity(str(checkout))[key] for key in ("dev", "ino", "born")}}
     assert host_part.guard_faults(guard) == []
@@ -1740,6 +1801,35 @@ def test_another_items_backup_that_is_not_at_its_place_stops_the_removal_of_a_ch
     result = clean("prices", "--remote-host", "oci-box", "--discard-ignored")
     assert (checkout / "dates.before.db").read_text() == "the other item's backup\n" and (scratch / "prompt.txt").exists()
     assert BLOCKED in kept(result)[str(checkout)] and result["deleted"] == []
+
+
+def test_a_checkouts_repository_is_recorded_whole_and_is_the_one_it_was_made_from(hosted, tmp_path, monkeypatch):
+    repo, folder, checkout, scratch, trial, backup = hosted
+    made = json.loads((folder.parent.parent / ".local/state/agents/item_cleanup/prices.json").read_text())
+    assert [entry["repo"] for entry in made["paths"] if entry["kind"] == "checkout"] == [str(repo.resolve())]
+    call("forget", "prices", checkout, "--remote-host", "oci-box")
+    monkeypatch.chdir(repo.parent)
+    assert record("prices", checkout, "checkout", "--repo", repo.name, "--branch", "roadmap/prices", "--remote-host", "oci-box")["changed"]
+    made = json.loads((folder.parent.parent / ".local/state/agents/item_cleanup/prices.json").read_text())
+    assert [entry["repo"] for entry in made["paths"] if entry["kind"] == "checkout"] == [str(repo.resolve())]
+    status, said = record("dates", checkout, "checkout", "--repo", str(tmp_path), "--branch", "roadmap/dates", "--remote-host", "oci-box")
+    assert status == 2 and "is not this machine's repository of" in said
+
+
+def test_the_callers_git_variables_do_not_reach_the_removal_on_either_machine(hosted, tmp_path, monkeypatch):
+    repo, folder, checkout, scratch, trial, backup = hosted
+    (checkout / "one").write_text("staged work\n")
+    git(checkout, "add", "one")
+    empty = tmp_path / "elsewhere"
+    empty.mkdir()
+    git(empty, "init", "--quiet", "--initial-branch", "main")
+    monkeypatch.setenv("GIT_DIR", str(empty / ".git"))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(empty / "index"))
+    result = clean("prices", "--remote-host", "oci-box")
+    monkeypatch.delenv("GIT_DIR")
+    monkeypatch.delenv("GIT_INDEX_FILE")
+    assert (checkout / "two").exists() and "files that are not committed" in kept(result)[str(checkout)]
+    assert "roadmap/prices" in git(repo, "branch")
 
 
 def test_a_process_that_opens_the_checkout_between_the_two_stages_stops_its_removal(hosted, monkeypatch):
