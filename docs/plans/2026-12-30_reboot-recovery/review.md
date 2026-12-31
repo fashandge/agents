@@ -4,7 +4,7 @@
 
 NEEDS: nothing
 
-**State (2026-12-30 17:52):** built on `reboot-recovery` in both worktrees, code `8a82aad` (1,012 tests pass), skill `a76de02`; neither is approved. The deletion is being made narrower once more, by a change of the plan: Astra reads the change first (`plan.md`, section D2), then the code, then the skill. Rehearsals passed: R1, R1b (the Mac restarts), R3 and R4 simulated (a worker on the box; the box's herdr and the Mac's side restart). Ready but not run: R2 (the cleanup on real folders, after the approval) and the real restart of the box. After the approval: the request for the write slot for "Going live" and the merge. Nothing is installed, and nothing live is changed.
+**State (2026-12-30 18:10):** built on `reboot-recovery` in both worktrees, code `bd9a963` (1,026 tests pass), skill `16f0056`. The deletion follows a new, narrower rule (`plan.md`, section D2, **approved by Astra at 17:57**); the code is with Astra as round 11, the skill as round 8. Rehearsals passed: R1, R1b (the Mac restarts), R3 and R4 simulated (a worker on the box; the box's herdr and the Mac's side restart). Ready but not run: R2 (the cleanup on real folders, after the approval) and the real restart of the box. After the approval: the request for the write slot for "Going live" and the merge. Nothing is installed, and nothing live is changed.
 
 - **`NEEDS (3)`, answered (the orchestrator's decision, 2026-12-30 evening; the user is told and has not seen it yet): A.** A recorded folder goes whole or stays whole; what must stay in it keeps it, listed with its size and the reason, until somebody moves that thing out, which is the item's worker's task before it reports that it is finished. The limit is accepted and goes into the documentation, the skill and the prompt to Astra. The stop rule stays: two rounds in a row with findings in code that the round before added, and I stop.
 - **`NEEDS (4)`, answered: planned for 2026-12-31 after 07:33**, after `box up`, the night check, and the orchestrator's word that item 25 is at a safe point. **I wait for "you may write now".** New on the box: a second volume, `/mnt/minute-bars`, mounted by `/etc/fstab`, with the minute database behind a link; item 27 (oci-storage) works on it tonight. I look before and after the restart that it is mounted: this is its first watched start.
@@ -433,3 +433,11 @@ Commit `cf170c6`. **VERDICT: REVISE**, one blocker, taken: a clone's remote-trac
 ## Plan, the change D2, round 3 — gpt-6.3-astra (high), 2026-12-30 17:55
 
 **VERDICT: REVISE**, one blocker, taken: the copies of branches that the Mac sent to a checkout can also become the last ones. **TAKEN:** no exception; the Mac asks for every ref of the checkout against its own refs, and the host's look asks for none.
+
+## Plan, the change D2, round 4 — gpt-6.3-astra (high), 2026-12-30 17:57
+
+**VERDICT: APPROVE. No findings.**
+
+## The code for D2 (2026-12-30 evening)
+
+Code `bd9a963`, skill `16f0056`. `orchestration/`: 308 lines in, 409 out. The tests that asserted the old rule (50 functions) are replaced by tests ordered by the seven reasons; the cases of rounds 8 to 10 are among them, now with "the folder stays whole". 1,026 pass. Each reason was switched off once in a copy of the code (12 switches): every time at least one test fails. The suite runs in eight parts at the same time now, in one minute (`scratch/suite.sh`), and the switches in half a minute (`scratch/mutate.py`).
