@@ -329,6 +329,18 @@ def test_a_notice_names_the_tab_where_the_session_is_now(run, monkeypatch, agent
     assert "tab somewhere else (pane w2:p7)" in said and "0.run" not in said
 
 
+def test_the_notice_about_two_copies_names_both_places_and_no_other(run, monkeypatch):
+    world, roadmap = run
+    roadmap_run.claim(roadmap, world=world)
+    restart(world, pid=200, pane="w2:p7", tab_id="w2:t5")
+    world.pane("w3:p1", pid=201, tab_id="w3:t1")
+    world.pane("w1:p1", session=OTHER, pid=300)
+    monkeypatch.setattr(world, "tab_label", lambda tab_id: {"w2:t5": "one", "w3:t1": "two"}.get(tab_id, "0.run"))
+    said = woken(world)["message"]
+    assert "tab one (pane w2:p7) and two (pane w3:p1)" in said and "the one that you keep" in said and "0.run" not in said
+    assert world.typed == []
+
+
 def test_a_screen_without_a_recognised_input_line_is_not_typed_into(run):
     world, roadmap = run
     roadmap_run.claim(roadmap, world=world)

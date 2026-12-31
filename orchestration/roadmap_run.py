@@ -465,8 +465,10 @@ def wake_one(path: Path, world: World, *, dry_run: bool, notify: bool) -> dict[s
             return done("told the user", message=message, send_failed=str(exc))
         return done("told the user", message=message)
 
+    def place(agent: dict[str, Any]) -> str:
+        return f"{world.tab_label(agent.get('tab_id') or '') or agent.get('tab_id')} (pane {agent['pane_id']})"
+
     name = Path(record["roadmap"]).parent.name
-    tab = holder.get("tab_label") or holder.get("pane_id")
     server = world.server()
     if server is None or server["socket"] != record["server"]["socket"]:
         return done("nothing: another server")
@@ -479,10 +481,11 @@ def wake_one(path: Path, world: World, *, dry_run: bool, notify: bool) -> dict[s
     found = [a for a in world.agents() if ((a.get("agent_session") or {}).get("value")) == holder["session"]]
     if len(found) > 1:
         panes = ", ".join(a["pane_id"] for a in found)
+        places = " and ".join(place(a) for a in found)
         return tell(
             f"two panes:{panes}",
-            f"Roadmap run {name}: its orchestrator's session is in two panes ({panes}), so nothing was typed. "
-            f"Close one, then type any line into the other (tab {tab}).",
+            f"Roadmap run {name}: its orchestrator's session is in {len(found)} panes, tab {places}, so nothing was typed. "
+            "Close all but one, then type any line into the one that you keep.",
         )
     if not found:
         return _resume(record, server, world, done, tell, save, dry_run=dry_run)
@@ -490,7 +493,7 @@ def wake_one(path: Path, world: World, *, dry_run: bool, notify: bool) -> dict[s
     agent = found[0]
     pane = agent["pane_id"]
     # Where the session is now, which need not be the tab of the claim.
-    tab = f"{world.tab_label(agent.get('tab_id') or '') or agent.get('tab_id')} (pane {pane})"
+    tab = place(agent)
     process = world.process_of(pane)
     if holder.get("agent") not in RESUME_COMMANDS:
         # Codex and others: neither their input line nor their transcript can be read here, so that a line was typed
