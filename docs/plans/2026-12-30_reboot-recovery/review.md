@@ -429,3 +429,7 @@ Commit `78031a7`. **VERDICT: REVISE**, two blockers and one major, all taken.
 ## Plan, the change D2, round 2 — gpt-6.3-astra (high), 2026-12-30 17:55
 
 Commit `cf170c6`. **VERDICT: REVISE**, one blocker, taken: a clone's remote-tracking ref can be the last copy of a branch that its source has no more. **TAKEN:** such a ref keeps the clone unless a ref of the item's repository still contains the commit.
+
+## Plan, the change D2, round 3 — gpt-6.3-astra (high), 2026-12-30 17:55
+
+**VERDICT: REVISE**, one blocker, taken: the copies of branches that the Mac sent to a checkout can also become the last ones. **TAKEN:** no exception; the Mac asks for every ref of the checkout against its own refs, and the host's look asks for none.
