@@ -76,7 +76,7 @@ def inspect():
     if not os.path.lexists(path):
         return {"path": path, "exists": False}
     seen = {"path": path, "exists": True, "real_path": os.path.realpath(path)}
-    top = git("rev-parse", "--show-toplevel", nothing=(128,)).strip() if os.path.isdir(os.path.join(path, ".git")) else ""
+    top = git("rev-parse", "--show-toplevel", nothing=(128,)).removesuffix("\n") if os.path.isdir(os.path.join(path, ".git")) else ""
     seen["repository"] = bool(top) and os.path.realpath(top) == seen["real_path"]
     if not seen["repository"] or seen["real_path"] != path:
         return seen
@@ -186,7 +186,7 @@ def _git(repo: Path, *arguments: str, timeout: float = SECONDS) -> str:
     done = _run(["git", "-C", str(repo), *arguments], timeout=timeout)
     if done.returncode != 0:
         raise handoff_launcher.AdapterError(f"git {arguments[0]} failed in {repo}: {(done.stderr or done.stdout).strip()}")
-    return done.stdout.strip()
+    return done.stdout.removesuffix("\n")
 
 
 def _commit(repo: Path, branch: str) -> str | None:

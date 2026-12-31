@@ -871,6 +871,7 @@ REPOSITORIES = {
     "a bare repository with staged work": "it has an index, though it is bare",
     "a clone whose store names another one": "answers for",
     "a .git in another spelling": "its .git is spelled otherwise", "a store in another spelling": "it looks like a git store with names in another spelling",
+    "a repository whose files are in a folder with almost its name": "for the files of the repository in",
     "a repository whose files are elsewhere": "for the files of the repository in", "a commit replaced by a merged one": "not in any main: ", "a commit grafted under main": "not in any main: ",
 }
 
@@ -922,6 +923,11 @@ def spoil(how, mac, scratch):
     if how == "a .git in another spelling":
         (clone / "one").write_text("changed\n")
         return (clone / ".git").rename(clone / ".GIT")
+    if how == "a repository whose files are in a folder with almost its name":
+        shutil.copytree(clone, scratch / "clone ")
+        shutil.rmtree(scratch / "clone " / ".git")
+        git(clone, "config", "core.worktree", str(scratch / "clone "))
+        return (clone / "one").write_text("an edit that git does not look at\n")
     if how == "a repository whose files are elsewhere":
         git(clone, "config", "core.worktree", str(mac.repo))
         return (clone / "one").write_text("an edit that git does not look at\n")
@@ -1443,7 +1449,7 @@ def test_a_git_folder_that_is_none_is_not_answered_for_by_the_repository_around_
     assert "answers for" in kept(clean())[str(trial)]
 
 
-@pytest.mark.parametrize("how", ["it lies there", "it is reached through a link", "its objects are borrowed from there", "they are borrowed over another one", "its store is a link to that one", "one object is a link into it", "its store names that one as its own", "that one is mounted over it", "the store of that one is mounted over its own"])
+@pytest.mark.parametrize("how", ["it lies there", "it is reached through a link", "its objects are borrowed from there", "they are borrowed over another one", "its store is a link to that one", "one object is a link into it", "its store names that one as its own", "that one is mounted over it", "the store of that one is mounted over its own", "its branches are a link to that one's"])
 def test_a_clone_in_the_scratch_folder_does_not_answer_for_its_own_commits(mac, monkeypatch, how):
     """A worktree of it was recorded and is gone: its main is no other place where the commits are."""
     folder, worktree, scratch, trial, backup = mac.item()
@@ -1463,6 +1469,8 @@ def test_a_clone_in_the_scratch_folder_does_not_answer_for_its_own_commits(mac, 
             (outside / ".git" / "objects").symlink_to(clone / ".git" / "objects")
         elif how in ("its store names that one as its own", "that one is mounted over it", "the store of that one is mounted over its own"):
             git(mac.home, "clone", "--quiet", str(clone), str(outside))
+        elif how == "its branches are a link to that one's":
+            git(mac.home, "clone", "--quiet", "--no-hardlinks", str(clone), str(outside))
         elif how == "one object is a link into it":
             git(mac.home, "clone", "--quiet", "--no-hardlinks", str(clone), str(outside))
             one = git(outside, "rev-parse", "HEAD")
@@ -1478,6 +1486,11 @@ def test_a_clone_in_the_scratch_folder_does_not_answer_for_its_own_commits(mac, 
         git(outside, "worktree", "add", "--quiet", "-b", "side", str(other), "main")
         assert record("prices", other, "worktree", "--repo", str(outside), "--branch", "side")["changed"]
         git(outside, "worktree", "remove", str(other))
+        if how == "its branches are a link to that one's":
+            import shutil
+
+            shutil.rmtree(outside / ".git" / "refs" / "heads")
+            (outside / ".git" / "refs" / "heads").symlink_to(clone / ".git" / "refs" / "heads")
         if how == "the store of that one is mounted over its own":
             git(outside, "fetch", "--quiet", str(clone), "+main:main", "--update-head-ok")
             monkeypatch.setattr(host_part, "SECOND_PLACES", True)
@@ -1837,6 +1850,15 @@ def test_a_backup_that_goes_missing_after_a_path_was_judged_still_keeps_that_pat
     assert clean()["deleted"] == [] and (scratch / "moved.db").exists() and worktree.exists()
 
 
+def test_a_repository_with_links_among_its_hooks_still_answers(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    hooks = mac.repo / ".git" / "hooks"
+    hooks.mkdir(exist_ok=True)
+    (hooks / "pre-push").symlink_to("/usr/bin/true")
+    clone_in(mac, scratch)
+    assert str(scratch) in deleted(clean())
+
+
 def test_the_order_of_the_records_decides_nothing(mac):
     folder, worktree, scratch, trial, backup = mac.item()
     clone_in(mac, scratch)
@@ -2128,13 +2150,21 @@ def test_a_file_written_into_the_checkout_while_its_removal_waits_for_the_lock_s
 
 
 @pytest.mark.parametrize("what, reason", [
-    ("a store that names another one", "from another store"), ("a monitor that reports nothing", "files that are not committed"),
+    ("files in a folder with almost its name", "was not made by this command"), ("a store that names another one", "from another store"), ("a monitor that reports nothing", "files that are not committed"),
     ("notes", "refs/notes/commits"), ("a stash without its list", "1 stash(es)"), ("a copy that the Mac has no more", "refs/remotes/mac/feature"),
     ("a hidden change", "git was told not to report changes"), ("a rebase", "a git operation in it is not finished"),
 ])
 def test_a_checkout_stays_for_work_that_its_branches_do_not_show(hosted, what, reason):
     repo, folder, checkout, scratch, trial, backup = hosted
-    if what == "a store that names another one":
+    if what == "files in a folder with almost its name":
+        import shutil
+
+        almost = checkout.parent / (checkout.name + " ")
+        shutil.copytree(checkout, almost)
+        shutil.rmtree(almost / ".git")
+        git(checkout, "config", "core.worktree", str(almost))
+        (checkout / "one").write_text("an edit that git does not look at\n")
+    elif what == "a store that names another one":
         copy = folder.parent / "copy"
         git(folder.parent, "clone", "--quiet", str(checkout), str(copy))
         for key in ("item", "package", "branch"):

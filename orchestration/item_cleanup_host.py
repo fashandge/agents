@@ -230,6 +230,11 @@ def git(path, *arguments, nothing=()):
     return "" if done.returncode else done.stdout
 
 
+def one_line(text):
+    """A path as git printed it, without the line's end.  Not strip: a name can end with a space, and be another one's."""
+    return text.removesuffix("\n")
+
+
 def under(path, top):
     """Say whether path is top or lies below it."""
     return path == top or path.startswith(top.rstrip(os.sep) + os.sep)
@@ -443,7 +448,7 @@ def _record(item, path, kind, repo, branch, note):
     if kind == "worktree" and not is_worktree:
         raise Refused(path + " is not a git worktree (git worktree add): its .git is not a file")
     if kind == "worktree":
-        common = real(os.path.join(path, git(path, "rev-parse", "--git-common-dir").strip()))
+        common = real(os.path.join(path, one_line(git(path, "rev-parse", "--git-common-dir"))))
         if canonical(common) != os.path.join(canonical(os.path.expanduser(repo)), ".git"):
             raise Refused(path + " is a worktree of " + os.path.dirname(common) + ", not of " + repo)
         repo = canonical(os.path.expanduser(repo))
@@ -982,26 +987,29 @@ def another_store(path, own):
     branches and objects of another one.
     """
     for question in ("--absolute-git-dir", "--git-common-dir"):
-        store = os.path.join(path, git(path, "rev-parse", question).strip())
+        store = os.path.join(path, one_line(git(path, "rev-parse", question)))
         if not same_place(store, own):
             return store
     return ""
 
 
 def borrows(repo):
-    """Say whether a repository reads objects that lie somewhere else: named in its alternates (git clone --shared), or
-    behind a link in its store."""
-    objects = os.path.join(repo, ".git", "objects")
-    if type_of(objects) != "folder" or type_of(os.path.join(objects, "info", "alternates")):
+    """Say whether a repository's objects or refs lie somewhere else: named in its alternates (git clone --shared), or
+    behind a link anywhere in its store.  Only the hooks may be links: they hold nothing of the history."""
+    store = os.path.join(repo, ".git")
+    if type_of(os.path.join(store, "objects", "info", "alternates")):
         return True
-    return any(type_of(os.path.join(folder, name)) == "link" for folder, names in everything_in(objects) for name in names)
+    return any(
+        type_of(os.path.join(folder, name)) == "link"
+        for folder, names in everything_in(store) if not under(folder, os.path.join(store, "hooks")) for name in names if (folder, name) != (store, "hooks")
+    )
 
 
 def is_worktree_of(path, repo):
     """Say whether a folder is a linked worktree of just this repository, by the store that its .git file leads to."""
     if type_of(os.path.join(path, ".git")) != "file" or not is_repository(repo):
         return False
-    return same_place(os.path.join(path, git(path, "rev-parse", "--git-common-dir").strip()), os.path.join(repo, ".git"))
+    return same_place(os.path.join(path, one_line(git(path, "rev-parse", "--git-common-dir"))), os.path.join(repo, ".git"))
 
 
 def merged(commit, refs):
@@ -1049,7 +1057,7 @@ def not_judged(path, bare=False):
     has_submodules = submodules(path)
     if has_submodules:
         reasons.append(has_submodules)
-    store = git(path, "rev-parse", "--absolute-git-dir").strip()
+    store = one_line(git(path, "rev-parse", "--absolute-git-dir"))
     unfinished = [name for name in UNFINISHED if type_of(os.path.join(store, name))]
     if unfinished:
         reasons.append("a git operation in it is not finished (" + ", ".join(unfinished) + ")")
@@ -1073,7 +1081,7 @@ def submodules(path):
     done = run(["git", "-C", path, "rev-parse", "--absolute-git-dir"])
     if done.returncode:
         raise Unknown("git does not say where the git folder of " + path + " is: " + done.stderr.strip())
-    store = done.stdout.strip()
+    store = one_line(done.stdout)
     try:
         inside = os.listdir(os.path.join(store, "modules"))
     except (FileNotFoundError, NotADirectoryError):  # none, for certain
@@ -1087,7 +1095,7 @@ def submodules(path):
 
 def own_work_tree(path):
     """End the look if git reports on other files than those in the folder, as with a core.worktree that names another."""
-    seen = git(path, "rev-parse", "--show-toplevel").strip()
+    seen = one_line(git(path, "rev-parse", "--show-toplevel"))
     if not same_place(seen, path):
         raise Unknown("git takes " + seen + " for the files of the repository in " + path)
 
@@ -1303,7 +1311,7 @@ def part_of_the_work(path, around):
     done = run(["git", "-C", around, "rev-parse", "--show-toplevel"])
     if done.returncode:
         raise Unknown("there is a .git in " + around + ", and git does not say what it is: " + done.stderr.strip())
-    top = canonical(done.stdout.strip())
+    top = canonical(one_line(done.stdout))
     if not same_place(top, around):
         raise Unknown("git does not take " + around + " for a repository and answers for " + top + " instead")
     faults = []
