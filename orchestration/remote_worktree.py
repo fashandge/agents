@@ -81,7 +81,8 @@ def inspect():
     seen["head_branch"] = git("symbolic-ref", "--short", "--quiet", "HEAD", nothing=(1,)).strip()
     refs = git("for-each-ref", "--format=%(objectname) %(refname)").splitlines()  # every ref: notes and copies too
     seen["refs"] = {name: commit for commit, name in (line.split(" ", 1) for line in refs) if name != "refs/stash"}
-    seen["stashes"] = len(git("stash", "list").splitlines())
+    # By its ref too: without a reflog the list is empty, and the stash is still there.
+    seen["stashes"] = len(git("stash", "list").splitlines()) or int(bool(git("rev-parse", "--verify", "--quiet", "refs/stash", nothing=(1,)).strip()))
     seen["worktrees"] = git("worktree", "list", "--porcelain").count("worktree ")
     entries = [e for e in git("status", "--porcelain", "-z", "--ignored", "--untracked-files=normal", "--no-renames").split("\0") if e]
     seen["uncommitted"] = [e for e in entries if not e.startswith("!!")]

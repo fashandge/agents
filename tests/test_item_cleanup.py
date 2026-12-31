@@ -603,7 +603,7 @@ def test_an_ignored_folder_where_another_disk_is_mounted_keeps_the_worktree(mac,
     real = host_part.device
     monkeypatch.setattr(host_part, "device", lambda path: 99 if host_part.under(path, str(mounted)) else real(path))
     result = clean("prices", "--discard-ignored")
-    assert (mounted / "theirs.txt").exists() and f"{mounted} inside it is it is on another file system" in kept(result)[str(worktree)]
+    assert (mounted / "theirs.txt").exists() and f"in it, {mounted}: it is on another file system" in kept(result)[str(worktree)]
 
 
 def test_a_record_of_another_item_waits_while_a_cleanup_holds_the_lock(mac):
@@ -1258,7 +1258,7 @@ def test_an_object_whose_time_of_making_cannot_be_read_now_is_not_deleted(mac, m
     """The record knows when the object was made; the question for it fails now.  That is not a yes for a deletion."""
     assert host_part.same_object({"dev": 1, "ino": 7, "born": 5.0}, {"dev": 1, "ino": 7, "born": None}) is None
     assert host_part.same_object({"dev": 1, "ino": 7, "born": None}, {"dev": 1, "ino": 7, "born": 5.0}) is None
-    assert host_part.same_object({"dev": 1, "ino": 7, "born": None}, {"dev": 1, "ino": 7, "born": None}) is True
+    assert host_part.same_object({"dev": 1, "ino": 7, "born": None}, {"dev": 1, "ino": 7, "born": None}) is None
     folder, worktree, scratch, trial, backup = mac.item()
     real = host_part.born
     monkeypatch.setattr(host_part, "born", lambda path, seen: None if str(path) == str(trial) else real(path, seen))
@@ -1287,6 +1287,73 @@ def test_a_backup_whose_spelling_cannot_be_read_still_keeps_its_folder(mac):
         assert (scratch / "prompt.txt").exists() and "a backup of item prices" in kept(result)[str(scratch)]
     finally:
         inner.chmod(0o644)
+
+
+def test_what_has_no_time_of_making_is_not_recorded(mac, monkeypatch):
+    folder, worktree, scratch, trial, backup = mac.item()
+    (mac.live / "new").mkdir()
+    monkeypatch.setattr(host_part, "born", lambda path, seen: None)
+    for said in (record("prices", mac.live / "new", "trial-data"), record("prices", mac.live / "new", "backup"), call("keep", "prices", scratch / "prompt.txt", "--because", "F1")):
+        assert said[0] == 2 and "the system does not say when" in said[1]
+
+
+def test_a_folder_that_could_not_be_told_at_first_stays_though_the_next_look_can(mac, monkeypatch):
+    """Its processes and repositories were not asked for: a second answer does not make up for that."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    mac.process("import time; print('ready', flush=True); time.sleep(60)", cwd=trial).stdout.readline()
+    real, asked = host_part.state_of, []
+
+    def wavering(entry):
+        if entry["path"] == str(trial):
+            asked.append(1)
+            if len(asked) % 2:
+                return "not to be looked at now"
+        return real(entry)
+
+    monkeypatch.setattr(host_part, "state_of", wavering)
+    result = clean()
+    assert (trial / "copy.db").exists() and "it is not to be looked at now" in kept(result)[str(trial)]
+
+
+def test_a_backup_in_the_scratch_folder_is_not_forgotten_at_its_recorded_place_either(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    inner = scratch / "Old.db"
+    inner.write_text("a backup\n")
+    record("prices", inner, "backup")
+    status, said = call("forget", "prices", inner)
+    assert status == 2 and "Move it out and record it where it lies then" in said
+    assert "a backup of item prices" in kept(clean())[str(scratch)]
+    inner.unlink()  # the user no longer wants it
+    assert call("forget", "prices", inner)["changed"] and str(scratch) in deleted(clean())
+
+
+def test_a_recorded_file_does_not_stop_a_record_from_being_settled(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    single = mac.live / "one-file.db"
+    single.write_text("a trial copy that is one file\n")
+    assert record("prices", single, "trial-data")["changed"]
+    backup.unlink()
+    assert call("forget", "prices", backup)["changed"]
+    assert str(single) in deleted(clean()) and not single.exists()
+
+
+@pytest.mark.parametrize("where", ["a clone's store", "a bare store", "one file"])
+def test_another_disk_inside_a_git_store_keeps_the_folder(mac, monkeypatch, where):
+    folder, worktree, scratch, trial, backup = mac.item()
+    if where == "one file":
+        mounted = scratch / "sub" / "mounted"
+        mounted.parent.mkdir()
+        mounted.write_text("a file of another disk\n")
+    else:
+        store = clone_in(mac, scratch) / ".git" if where == "a clone's store" else scratch / "origin.git"
+        if where == "a bare store":
+            git(mac.home, "clone", "--quiet", "--bare", str(mac.repo), str(store))
+        mounted = store / "mounted"
+        mounted.mkdir()
+    real = host_part.device
+    monkeypatch.setattr(host_part, "device", lambda path: 99 if str(path) == str(mounted) else real(path))
+    result = clean()
+    assert mounted.exists() and f"in it, {mounted}: it is on another file system" in kept(result)[str(scratch)]
 
 
 # ---- the second look, with the quick questions last
@@ -1497,13 +1564,18 @@ def test_a_file_written_into_the_checkout_while_its_removal_waits_for_the_lock_s
 
 
 @pytest.mark.parametrize("what, reason", [
-    ("notes", "refs/notes/commits"), ("a copy that the Mac has no more", "refs/remotes/mac/feature"),
+    ("notes", "refs/notes/commits"), ("a stash without its list", "1 stash(es)"), ("a copy that the Mac has no more", "refs/remotes/mac/feature"),
     ("a hidden change", "git was told not to report changes"), ("a rebase", "a git operation in it is not finished"),
 ])
 def test_a_checkout_stays_for_work_that_its_branches_do_not_show(hosted, what, reason):
     repo, folder, checkout, scratch, trial, backup = hosted
     if what == "notes":
         git(checkout, "notes", "add", "-m", "a thought")
+    elif what == "a stash without its list":
+        (checkout / "one").write_text("changed\n")
+        git(checkout, "stash", "--quiet")
+        (checkout / ".git" / "logs" / "refs" / "stash").unlink()
+        assert git(checkout, "stash", "list") == ""
     elif what == "a copy that the Mac has no more":
         git(repo, "switch", "--quiet", "-c", "feature")
         commit(repo, "feature.txt")

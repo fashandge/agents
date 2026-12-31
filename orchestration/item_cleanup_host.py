@@ -179,18 +179,14 @@ def same_object(recorded, seen):
 
     The inode number and the time when the object was made name it, where both know that time.  The device number
     is no part of it then: the Mac gives a disk another device number at some of its starts, so after a restart
-    every record would name "another object".  Only where neither knows the time, on a file system that has none,
-    does the device number count.  None means that it cannot be told: one side knows the time and the other does
-    not, as when the question for it failed.  Who deletes asks for True; who protects takes None for a yes.
+    every record would name "another object".  None means that it cannot be told, because one side does not have the
+    time, as when the question for it failed.  Who deletes asks for True; who protects takes None for a yes.
     """
     if recorded.get("ino") != seen.get("ino"):
         return False
-    known, now_known = recorded.get("born") is not None, seen.get("born") is not None
-    if known and now_known:
-        return recorded["born"] == seen["born"]
-    if known or now_known:
+    if recorded.get("born") is None or seen.get("born") is None:
         return None
-    return recorded.get("dev") == seen.get("dev")
+    return recorded["born"] == seen["born"]
 
 
 def same_place(one, other):
@@ -214,6 +210,14 @@ def lies_under(inner, outer):
         if parent == above:
             return False
         above = parent
+
+
+def identity_to_record(path):
+    """The identity of a thing that goes on record; refused where the system does not say when it was made."""
+    here = identity(path)
+    if here["born"] is None:
+        raise Refused("the system does not say when " + path + " was made, so a record could not name it for certain: call again; if it says so again, the file system has no such time, and nothing there can be recorded")
+    return here
 
 
 def device(path):
@@ -339,7 +343,7 @@ def _record(item, path, kind, repo, branch, note):
             "for a trial is recorded with the folder that holds it, and goes only when it holds no work of its own"
         )
     mine = read_record(item)
-    here = identity(path)
+    here = identity_to_record(path)
     another_backup_here = False
     for entry in list(mine["paths"]):
         by_object = is_recorded_object(entry, here)
@@ -380,7 +384,7 @@ def _record(item, path, kind, repo, branch, note):
                     + ": only a worktree can be two items', each with its own branch"
                 )
     refuse_nesting(path, kind, [mine] + other_records(item))
-    entry = {"path": path, "kind": kind, **identity(path), "recorded_at": now()}
+    entry = {"path": path, "kind": kind, **here, "recorded_at": now()}
     for key, value in (("repo", repo), ("branch", branch), ("note", note)):
         if value:
             entry[key] = value
@@ -507,8 +511,10 @@ def lies_now(entry, records):
         for other in one["paths"]:
             if other["kind"] == "backup" or surely_gone(other["path"]):
                 continue
-            for root, folders, files in os.walk(other["path"], followlinks=False, onerror=lambda error: unread.append(error.filename)):
-                for path in [os.path.join(root, name) for name in folders + files] + ([root] if root == other["path"] else []):
+            top = other["path"]
+            below = os.walk(top, followlinks=False, onerror=lambda error: unread.append(error.filename)) if os.path.isdir(top) else ()
+            for paths in [[top], *([os.path.join(root, name) for name in folders + files] for root, folders, files in below)]:
+                for path in paths:
                     try:
                         if os.lstat(path).st_ino == entry.get("ino") and same_object(entry, identity(path)) is not False and path not in found:
                             found.append(path)
@@ -536,8 +542,15 @@ def the_one(entries, made, key, option, path, records):
             + "; ".join(str(entry.get(key)) + " (its thing is " + state_of(entry) + ")" for entry in entries)
         )
     entry = chosen[0]
-    if entry.get("kind", "backup") == "backup" and state_of(entry) != "there":  # a keep has no kind
+    # A mark is taken back from a thing that stands at its place: that is what --no-longer is for.  A backup inside a
+    # recorded folder would go with the folder, also from its recorded place.
+    if entry.get("kind") == "backup" or ("kind" not in entry and state_of(entry) != "there"):
         where, unread = lies_now(entry, records)
+        if where and state_of(entry) == "there":
+            raise Refused(
+                path + " keeps this record: the backup lies in a folder that the cleanup deletes, and the record is what keeps it. "
+                "Move it out and record it where it lies then, or, if the user no longer wants it, delete the file and call again"
+            )
         if where:
             raise Refused(
                 path + " keeps this record: its thing lies at " + ", ".join(where[:3]) + " now, and the record is what "
@@ -580,7 +593,7 @@ def _keep(item, path, because, no_longer, kept_at=None):
         )
     # A keep names one object.  The same object kept again, here or after it was moved, is the same record; another
     # object at a path that was kept before gets a record of its own, and the earlier one stays until it is settled.
-    seen = identity(path)
+    seen = identity_to_record(path)
     kept_now = {"path": path, "because": because, "at": now(), "dev": seen["dev"], "ino": seen["ino"], "born": seen["born"]}
     followed = [entry["path"] for entry in mine["kept"] if is_recorded_object(entry, seen) and entry["path"] != path]
     earlier = [entry for entry in mine["kept"] if (entry["path"] == path or spelled_the_same(entry["path"], path)) and not is_recorded_object(entry, seen)]
@@ -931,24 +944,14 @@ def repository_store(path, names):
     return "bare" if done.stdout.strip() == "true" else "of a work tree elsewhere"
 
 
-def repositories_in(top, refs, own=None):
+def repositories_in(top, refs):
     """Walk a folder that would be deleted with what is in it, and return what must stay: path -> reason.
 
-    A repository in each of its forms, if it holds work of its own, and a folder on another file system.  No link is
-    followed.  The walk does not go into a repository: what is in it is judged by its own git.  ``own`` is the file
-    system of the recorded path that the walk is made for; without it, that of ``top``, which is then that path.
+    A repository in each of its forms, if it holds work of its own.  No link is followed.  The walk does not go into a
+    repository: what is in it is judged by its own git.  What cannot be read is ``not_all_seen``'s to find.
     """
     stay = {}
-    own = device(top) if own is None else own
-
-    def unreadable(error):
-        stay[error.filename or top] = "it could not be read, so what is in it is not known: " + str(error)
-
-    for root, folders, files in os.walk(top, followlinks=False, onerror=unreadable):
-        if device(root) != own:
-            stay[root] = "it is on another file system than " + top
-            folders[:] = []
-            continue
+    for root, folders, files in os.walk(top, followlinks=False):
         try:
             if ".git" in folders or ".git" in files:
                 work = repository_work(root, refs)
@@ -985,15 +988,13 @@ def repositories_below(path, refs):
 
     Every folder below it is walked, not only what git ignores there: a repository with work of its own can sit among
     the ignored files, among Python's caches, and as a submodule among the tracked ones, whose work the outer
-    status does not show.  A folder on another file system than the work tree stays too: an ignored folder can be
-    where another disk is mounted.
+    status does not show.
     """
     stay = {}
-    own = device(path)
     for name in sorted(os.listdir(path)):
         whole = os.path.join(path, name)
         if name != ".git" and os.path.isdir(whole) and not os.path.islink(whole):
-            stay.update(repositories_in(whole, refs, own))
+            stay.update(repositories_in(whole, refs))
     return stay
 
 
@@ -1081,7 +1082,7 @@ def look(item, idle_sessions=(), helpers=(), discard_ignored=False, main_branch=
     judged, candidates = [], []
     for entry in mine["paths"]:
         kind = entry["kind"]
-        state = state_of(entry)
+        state = at_first = state_of(entry)
         if kind == "backup":
             if only is None:
                 judged.append({"path": entry["path"], "kind": kind, "bytes": size(entry["path"]), "action": "keep", "reason": "a backup: the user's to delete" + ("" if state == "there" else ", and it is " + state)})
@@ -1110,7 +1111,9 @@ def look(item, idle_sessions=(), helpers=(), discard_ignored=False, main_branch=
         except (Unknown, OSError) as exc:
             stopped, named = [], ["it could not be looked at: " + str(exc)]
         first = [stop_reason(stopped)] if stopped else []
-        if state != "there":
+        if at_first != "there":  # then the slow questions were not asked: whatever it is now, it stays
+            first.append("it is " + at_first)
+        elif state != "there":
             first.append("it is " + state)
         reasons = first + named + reasons
         if reasons:
@@ -1133,6 +1136,32 @@ def stop_reason(open_records):
     )
 
 
+def not_all_seen(top):
+    """What in a folder that would go cannot be read or lies on another file system: path -> reason.
+
+    Every folder is walked, also the stores of git, which no other question goes into.
+    """
+    found = {}
+    if os.path.islink(top) or not os.path.isdir(top):
+        return found
+    own = device(top)
+
+    def unreadable(error):
+        found[error.filename or top] = "it could not be read, so what is in it is not known: " + str(error)
+
+    for root, folders, files in os.walk(top, followlinks=False, onerror=unreadable):
+        for path in [os.path.join(root, name) for name in folders + files]:
+            try:
+                if device(path) != own:
+                    found[path] = "it is on another file system than " + top
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+            except OSError as exc:
+                found[path] = "it could not be looked at: " + str(exc)
+        folders[:] = [name for name in folders if os.path.join(root, name) not in found]
+    return found
+
+
 def slow_faults(entry, main_branch, discard_ignored, refs, users):
     """The questions that ask the processes, git and every folder below: (why the path stays, helpers that could be named)."""
     path, kind, reasons, could = entry["path"], entry["kind"], [], []
@@ -1143,6 +1172,7 @@ def slow_faults(entry, main_branch, discard_ignored, refs, users):
     except Unknown as exc:
         reasons.append("the look at the processes failed: " + str(exc))
     try:
+        reasons += ["in it, " + where + ": " + why for where, why in sorted(not_all_seen(path).items())]
         inside = {}
         if kind == "worktree":
             reasons += worktree_faults(entry, main_branch, discard_ignored, refs)
