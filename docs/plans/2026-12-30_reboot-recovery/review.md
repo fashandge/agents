@@ -4,7 +4,7 @@
 
 NEEDS: nothing
 
-**State (2026-12-30 19:10):** built on `reboot-recovery` in both worktrees; 1,086 tests pass. **The skill is approved by Astra (round 9, 18:16, `fd55a3c`)**, the plan's change D2 too (17:57). The code goes on round by round: 13 to 18, each a read of the whole module, were REVISE (six, six, five, five, five and four findings), none against the design; all fixed, round 19 is with Astra. Rehearsals passed: R1, R1b (the Mac restarts), R3 and R4 simulated (a worker on the box; the box's herdr and the Mac's side restart). Ready but not run: R2 (the cleanup on real folders, on the Mac and on the box, after the approval) and the real restart of the box, for which I wait for "you may write now". After the approval: the request for the write slot for "Going live" and the merge. Nothing is installed, and nothing live is changed.
+**State (2026-12-30 19:15):** built on `reboot-recovery` in both worktrees; 1,089 tests pass. **The skill is approved by Astra (round 9, 18:16, `fd55a3c`)**, the plan's change D2 too (17:57). The code goes on round by round: 13 to 19, each a read of the whole module, were REVISE (six, six, five, five, five, four and four findings), none against the design; all fixed, round 20 is with Astra. Rehearsals passed: R1, R1b (the Mac restarts), R3 and R4 simulated (a worker on the box; the box's herdr and the Mac's side restart). Ready but not run: R2 (the cleanup on real folders, on the Mac and on the box, after the approval) and the real restart of the box, for which I wait for "you may write now". After the approval: the request for the write slot for "Going live" and the merge. Nothing is installed, and nothing live is changed.
 
 - **`NEEDS (5)`, answered (the orchestrator, 2026-12-30 evening): A.** One walk for every question of safety, one question for the type of a thing, and any error ends the look with nothing deleted. **The stop rule from now on counts only findings against the design:** the rule "whole or not at all", what counts as something to keep, and the records. A finding about a single wrong or hidden answer I repair in the one walk and send the next round without asking, as many as it takes (Q57). Near an approval Astra reads the module once as a whole, so that the approval is of all of it.
 - **`NEEDS (3)`, answered (the orchestrator's decision, 2026-12-30 evening; the user is told and has not seen it yet): A.** A recorded folder goes whole or stays whole; what must stay in it keeps it, listed with its size and the reason, until somebody moves that thing out, which is the item's worker's task before it reports that it is finished. The limit is accepted and goes into the documentation, the skill and the prompt to Astra. The stop rule stays: two rounds in a row with findings in code that the round before added, and I stop.
@@ -544,3 +544,12 @@ Commit `ce852a5`. **VERDICT: REVISE**, two blockers and two majors, all true, no
 2. [blocker] A main branch that only points to the item's branch lost its target. **FIXED:** refused.
 3. [major] A locked folder above the recorded one lets the deletion begin and stops its end. **FIXED:** it is asked for.
 4. [major] On the Mac, "no access list" and "could not look" gave the same answer. In code of round 17. **FIXED:** the second ends the look.
+
+## Code, round 19 — gpt-6.3-astra (high), 2026-12-30 19:13
+
+Commit `f9c689c`. **VERDICT: REVISE**, two blockers and two majors, all true, none against the design. Each has a test, and each repair was switched off once.
+
+1. [blocker] The check of round 18 for a store that leads to another one's was missing in the removal of a checkout. **FIXED:** the removal asks the same question (`is_repository`).
+2. [blocker] It was also missing for a clone inside a folder that goes. **FIXED:** one function (`another_store`) for all three places.
+3. [major] Recording a checkout again with a corrected `--repo` changed nothing and said so. **FIXED:** the repository is taken over.
+4. [major] The last look on the host did not notice that the record named another repository by then. **FIXED:** the guard carries repository and branch.

@@ -869,6 +869,7 @@ REPOSITORIES = {
     "a clone inside a bare repository": "hidden: a repository with work of its own", "a clone inside a clone's store": "hidden: a repository with work of its own",
     "a .git folder that is none": "it could not be looked at",
     "a bare repository with staged work": "it has an index, though it is bare",
+    "a clone whose store names another one": "answers for",
     "a .git in another spelling": "its .git is spelled otherwise", "a store in another spelling": "it looks like a git store with names in another spelling",
     "a repository whose files are elsewhere": "for the files of the repository in", "a commit replaced by a merged one": "not in any main: ", "a commit grafted under main": "not in any main: ",
 }
@@ -915,6 +916,9 @@ def spoil(how, mac, scratch):
         git(mac.home, "clone", "--quiet", "--bare", str(mac.repo), str(scratch / "origin.git"))
         return (scratch / "origin.git" / "HEAD").rename(scratch / "origin.git" / "Head")
     clone = clone_in(mac, scratch)
+    if how == "a clone whose store names another one":
+        commit(clone, "only-here.txt")
+        return (clone / ".git" / "commondir").write_text(str(mac.repo / ".git") + "\n")
     if how == "a .git in another spelling":
         (clone / "one").write_text("changed\n")
         return (clone / ".git").rename(clone / ".GIT")
@@ -1787,8 +1791,10 @@ def test_the_last_look_at_a_hosts_checkout_asks_the_same(mac):
     (folder / "host").mkdir()
     checkout = clone_in(mac, folder / "host", "shop")
     record("prices", checkout, "checkout", "--repo", str(mac.repo), "--branch", "roadmap/prices")
-    guard = {"item": "prices", "path": str(checkout), **{key: host_part.identity(str(checkout))[key] for key in ("dev", "ino", "born")}}
+    guard = {"item": "prices", "path": str(checkout), "repo": str(mac.repo), "branch": "roadmap/prices", **{key: host_part.identity(str(checkout))[key] for key in ("dev", "ino", "born")}}
     assert host_part.guard_faults(guard) == []
+    assert "names another repository or branch by now" in host_part.guard_faults({**guard, "repo": "/another"})[0]
+    assert "names another repository or branch by now" in host_part.guard_faults({**guard, "branch": "another"})[0]
     backup.rename(checkout / "moved.db")
     assert BLOCKED in host_part.guard_faults(guard)[0]
 
@@ -2099,6 +2105,33 @@ def test_a_backup_missing_on_this_machine_keeps_the_branch_here_and_the_checkout
     assert "nothing was deleted" in kept(result)[str(checkout)] and str(ours) in kept(result)[str(checkout)]
     assert call("forget", "dates", ours)["changed"]
     assert str(checkout) in deleted(clean("prices", "--remote-host", "oci-box")) and "roadmap/prices" not in git(repo, "branch")
+
+
+def test_a_corrected_repository_of_a_checkout_is_taken_into_its_record(hosted, tmp_path):
+    repo, folder, checkout, scratch, trial, backup = hosted
+    other = tmp_path / "other" / "package"
+    other.parent.mkdir()
+    git(tmp_path, "clone", "--quiet", str(repo), str(other))
+
+    def recorded():
+        entries = json.loads((folder.parent.parent / ".local/state/agents/item_cleanup/prices.json").read_text())["paths"]
+        return [entry["repo"] for entry in entries if entry["kind"] == "checkout"]
+
+    again = ["--branch", "roadmap/prices", "--remote-host", "oci-box"]
+    assert record("prices", checkout, "checkout", "--repo", str(repo), *again)["changed"] is False
+    assert record("prices", checkout, "checkout", "--repo", str(other), *again)["changed"] is True
+    assert recorded() == [str(other.resolve())]
+
+
+def test_a_repository_here_that_answers_for_another_one_removes_nothing(hosted, tmp_path):
+    repo, folder, checkout, scratch, trial, backup = hosted
+    full = tmp_path / "full"
+    git(tmp_path, "clone", "--quiet", str(repo), str(full))
+    git(full, "branch", "roadmap/prices")
+    (repo / ".git" / "commondir").write_text(str(full / ".git") + "\n")
+    result = clean("prices", "--remote-host", "oci-box")
+    assert (checkout / "two").exists() and "no repository with branches and objects of its own" in kept(result)[str(checkout)]
+    assert "roadmap/prices" in git(full, "branch")
 
 
 def test_a_branch_that_moved_while_the_host_deleted_stays(hosted, monkeypatch):

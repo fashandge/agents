@@ -307,6 +307,11 @@ def remove(
     nobody.  ``dry_run`` makes every check and deletes nothing.
     """
     _top_of_a_repository(repo)
+    try:
+        if not item_cleanup_host.is_repository(str(repo)):
+            raise refuse(f"nothing was deleted: {repo} is no repository with branches and objects of its own, so it cannot say what is kept here")
+    except item_cleanup_host.Unknown as exc:
+        raise refuse(f"nothing was deleted: {exc}") from exc
     if guard is not None and (stopped := _unsettled_here(item)):
         raise refuse(f"nothing was deleted: the branch {branch} of {repo} would go with the checkout, and {stopped}")
     seen = _own(_host_script(host, "inspect", item, repo.name, removing=True), item, repo.name, branch)

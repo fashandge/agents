@@ -422,7 +422,11 @@ def _record(item, path, kind, repo, branch, note):
             if entry["kind"] != kind or (kind in ("worktree", "checkout") and entry.get("branch") != branch):
                 raise Refused(path + " is recorded for this item as " + entry["kind"] + (" on " + str(entry.get("branch")) if entry.get("branch") else "") + ": one path has one record")
             if by_object and entry["path"] == path:
-                return {"recorded": path, "kind": kind, "changed": False}
+                changed = kind in ("worktree", "checkout") and entry.get("repo") != repo
+                if changed:  # the same thing, and the caller corrects which repository it belongs to
+                    entry.update(repo=repo, recorded_at=now())
+                    write_record(mine)
+                return {"recorded": path, "kind": kind, "changed": changed}
             if not by_object and kind == "backup":
                 # Another object stands at this path than the backup that was recorded: that one was moved or is
                 # gone.  Both are backups, each with a record of its own, and the earlier one's record stops every
@@ -438,7 +442,7 @@ def _record(item, path, kind, repo, branch, note):
             # The recorded object, at another place or in another spelling now: the record follows it.
             before = entry["path"]
             refuse_nesting(path, kind, [mine] + other_records(item), entry)
-            entry.update(path=path, **here, moved_from=before, recorded_at=now())
+            entry.update(path=path, **here, moved_from=before, recorded_at=now(), **({"repo": repo} if repo else {}))
             write_record(mine)
             result = {"recorded": path, "kind": kind, "changed": True, "moved_from": before}
             if kind == "backup":
@@ -917,10 +921,20 @@ def is_repository(path):
     """Say whether a repository of its own stands at a path itself, not behind a link, and git answers for it."""
     if not path or type_of(path) != "folder" or real(path) != path or type_of(os.path.join(path, ".git")) != "folder":
         return False
-    if not same_place(git(path, "rev-parse", "--absolute-git-dir").strip(), os.path.join(path, ".git")):
-        return False
-    # Its branches and objects are its own: a file "commondir" in its store would lead git to another one's.
-    return same_place(os.path.join(path, git(path, "rev-parse", "--git-common-dir").strip()), os.path.join(path, ".git"))
+    return not another_store(path, os.path.join(path, ".git"))
+
+
+def another_store(path, own):
+    """The store that git answers from for a repository, if it is not the one that is meant; or nothing.
+
+    It is another where git finds a repository further up, and where a file "commondir" in the store leads to the
+    branches and objects of another one.
+    """
+    for question in ("--absolute-git-dir", "--git-common-dir"):
+        store = os.path.join(path, git(path, "rev-parse", question).strip())
+        if not same_place(store, own):
+            return store
+    return ""
 
 
 def borrows(repo):
@@ -1026,8 +1040,8 @@ def repository_work(path, refs, bare=False):
     own = path if bare else os.path.join(path, ".git")
     if type_of(own) != "folder":
         return ["it is a worktree of another repository (git worktree list there)"]
-    store = git(path, "rev-parse", "--absolute-git-dir").strip()
-    if not same_place(store, own):
+    store = another_store(path, own)
+    if store:
         raise Unknown("git does not take " + own + " for its store and answers for " + store + " instead")
     if not bare:
         own_work_tree(path)
@@ -1354,6 +1368,8 @@ def guard_faults(guard):
     paths = again["paths"]
     if len(paths) != 1 or paths[0]["action"] != "remove checkout":
         return [paths[0].get("reason", "it is not recorded as this item's checkout any more") if paths else "it is not recorded for this item any more"]
+    if (paths[0]["repo"], paths[0]["branch"]) != (guard.get("repo"), guard.get("branch")):
+        return ["its record names another repository or branch by now than the one that it was judged against: run the command again"]
     return []
 
 
@@ -1386,7 +1402,7 @@ def _clean(item, idle_sessions, helpers, discard_ignored, main_branch, dry_run, 
             continue
         if action == "remove checkout":
             # Its removal belongs to the machine that has the repository: it is handed the guard for the last look.
-            checkouts.append({"path": path, "kind": "checkout", "bytes": one["bytes"], "repo": one.get("repo"), "branch": one.get("branch"), "guard": {"item": item, "path": path, **{key: identity(path)[key] for key in ("dev", "ino", "born")}, **options}})
+            checkouts.append({"path": path, "kind": "checkout", "bytes": one["bytes"], "repo": one.get("repo"), "branch": one.get("branch"), "guard": {"item": item, "path": path, "repo": one.get("repo"), "branch": one.get("branch"), **{key: identity(path)[key] for key in ("dev", "ino", "born")}, **options}})
             continue
         if dry_run:
             deleted.append({"path": path, "kind": one["kind"], "bytes": one["bytes"], "would": action})
