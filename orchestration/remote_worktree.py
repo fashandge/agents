@@ -83,8 +83,8 @@ def inspect():
     seen["mark"] = {key: git("config", "--local", "remoteworktree." + key, nothing=(1,)).strip() for key in ("item", "package", "branch")}
     seen["head"] = git("rev-parse", "--verify", "--quiet", "HEAD", nothing=(1,)).strip()
     seen["head_branch"] = git("symbolic-ref", "--short", "--quiet", "HEAD", nothing=(1,)).strip()
-    refs = git("for-each-ref", "--format=%(objectname) %(refname)").splitlines()  # every ref: notes and copies too
-    seen["refs"] = {name: commit for commit, name in (line.split(" ", 1) for line in refs) if name != "refs/stash"}
+    refs = git("for-each-ref", "--format=%(objectname) %(refname)").split("\n")  # every ref: notes and copies too
+    seen["refs"] = {name: commit for commit, name in (line.split(" ", 1) for line in refs if line) if name != "refs/stash"}
     # By its ref too: without a reflog the list is empty, and the stash is still there.
     seen["stashes"] = len(git("stash", "list").splitlines()) or int(bool(git("rev-parse", "--verify", "--quiet", "refs/stash", nothing=(1,)).strip()))
     seen["worktrees"] = git("worktree", "list", "--porcelain").count("worktree ")
@@ -342,10 +342,13 @@ def remove(
     if here is not None:
         if not _is_in(repo, here, main_branch):
             faults.append(f"{branch} of {repo} is not in its {main_branch}")
-        if f"branch refs/heads/{branch}" in _git(repo, "worktree", "list", "--porcelain").splitlines():
+        if f"branch refs/heads/{branch}" in _git(repo, "worktree", "list", "--porcelain").split("\n"):
             faults.append(f"{branch} is checked out in a worktree of {repo}")
     if faults:
         raise refuse(f"nothing was deleted, {seen['path']} on {host} has: " + "; ".join(faults))
+    # The look at the host took its time: what was asked here has to have come from the repository that is meant.
+    if not item_cleanup_host.is_repository(str(repo)) or item_cleanup_host.same_object(judged, item_cleanup_host.store_of(str(repo))) is not True:
+        raise refuse(f"nothing was deleted: {repo} is another repository by now than at the beginning, run the command again")
     if guard is not None and guard.get("path") != seen["path"]:
         raise refuse(f"nothing was deleted: the cleanup judged {guard.get('path')}, and this removal is of {seen['path']} on {host}")
     if dry_run:

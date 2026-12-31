@@ -314,7 +314,8 @@ def main(argv: list[str] | None = None) -> int:
     except handoff.HandoffError as exc:
         print(f"item_cleanup: {exc}", file=sys.stderr)
         return exc.exit_code
-    print(as_text(args.action, result) if args.text else json.dumps(result, ensure_ascii=False))
+    said = as_text(args.action, result) if args.text else json.dumps(result, ensure_ascii=False)
+    print(said.encode("utf-8", "backslashreplace").decode("utf-8"))  # a file name need not be text
     return 0
 
 

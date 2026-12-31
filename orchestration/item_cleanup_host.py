@@ -91,21 +91,35 @@ def real(path):
         raise Unknown("where " + path + " really is cannot be looked at: " + str(exc))
 
 
-def mount_points():
-    """Where something is mounted on this machine: paths.  A folder can be mounted a second time inside another one of the
-    same disk (Linux, mount --bind), which no device number shows: what is in it is somewhere else too."""
+def lines_of(text):
+    """The lines of a program's output.  Not splitlines, which also ends a line at rare characters that a name can have."""
+    return [line for line in text.split("\n") if line]
+
+
+def mounts():
+    """What is mounted on this machine: (place, whether it shows only a part of its file system).
+
+    A folder can be mounted a second time somewhere else on the same disk (Linux, mount --bind), which no device number
+    shows: what is in it then has two paths.
+    """
     if sys.platform == "darwin":
-        lines = run(["/sbin/mount"]).stdout.splitlines()
-        found = [match[1] for match in (re.search(r" on (/.*) \([^()]*\)$", line) for line in lines) if match]
+        found = [(match[1], False) for match in (re.search(r" on (/.*) \([^()]*\)$", line) for line in lines_of(run(["/sbin/mount"]).stdout)) if match]
     else:
         try:
-            with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as lines:
-                found = [re.sub(r"\\([0-7]{3})", lambda code: chr(int(code[1], 8)), line.split()[4]) for line in lines]
+            with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape", newline="\n") as text:
+                fields = [line.split(" ") for line in lines_of(text.read())]  # only the plain space parts them; others are written \040
+            found = [(re.sub(r"\\([0-7]{3})", lambda code: chr(int(code[1], 8)), one[4]), one[3] != "/") for one in fields]
         except (OSError, IndexError) as exc:
             raise Unknown("what is mounted on this machine cannot be looked at: " + str(exc))
-    if "/" not in found:  # it always is: the list was not understood
+    if "/" not in [place for place, _ in found]:  # it always is: the list was not understood
         raise Unknown("what is mounted on this machine cannot be looked at")
     return found
+
+
+def in_a_second_place(path):
+    """Say whether a path leads through a folder that is mounted there from somewhere else on the same disk."""
+    around = [(len(place), number, part) for number, (place, part) in enumerate(mounts()) if under(path, place)]
+    return max(around)[2]
 
 
 def everything_in(top):
@@ -118,7 +132,7 @@ def everything_in(top):
         raise Unknown(top + " could not be read, so what is in it is not known")
     if type_of(top) != "folder":
         return
-    mounted = [path for path in mount_points() if under(path, top)]
+    mounted = [place for place, _ in mounts() if under(place, top)]
     if mounted:
         raise Unknown(mounted[0] + " in it is on another file system or a second place of another folder: something is mounted there")
     own, pending = device(top), [top]
@@ -197,7 +211,7 @@ def now():
 
 def run(argv, cwd=None, timeout=120):
     try:
-        return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, env=ENVIRONMENT, timeout=timeout)
+        return subprocess.run(argv, cwd=cwd, capture_output=True, encoding="utf-8", errors="surrogateescape", env=ENVIRONMENT, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as exc:
         raise Unknown(argv[0] + " failed: " + str(exc))
 
@@ -391,6 +405,8 @@ def checked_path(path):
     if real(path) != path:
         raise Refused(path + " is reached through a link, it is really " + real(path) + ": record the real path")
     path = canonical(path)  # as the file system spells it, whatever case the caller wrote
+    if in_a_second_place(path):
+        raise Refused(path + " leads through a folder that is mounted there from somewhere else: record the thing where it really is")
     if ".git" in path.split(os.sep):
         raise Refused(path + " lies inside a .git folder")
     own = home()
@@ -752,6 +768,8 @@ def state_of(entry):
     try:
         if seen["is_link"] or real(entry["path"]) != entry["path"]:
             return "reached through a link now"
+        if in_a_second_place(entry["path"]):
+            return "reached through a folder that is mounted there from somewhere else now"
     except Unknown as exc:
         return "not to be looked at now (" + str(exc) + ")"
     same = same_object(entry, seen)
@@ -771,7 +789,7 @@ def processes():
     if done.returncode:
         raise Unknown("ps failed: " + done.stderr.strip())
     found = {}
-    for line in done.stdout.splitlines():
+    for line in lines_of(done.stdout):
         fields = line.split(None, 8)
         if len(fields) < 9:
             continue
@@ -796,7 +814,7 @@ def open_files():
     if done.returncode or not done.stdout.startswith("p"):
         raise Unknown("lsof failed (" + str(done.returncode) + "): " + done.stderr.strip()[:200])
     found, unseen, pid, name, descriptor = {}, {}, None, "", None
-    for line in done.stdout.splitlines():
+    for line in lines_of(done.stdout):
         if line.startswith("p"):
             pid = int(line[1:])
             found[pid] = {"cwd": None, "open": []}
@@ -1002,7 +1020,7 @@ def loose_refs(path, refs):
     head = git(path, "rev-parse", "--verify", "--quiet", "HEAD", nothing=(1,)).strip()
     if head:
         names["HEAD"] = head
-    for line in git(path, "for-each-ref", "--format=%(objectname) %(refname)").splitlines():
+    for line in lines_of(git(path, "for-each-ref", "--format=%(objectname) %(refname)")):
         commit, name = line.split(" ", 1)
         if name != "refs/stash":
             names[name] = commit
@@ -1619,4 +1637,4 @@ def main():
         result = {"refused": str(exc)}
     except (Unknown, OSError) as exc:
         result = {"unknown": str(exc)}
-    print(json.dumps(result, ensure_ascii=False))
+    print(json.dumps(result))  # plain ASCII, so that a name that is no text does not lose the answer

@@ -1732,7 +1732,8 @@ def test_a_branch_stays_if_the_machine_is_not_settled_any_more_when_its_turn_com
 
 
 @pytest.mark.parametrize("listed, found", [
-    ("22 1 8:1 / / rw - xfs /dev/sda rw\n23 22 8:1 /home/x /top/scratch/live\\040data rw - xfs /dev/sda rw\n", ["/", "/top/scratch/live data"]),
+    ("22 1 8:1 / / rw - xfs /dev/sda rw\n23 22 8:1 /home/x /top/scratch/live\\040data rw - xfs /dev/sda rw\n", [("/", False), ("/top/scratch/live data", True)]),
+    ("22 1 8:1 / / rw - xfs /dev/sda rw\n23 22 8:1 /home/a\u00a0b\u2028c /top/scratch/live rw - xfs /dev/sda rw\n", [("/", False), ("/top/scratch/live", True)]),
     ("nothing of the kind\n", None),
 ])
 def test_on_linux_the_mounts_are_read_from_the_system(monkeypatch, listed, found):
@@ -1744,9 +1745,9 @@ def test_on_linux_the_mounts_are_read_from_the_system(monkeypatch, listed, found
     monkeypatch.setattr(builtins, "open", lambda name, *arguments, **options: io.StringIO(listed) if name == "/proc/self/mountinfo" else real(name, *arguments, **options))
     if found is None:
         with pytest.raises(host_part.Unknown):
-            host_part.mount_points()
+            host_part.mounts()
     else:
-        assert host_part.mount_points() == found
+        assert host_part.mounts() == found
 
 
 def test_a_folder_that_is_mounted_a_second_time_in_the_scratch_folder_keeps_it(mac, monkeypatch):
@@ -1754,10 +1755,47 @@ def test_a_folder_that_is_mounted_a_second_time_in_the_scratch_folder_keeps_it(m
     second = scratch / "live"
     second.mkdir()
     (second / "table.db").write_text("the live data itself, by a second path\n")
-    assert "/" in host_part.mount_points()
-    monkeypatch.setattr(host_part, "mount_points", lambda: ["/", str(second)])
+    assert ("/", False) in host_part.mounts()
+    monkeypatch.setattr(host_part, "mounts", lambda: [("/", False), (str(second), True)])
     result = clean()
     assert (second / "table.db").exists() and "something is mounted there" in kept(result)[str(scratch)] and str(trial) in deleted(result)
+
+
+def test_a_backup_that_is_recorded_through_a_second_mount_stops_everything(mac, monkeypatch):
+    """scratch/data is mounted at "other" too, and a backup there was recorded: by its path it lies in no recorded folder."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    other = mac.live / "other"
+    other.mkdir()
+    (other / "save.db").write_text("a backup\n")
+    disk = mac.live / "disk"
+    disk.mkdir()
+    (disk / "save.db").write_text("a backup on a disk of its own\n")
+    assert record("dates", other / "save.db", "backup")["changed"]
+    monkeypatch.setattr(host_part, "mounts", lambda: [("/", False), (str(other), True), (str(disk), False)])
+    assert "mounted there from somewhere else now" in deletes_nothing()
+    status, said = record("dates", other / "save.db", "backup")
+    assert status == 2 and "record the thing where it really is" in said
+    assert call("forget", "dates", other / "save.db")["changed"]
+    assert record("dates", disk / "save.db", "backup")["changed"]  # a whole disk is no second place
+    assert str(worktree) in deleted(clean())
+
+
+def test_a_name_with_rare_characters_does_not_shift_what_is_read(mac):
+    """A branch may have a character in its name that Python takes for the end of a line."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    clone = clone_in(mac, scratch)
+    commit(clone, "only-here.txt")
+    git(clone, "branch", "a\u2028b")
+    git(clone, "reset", "--quiet", "--hard", "HEAD~1")
+    assert "refs/heads/a\u2028b" in kept(clean())[str(scratch)]
+
+
+def test_an_answer_with_a_name_that_is_no_text_is_still_given(mac, monkeypatch, capsys):
+    folder, worktree, scratch, trial, backup = mac.item()
+    result = {"item": "prices", "dry_run": False, "deleted": [], "kept": [{"path": "/a/\udcff", "kind": "scratch", "bytes": 1, "reason": "x"}], "freed_bytes": 0, "helpers_you_could_name": [], "notes": [], "item_folder": {"path": "/a", "there": True, "not_recorded": []}}
+    monkeypatch.setattr(item_cleanup, "clean", lambda *arguments, **options: result)
+    assert item_cleanup.main(["clean", "prices"]) == 0 and "\\udcff" in capsys.readouterr().out
+    assert item_cleanup.main(["clean", "prices", "--text"]) == 0 and "\\udcff" in capsys.readouterr().out
 
 
 def test_a_branch_that_a_worktree_rebases_is_not_deleted(mac):
@@ -2252,6 +2290,22 @@ def test_another_repository_that_came_while_the_host_deleted_keeps_its_branch(ho
     result = clean("prices", "--remote-host", "oci-box")
     assert "is another repository by now" in [entry for entry in result["deleted"] if entry["kind"] == "checkout"][0]["branch_kept_because"]
     assert "roadmap/prices" in git(repo, "branch")
+
+
+def test_a_repository_that_was_replaced_while_the_host_was_looked_at_removes_nothing(hosted, monkeypatch):
+    repo, folder, checkout, scratch, trial, backup = hosted
+    script = remote_worktree._host_script
+
+    def replace_after(host, action, *arguments, **options):
+        result = script(host, action, *arguments, **options)
+        if action == "inspect" and not (repo.parent / "away").exists():
+            repo.rename(repo.parent / "away")
+            git(repo.parent, "clone", "--quiet", str(repo.parent / "away"), str(repo))
+        return result
+
+    monkeypatch.setattr(remote_worktree, "_host_script", replace_after)
+    result = clean("prices", "--remote-host", "oci-box")
+    assert (checkout / "two").exists() and "is another repository by now than at the beginning" in kept(result)[str(checkout)]
 
 
 def test_a_branch_that_moved_while_the_host_deleted_stays(hosted, monkeypatch):
