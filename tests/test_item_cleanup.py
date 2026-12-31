@@ -398,7 +398,7 @@ def test_ignored_files_go_with_the_worktree_when_told_but_not_a_clone_with_work_
     git(clone, "init", "--quiet", "--initial-branch", "main")
     commit(clone, "work.txt")
     result = clean("prices", "--discard-ignored")
-    assert worktree.exists() and f"{clone} inside it is a repository with work of its own" in kept(result)[str(worktree)]
+    assert worktree.exists() and f"{clone}: a repository with work of its own" in kept(result)[str(worktree)]
     import shutil
 
     shutil.rmtree(clone)
@@ -554,8 +554,8 @@ def test_a_folder_that_is_swapped_while_it_is_looked_at_stays(mac, monkeypatch):
     walk = host_part.repositories_in
     swapped = []
 
-    def swap_then_walk(top, refs):
-        found = walk(top, refs)
+    def swap_then_walk(top, refs, itself=True):
+        found = walk(top, refs, itself)
         if top == str(trial) and not swapped:
             trial.rename(mac.live / "moved-away")
             trial.mkdir()
@@ -603,7 +603,7 @@ def test_an_ignored_folder_where_another_disk_is_mounted_keeps_the_worktree(mac,
     real = host_part.device
     monkeypatch.setattr(host_part, "device", lambda path: 99 if host_part.under(path, str(mounted)) else real(path))
     result = clean("prices", "--discard-ignored")
-    assert (mounted / "theirs.txt").exists() and f"in it, {mounted}: it is on another file system" in kept(result)[str(worktree)]
+    assert (mounted / "theirs.txt").exists() and f"{mounted} in it is on another file system" in kept(result)[str(worktree)]
 
 
 def test_a_record_of_another_item_waits_while_a_cleanup_holds_the_lock(mac):
@@ -830,7 +830,7 @@ def test_a_folder_on_another_file_system_and_one_that_cannot_be_read(mac, monkey
         (scratch / "mounted").mkdir()
         (scratch / "mounted" / "theirs.txt").write_text("on another disk\n")
 
-    stays_whole(mac, mount, "it is on another file system")
+    stays_whole(mac, mount, "in it is on another file system")
     folder, worktree, scratch, trial, backup = mac.item("dates")
     closed = scratch / "closed"
     closed.mkdir()
@@ -857,7 +857,9 @@ REPOSITORIES = {
     "a submodule with work": "it has submodules", "a submodule that was emptied": "it has submodules (lib)",
     "a git store under another name": "it is the git store of a work tree that is elsewhere",
     "a linked worktree": "it is a worktree of another repository", "a .git file that leads nowhere": "it is a worktree of another repository",
-    "a store that git cannot read": "it could not be looked at", "a repository in a folder that a clone ignores": "inside it: ",
+    "a store that git cannot read": "it could not be looked at", "a repository in a folder that a clone ignores": "cache.db: a repository with work of its own",
+    "a clone inside a bare repository": "hidden: a repository with work of its own", "a clone inside a clone's store": "hidden: a repository with work of its own",
+    "a .git folder that is none": "it could not be looked at",
 }
 
 
@@ -884,6 +886,15 @@ def spoil(how, mac, scratch):
         git(mac.repo, "switch", "--quiet", "main")
         clone_in(mac, scratch)
         return git(mac.repo, "branch", "-D", "feature")
+    if how == "a .git folder that is none":
+        return (scratch / "sub" / ".git").mkdir(parents=True)
+    if how.startswith("a clone inside"):
+        if how == "a clone inside a bare repository":
+            around = scratch / "origin.git"
+            git(mac.home, "clone", "--quiet", "--bare", str(mac.repo), str(around))
+        else:
+            around = clone_in(mac, scratch) / ".git"
+        return (clone_in(mac, around, "hidden") / "one").write_text("changed\n")
     clone = clone_in(mac, scratch)
     if how == "notes":
         git(clone, "notes", "add", "-m", "a thought")
@@ -1231,7 +1242,7 @@ def test_forget_names_only_what_it_has_seen_as_the_place_of_a_backup(mac):
     try:
         assert clean()["deleted"] == []
         status, said = call("forget", "prices", backup)
-        assert status == 2 and "lies at" not in said and "could not be read: " + str(closed) in said and "do not record that place" in said
+        assert status == 2 and "lies at" not in said and str(closed) + " in it could not be read" in said and "do not record that place" in said
     finally:
         closed.chmod(0o755)
     status, said = call("forget", "prices", backup)
@@ -1353,7 +1364,52 @@ def test_another_disk_inside_a_git_store_keeps_the_folder(mac, monkeypatch, wher
     real = host_part.device
     monkeypatch.setattr(host_part, "device", lambda path: 99 if str(path) == str(mounted) else real(path))
     result = clean()
-    assert mounted.exists() and f"in it, {mounted}: it is on another file system" in kept(result)[str(scratch)]
+    assert mounted.exists() and f"{mounted} in it is on another file system" in kept(result)[str(scratch)]
+
+
+@pytest.mark.parametrize("call_of", ["listdir", "lstat"])
+def test_one_failed_answer_anywhere_in_a_folder_ends_the_look(mac, monkeypatch, call_of):
+    """Each question of safety goes through one walk: whichever of its answers fails, the folder stays, and forget refuses."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    inner = scratch / "sub"
+    inner.mkdir()
+    lost = inner / "moved.db"
+    backup.rename(lost)
+    real, left = getattr(os, call_of), []
+
+    def failing_once(path=".", *arguments, **options):
+        if left and str(path) == str(inner):
+            left.pop()
+            raise OSError(5, "Input/output error", str(path))
+        return real(path, *arguments, **options)
+
+    monkeypatch.setattr(host_part.os, call_of, failing_once)
+    monkeypatch.setattr(host_part, "size", lambda path: 0)  # what the list shows of a size is no question of safety
+    left.append(1)
+    status, said = call("forget", "prices", backup)
+    assert not left and status == 2 and "not all of this could be read" in said
+    assert record("prices", lost, "backup")["moved_from"] == str(backup)
+    lost.rename(mac.live / "out.db")
+    assert record("prices", mac.live / "out.db", "backup")["changed"]
+    left.append(1)
+    result = clean("prices", "--dry-run")
+    assert not left and "it could not be looked at" in kept(result)[str(scratch)] and str(trial) in deleted(result)
+    assert str(scratch) in deleted(clean())
+
+
+def test_a_git_folder_that_is_none_is_not_answered_for_by_the_repository_around_it(mac):
+    folder, worktree, scratch, trial, backup = mac.item()
+    (trial / "sub" / ".git").mkdir(parents=True)  # below a real repository, which git finds instead
+    with pytest.raises(host_part.Unknown, match="answers for"):
+        host_part.repository_work(str(trial / "sub"), [])
+    assert "answers for" in kept(clean())[str(trial)]
+
+
+def test_a_callers_git_dir_does_not_answer_for_another_repository(mac):
+    code = "import json, os, sys; from agents.orchestration import item_cleanup_host as h; print(json.dumps([k for k in h.ENVIRONMENT if k in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE')]))"
+    root = pathlib.Path(host_part.__file__).resolve().parents[2]
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(root), "GIT_DIR": "/x", "GIT_INDEX_FILE": "/y"})
+    assert json.loads(done.stdout) == [], done.stderr
 
 
 # ---- the second look, with the quick questions last

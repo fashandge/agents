@@ -50,7 +50,8 @@ CACHES = ("__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache")
 LSOF = ("/usr/sbin/lsof", "/usr/bin/lsof")
 HELPER = re.compile(r"(\d+)@(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)")
 MAC_MAIN = "refs/remotes/mac/"  # where a checkout on a host has the main branch of the machine that made it
-ENVIRONMENT = {**os.environ, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
+# Without git's own variables: a caller's GIT_DIR would make every answer that of another repository.
+ENVIRONMENT = {**{key: value for key, value in os.environ.items() if not key.startswith("GIT_")}, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
 
 
 class Refused(Exception):
@@ -61,6 +62,53 @@ class Unknown(Exception):
     """Something could not be looked at.  It is never taken for nothing: what it concerns is protected."""
 
 
+def type_of(path):
+    """What stands at a path: "folder", "file", "link", "other", or None where nothing is.  An error ends the look."""
+    try:
+        mode = os.lstat(path).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise Unknown("what " + path + " is cannot be looked at: " + str(exc))
+    return "folder" if stat.S_ISDIR(mode) else "file" if stat.S_ISREG(mode) else "link" if stat.S_ISLNK(mode) else "other"
+
+
+def real(path):
+    """A path with its links resolved.  Where nothing is, as far as it goes; an error ends the look."""
+    try:
+        return os.path.realpath(path, strict=True)
+    except (FileNotFoundError, NotADirectoryError):
+        return os.path.realpath(path)
+    except OSError as exc:
+        raise Unknown("where " + path + " really is cannot be looked at: " + str(exc))
+
+
+def everything_in(top):
+    """Every folder at and below a path with the names in it, for each question that is about all of a folder.
+
+    It goes everywhere that a deletion would, also into the stores of git; no link is followed.  The first thing that
+    cannot be read, or that lies on another file system, ends the look: whoever asks then does not know.
+    """
+    if type_of(top) != "folder":
+        return
+    own, pending = device(top), [top]
+    while pending:
+        folder = pending.pop()
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError as exc:
+            raise Unknown(folder + " in it could not be read, so what is in it is not known: " + str(exc))
+        for path in [os.path.join(folder, name) for name in names]:
+            kind = type_of(path)
+            if kind is None:
+                raise Unknown(path + " went away while the folder was looked at")
+            if device(path) != own:
+                raise Unknown(path + " in it is on another file system than " + top)
+            if kind == "folder":
+                pending.append(path)
+        yield folder, names
+
+
 def canonical(path):
     """The path as the file system itself spells it: links resolved, and where the file system ignores case, the true case.
 
@@ -68,7 +116,7 @@ def canonical(path):
     Where something is there and its spelling cannot be read, as for a file that may not be opened, that is not
     guessed: the call ends, and nothing is deleted by it.  A path where nothing is comes back as it was given.
     """
-    path = os.path.realpath(path)
+    path = real(path)
     if hasattr(fcntl, "F_GETPATH"):  # macOS, whose file systems usually ignore case
         try:
             descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
@@ -222,7 +270,10 @@ def identity_to_record(path):
 
 def device(path):
     """The file system that a path is on."""
-    return os.lstat(path).st_dev
+    try:
+        return os.lstat(path).st_dev
+    except OSError as exc:
+        raise Unknown("which file system " + path + " is on cannot be looked at: " + str(exc))
 
 
 def size(path):
@@ -296,17 +347,17 @@ def checked_path(path):
     if not os.path.isabs(path):
         raise Refused(path + " is not an absolute path")
     path = os.path.normpath(path)
-    if not os.path.lexists(path):
+    if type_of(path) is None:
         raise Refused(path + " does not exist: record a thing when it is there")
-    if os.path.realpath(path) != path:
-        raise Refused(path + " is reached through a link, it is really " + os.path.realpath(path) + ": record the real path")
+    if real(path) != path:
+        raise Refused(path + " is reached through a link, it is really " + real(path) + ": record the real path")
     path = canonical(path)  # as the file system spells it, whatever case the caller wrote
     if ".git" in path.split(os.sep):
         raise Refused(path + " lies inside a .git folder")
     own = home()
     roots = [own, state_dir(), os.path.join(own, "skills"), os.path.join(own, "dotfiles"), os.path.join(own, "worktrees")]
     projects = os.path.join(own, "projects")
-    if os.path.isdir(projects):
+    if type_of(real(projects)) == "folder":
         roots += [projects] + [os.path.join(projects, name) for name in os.listdir(projects)]
     for root in roots:
         if under(root, path):
@@ -324,14 +375,14 @@ def _record(item, path, kind, repo, branch, note):
     if kind not in KINDS:
         raise Refused("the kind " + repr(kind) + " is not one of " + ", ".join(KINDS))
     path = checked_path(path)
-    is_clone = os.path.isdir(os.path.join(path, ".git"))
-    is_worktree = os.path.isfile(os.path.join(path, ".git"))
+    is_clone = type_of(os.path.join(path, ".git")) == "folder"
+    is_worktree = type_of(os.path.join(path, ".git")) == "file"
     if kind in ("worktree", "checkout") and not (repo and branch):
         raise Refused("a " + kind + " is recorded with --repo and --branch: the repository that it belongs to, and the item's branch")
     if kind == "worktree" and not is_worktree:
         raise Refused(path + " is not a git worktree (git worktree add): its .git is not a file")
     if kind == "worktree":
-        common = os.path.realpath(os.path.join(path, git(path, "rev-parse", "--git-common-dir").strip()))
+        common = real(os.path.join(path, git(path, "rev-parse", "--git-common-dir").strip()))
         if canonical(common) != os.path.join(canonical(os.path.expanduser(repo)), ".git"):
             raise Refused(path + " is a worktree of " + os.path.dirname(common) + ", not of " + repo)
         repo = canonical(os.path.expanduser(repo))
@@ -436,7 +487,7 @@ def backup_in_a_recorded_folder(path, records):
 
 def spelled_the_same(recorded, path):
     """Say whether a recorded path is this path in another spelling, on a file system that ignores case."""
-    return not surely_gone(recorded) and os.path.realpath(recorded) == recorded and canonical(recorded) == path
+    return not surely_gone(recorded) and real(recorded) == recorded and canonical(recorded) == path
 
 
 def is_recorded_object(entry, seen):
@@ -505,24 +556,20 @@ def named_by_others(own, path, records):
 
 
 def lies_now(entry, records):
-    """Where the object of a record was found in the recorded folders of any item, and what could not be read there."""
+    """Where the object of a record was found in the recorded folders of any item, and which of them were not looked at whole."""
     found, unread = [], []
     for one in records:
         for other in one["paths"]:
-            if other["kind"] == "backup" or surely_gone(other["path"]):
+            if other["kind"] == "backup":
                 continue
-            top = other["path"]
-            below = os.walk(top, followlinks=False, onerror=lambda error: unread.append(error.filename)) if os.path.isdir(top) else ()
-            for paths in [[top], *([os.path.join(root, name) for name in folders + files] for root, folders, files in below)]:
-                for path in paths:
-                    try:
-                        if os.lstat(path).st_ino == entry.get("ino") and same_object(entry, identity(path)) is not False and path not in found:
-                            found.append(path)
-                    except (FileNotFoundError, NotADirectoryError):
-                        pass
-                    except OSError:
-                        unread.append(path)
-    return sorted(found), sorted(set(unread))
+            try:
+                paths = [other["path"]] if type_of(other["path"]) else []
+                for folder, names in everything_in(other["path"]):
+                    paths += [os.path.join(folder, name) for name in names]
+                found += [path for path in paths if path not in found and os.lstat(path).st_ino == entry.get("ino") and same_object(entry, identity(path)) is not False]
+            except (Unknown, OSError) as exc:
+                unread.append(other["path"] + " (" + str(exc) + ")")
+    return sorted(found), unread
 
 
 def the_one(entries, made, key, option, path, records):
@@ -558,8 +605,8 @@ def the_one(entries, made, key, option, path, records):
             )
         if unread:
             raise Refused(
-                path + " keeps this record: whether its thing lies in a recorded folder is not known, because this could not be "
-                "read: " + ", ".join(unread[:3]) + ". Make that readable and call again; do not record that place as the thing"
+                path + " keeps this record: whether its thing lies in a recorded folder is not known, because not all of this could "
+                "be read: " + "; ".join(unread[:3]) + ". Make that readable and call again; do not record that place as the thing"
             )
     return entry
 
@@ -659,8 +706,11 @@ def state_of(entry):
         return "gone"
     except OSError as exc:
         return "not to be looked at now (" + str(exc) + ")"
-    if seen["is_link"] or os.path.realpath(entry["path"]) != entry["path"]:
-        return "reached through a link now"
+    try:
+        if seen["is_link"] or real(entry["path"]) != entry["path"]:
+            return "reached through a link now"
+    except Unknown as exc:
+        return "not to be looked at now (" + str(exc) + ")"
     same = same_object(entry, seen)
     if same is None:
         return "not known to be the recorded object (the time when it was made cannot be compared)"
@@ -872,7 +922,7 @@ def not_judged(path, bare=False):
     if bare:
         return reasons
     store = git(path, "rev-parse", "--absolute-git-dir").strip()
-    unfinished = [name for name in UNFINISHED if os.path.lexists(os.path.join(store, name))]
+    unfinished = [name for name in UNFINISHED if type_of(os.path.join(store, name))]
     if unfinished:
         reasons.append("a git operation in it is not finished (" + ", ".join(unfinished) + ")")
     hidden = [entry[2:] for entry in git(path, "ls-files", "-v", "-z").split("\0") if entry and (entry[0].islower() or entry[0] == "S")]
@@ -894,11 +944,11 @@ def submodules(path):
     store = done.stdout.strip()
     try:
         inside = os.listdir(os.path.join(store, "modules"))
-    except (FileNotFoundError, NotADirectoryError):
+    except (FileNotFoundError, NotADirectoryError):  # none, for certain
         inside = []
     except OSError as exc:
         raise Unknown("the git folder of " + path + " cannot be read: " + str(exc))
-    if inside or os.path.lexists(os.path.join(path, ".gitmodules")):
+    if inside or type_of(os.path.join(path, ".gitmodules")):
         return "it has submodules (" + (", ".join(sorted(inside)[:3]) or ".gitmodules") + "), which the cleanup does not judge: remove it by hand"
     return None
 
@@ -906,17 +956,17 @@ def submodules(path):
 def repository_work(path, refs, bare=False):
     """Say what a repository holds of its own; an empty list means that it may go with the folder around it."""
     work = []
-    if not bare and os.path.isfile(os.path.join(path, ".git")):
+    own = path if bare else os.path.join(path, ".git")
+    if type_of(own) != "folder":
         return ["it is a worktree of another repository (git worktree list there)"]
+    store = git(path, "rev-parse", "--absolute-git-dir").strip()
+    if not same_place(store, own):
+        raise Unknown("git does not take " + own + " for its store and answers for " + store + " instead")
     work += not_judged(path, bare)
     if not bare:
         changed = [entry for entry in git(path, "status", "--porcelain", "-z", "--untracked-files=normal", "--no-renames").split("\0") if entry]
         if changed:
             work.append(str(len(changed)) + " file(s) changed or unknown to git")
-        # What its own status does not report: a repository in a folder that it ignores, and the work in a submodule.
-        nested = repositories_below(path, refs)
-        if nested:
-            work.append("inside it: " + "; ".join(inside + " (" + why + ")" for inside, why in sorted(nested.items())))
     # A stash is a ref of the repository, with or without a work tree: a bare repository keeps the one that a
     # worktree of it made.
     if git(path, "rev-parse", "--verify", "--quiet", "refs/stash", nothing=(1,)).strip():
@@ -938,37 +988,39 @@ def repository_store(path, names):
     """
     if not {"HEAD", "objects", "refs"} <= set(names):
         return None
-    done = run(["git", "-C", path, "rev-parse", "--is-bare-repository"])
+    done = run(["git", "--git-dir", path, "rev-parse", "--is-bare-repository"])
     if done.returncode:
         raise Unknown("it looks like a git store, and git cannot read it: " + done.stderr.strip())
     return "bare" if done.stdout.strip() == "true" else "of a work tree elsewhere"
 
 
-def repositories_in(top, refs):
-    """Walk a folder that would be deleted with what is in it, and return what must stay: path -> reason.
+def repositories_in(top, refs, itself=True):
+    """The repositories at and below a path that hold something of their own: reasons why it must stay.
 
-    A repository in each of its forms, if it holds work of its own.  No link is followed.  The walk does not go into a
-    repository: what is in it is judged by its own git.  What cannot be read is ``not_all_seen``'s to find.
+    They are looked for everywhere that a deletion would go: in folders that a repository around them ignores, in
+    caches, in submodules and in the stores of git.  ``itself=False`` leaves out the repository at the path, which is
+    a recorded worktree or checkout and has questions of its own.
     """
-    stay = {}
-    for root, folders, files in os.walk(top, followlinks=False):
+    reasons = []
+    for folder, names in everything_in(top):
+        if folder == top and not itself:
+            continue
         try:
-            if ".git" in folders or ".git" in files:
-                work = repository_work(root, refs)
-                folders[:] = []
+            if ".git" in names:
+                work = repository_work(folder, refs)
+            elif os.path.basename(folder) == ".git":
+                continue  # the store of the repository around it, which is judged there
             else:
-                store = repository_store(root, folders + files)
+                store = repository_store(folder, names)
                 if store is None:
                     continue
                 # A store that is not bare belongs to a work tree somewhere else: that one would be left without it.
-                work = repository_work(root, refs, bare=True) if store == "bare" else ["it is the git store of a work tree that is elsewhere"]
-                folders[:] = []
-        except Unknown as exc:
+                work = repository_work(folder, refs, bare=True) if store == "bare" else ["it is the git store of a work tree that is elsewhere"]
+        except (Unknown, OSError) as exc:
             work = ["it could not be looked at: " + str(exc)]
-            folders[:] = []
         if work:
-            stay[root] = "a repository with work of its own: " + "; ".join(work)
-    return stay
+            reasons.append(("" if folder == top else "in it, " + folder + ": ") + "a repository with work of its own: " + "; ".join(work))
+    return reasons
 
 
 # ---- the look at one item
@@ -983,26 +1035,11 @@ def ignored_in(path, caches=False):
     ]
 
 
-def repositories_below(path, refs):
-    """What must stay inside a work tree that goes whole: path -> reason.
-
-    Every folder below it is walked, not only what git ignores there: a repository with work of its own can sit among
-    the ignored files, among Python's caches, and as a submodule among the tracked ones, whose work the outer
-    status does not show.
-    """
-    stay = {}
-    for name in sorted(os.listdir(path)):
-        whole = os.path.join(path, name)
-        if name != ".git" and os.path.isdir(whole) and not os.path.islink(whole):
-            stay.update(repositories_in(whole, refs))
-    return stay
-
-
 def worktree_faults(entry, main_branch, discard_ignored, refs):
     """Say why a recorded git worktree must stay; an empty list means that git may remove it."""
     path, repo, branch = entry["path"], entry.get("repo"), entry.get("branch")
     faults = []
-    if not os.path.isfile(os.path.join(path, ".git")):
+    if type_of(os.path.join(path, ".git")) != "file":
         return ["it is not a git worktree any more"]
     if not repo or not os.path.isdir(repo):
         return ["its repository " + str(repo) + " is not there"]
@@ -1024,9 +1061,6 @@ def worktree_faults(entry, main_branch, discard_ignored, refs):
             "files that git ignores, which --discard-ignored would delete: "
             + ", ".join(name + " (" + str(size(os.path.join(path, name))) + " bytes)" for name in ignored[:8])
         )
-    # git removes a worktree with everything that it ignores there, caches too: a repository among it must hold nothing.
-    for inside, reason in sorted(repositories_below(path, refs).items()):
-        faults.append(inside + " inside it is " + reason)
     return faults
 
 
@@ -1037,18 +1071,11 @@ def work_of_a_repository(path):
     It is disposable there only if git ignores it: a file in it that git tracks, or does not ignore, is that
     repository's work, and deleting it would lose a change that nobody committed.
     """
-    where = path if os.path.isdir(path) and not os.path.islink(path) else os.path.dirname(path)
+    where = os.path.dirname(path)  # what the path itself is, a repository too, is asked elsewhere
     # Whether a repository is around it is seen in the folders above, not asked of git: git also fails where a
     # repository is, with an owner or a state that it does not like, and that must not read as "none".
     above = where
-    while True:
-        try:
-            os.lstat(os.path.join(above, ".git"))
-            break
-        except (FileNotFoundError, NotADirectoryError):
-            pass
-        except OSError as exc:
-            raise Unknown("whether " + above + " is a repository cannot be looked at: " + str(exc))
+    while type_of(os.path.join(above, ".git")) is None:
         parent = os.path.dirname(above)
         if parent == above:
             return []  # no work tree around it
@@ -1057,8 +1084,8 @@ def work_of_a_repository(path):
     if done.returncode:
         raise Unknown("there is a .git in " + above + ", and git does not say which repository " + where + " belongs to: " + done.stderr.strip())
     top = canonical(done.stdout.strip())
-    if top == path:
-        return []
+    if not same_place(top, above):
+        raise Unknown("git does not take " + above + " for a repository and answers for " + top + " instead")
     faults = []
     tracked = [name for name in git(top, "ls-files", "-z", "--", path).split("\0") if name]
     if tracked:
@@ -1136,32 +1163,6 @@ def stop_reason(open_records):
     )
 
 
-def not_all_seen(top):
-    """What in a folder that would go cannot be read or lies on another file system: path -> reason.
-
-    Every folder is walked, also the stores of git, which no other question goes into.
-    """
-    found = {}
-    if os.path.islink(top) or not os.path.isdir(top):
-        return found
-    own = device(top)
-
-    def unreadable(error):
-        found[error.filename or top] = "it could not be read, so what is in it is not known: " + str(error)
-
-    for root, folders, files in os.walk(top, followlinks=False, onerror=unreadable):
-        for path in [os.path.join(root, name) for name in folders + files]:
-            try:
-                if device(path) != own:
-                    found[path] = "it is on another file system than " + top
-            except (FileNotFoundError, NotADirectoryError):
-                pass
-            except OSError as exc:
-                found[path] = "it could not be looked at: " + str(exc)
-        folders[:] = [name for name in folders if os.path.join(root, name) not in found]
-    return found
-
-
 def slow_faults(entry, main_branch, discard_ignored, refs, users):
     """The questions that ask the processes, git and every folder below: (why the path stays, helpers that could be named)."""
     path, kind, reasons, could = entry["path"], entry["kind"], [], []
@@ -1172,18 +1173,15 @@ def slow_faults(entry, main_branch, discard_ignored, refs, users):
     except Unknown as exc:
         reasons.append("the look at the processes failed: " + str(exc))
     try:
-        reasons += ["in it, " + where + ": " + why for where, why in sorted(not_all_seen(path).items())]
-        inside = {}
         if kind == "worktree":
             reasons += worktree_faults(entry, main_branch, discard_ignored, refs)
-        elif kind == "checkout":
-            # Its files, stashes and every ref are remote_worktree's to judge, against the machine that made it.
-            inside = repositories_below(path, refs)
-        else:
+        elif kind in EMPTIED:
             reasons += work_of_a_repository(path)
-            if os.path.isdir(path) and not os.path.islink(path):
-                inside = repositories_in(path, refs)
-        reasons += [("" if where == path else "in it, " + where + ": ") + why for where, why in sorted(inside.items())]
+        # A checkout's files, stashes and every ref are remote_worktree's to judge, against the machine that made it.
+    except (Unknown, OSError) as exc:
+        reasons.append("it could not be looked at: " + str(exc))
+    try:
+        reasons += repositories_in(path, refs, itself=kind in EMPTIED)
     except (Unknown, OSError) as exc:
         reasons.append("it could not be looked at: " + str(exc))
     return reasons, could
@@ -1211,7 +1209,7 @@ def guard_faults(guard):
 
 
 def delete_whole(path):
-    if os.path.isdir(path) and not os.path.islink(path):
+    if type_of(path) == "folder":
         shutil.rmtree(path)
     else:
         os.unlink(path)
@@ -1359,7 +1357,7 @@ def folder_faults(item, idle_sessions=(), helpers=(), herdr="herdr"):
     folder = os.path.join(home(), "worktrees", item)
     faults = []
     try:
-        records = other_records(item) + ([read_record(item)] if os.path.exists(record_file(item)) else [])
+        records = other_records(item) + ([read_record(item)] if type_of(record_file(item)) else [])
         open_records = not_settled(item, records)
         if open_records:
             faults.append(stop_reason(open_records))

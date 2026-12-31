@@ -28,6 +28,8 @@ elif command == ["pane", "list"]:
     agents = json.loads((state / "agents.json").read_text())
     print(json.dumps({{"result": {{"panes": [{{"pane_id": agent["pane_id"]}} for agent in agents]}}}}))
 elif command == ["pane", "process-info"]:
+    with open(state / "looks", "a") as looks:
+        looks.write("x")
     print(json.dumps({{"result": {{"process_info": {{"foreground_process_group_id": int((state / "pid").read_text())}}}}}}))
 elif command == ["agent", "prompt"]:
     with open(state / "sent", "a") as sent:
@@ -243,10 +245,14 @@ def test_a_host_that_restarted_resumes_the_worker_in_a_new_terminal(run, host, t
     """After a restart herdr gives the pane a new terminal and the session a new process; the pane ID may stay."""
     import threading
 
-    child = subprocess.Popen(["sleep", "30"])
+    child = subprocess.Popen(["sleep", "60"])
+    looks = host.state / "looks"
     try:
         def restart():
-            time.sleep(2)  # the wait has found the worker and looks at it by then
+            # Only once the wait has found the worker and looks at it again and again, however slow the machine is.
+            until = time.monotonic() + 30
+            while (not looks.exists() or looks.stat().st_size < 4) and time.monotonic() < until:
+                time.sleep(0.05)
             host.down()
             host.agents(record(cwd=str(host.log.parent), terminal_id="term_after", agent_status="idle"))
             host.pid(child.pid)
