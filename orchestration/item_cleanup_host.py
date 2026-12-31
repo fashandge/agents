@@ -1374,9 +1374,15 @@ def look(item, idle_sessions=(), helpers=(), discard_ignored=False, main_branch=
             judged.append({**one, "action": {"worktree": "remove worktree", "checkout": "remove checkout"}.get(kind, "delete")})
     if only is None:
         checkouts_go_last(judged)
+    # The last word: whoever reads this answer reads one that agrees with itself.
+    open_records = not_settled(item, records)
+    if open_records:
+        for one in judged:
+            if one["action"] not in ("keep", "gone"):
+                one.update(action="keep", reason=stop_reason(open_records))
     return {
         "item": item, "paths": judged, "helpers_you_could_name": candidates, "notes": users.notes if not users.failed else [users.failed],
-        "stopped": bool(not_settled(item, records)),
+        "stopped": bool(open_records),
     }
 
 

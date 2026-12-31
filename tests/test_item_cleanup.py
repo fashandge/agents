@@ -1819,6 +1819,24 @@ def test_a_clone_is_still_judged_against_the_repository_of_a_worktree_that_went_
     assert str(scratch) in deleted(clean())
 
 
+def test_a_backup_that_goes_missing_after_a_path_was_judged_still_keeps_that_path(mac, monkeypatch):
+    """The look's last question finds it: then none of its judgments is a deletion, in the plan, before a deletion and on a host."""
+    folder, worktree, scratch, trial, backup = mac.item()
+    (folder / "host").mkdir()
+    checkout = clone_in(mac, folder / "host", "shop")
+    record("prices", checkout, "checkout", "--repo", str(mac.repo), "--branch", "roadmap/prices")
+    guard = {"item": "prices", "path": str(checkout), "repo": str(mac.repo), "branch": "roadmap/prices", **{key: host_part.identity(str(checkout))[key] for key in ("dev", "ino", "born")}}
+    assert host_part.guard_faults(guard) == []
+    real = host_part.named_by_others
+    monkeypatch.setattr(host_part, "named_by_others", lambda *arguments: (backup.exists() and backup.rename(scratch / "moved.db"), real(*arguments))[1])
+    assert BLOCKED in host_part.guard_faults(guard)[0]
+    (scratch / "moved.db").rename(backup)
+    found = host_part.look("prices", only=str(scratch))
+    assert found["stopped"] and [one["action"] for one in found["paths"]] == ["keep"]
+    (scratch / "moved.db").rename(backup)
+    assert clean()["deleted"] == [] and (scratch / "moved.db").exists() and worktree.exists()
+
+
 def test_the_order_of_the_records_decides_nothing(mac):
     folder, worktree, scratch, trial, backup = mac.item()
     clone_in(mac, scratch)
