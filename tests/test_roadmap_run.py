@@ -304,12 +304,29 @@ def test_a_codex_orchestrator_holds_a_run_and_is_never_typed_into(run):
     assert roadmap_run.claim(roadmap, world=world)["done"] == "claimed"
     restart(world, pid=200, agent="codex", status="working")
     assert woken(world)["action"] == "nothing: the session works"
-    world.panes["w1:p1"]["agent_status"] = "idle"  # with an input line that looks empty
+    world.panes["w1:p1"]["agent_status"] = "blocked"
+    said = woken(world)
+    assert said["action"] == "told the user" and "stands at a dialog" in said["message"] and "then type any line there" in said["message"]
+    assert woken(world)["action"] == "nothing: the user was told"
+    world.panes["w1:p1"]["agent_status"] = "idle"  # the dialog is answered; the input line looks empty
     said = woken(world)
     assert said["action"] == "told the user" and "runs on codex" in said["message"] and "type any line into tab" in said["message"]
-    assert woken(world)["action"] == "nothing: the user was told" and world.typed == [] and len(world.told) == 1
+    assert woken(world)["action"] == "nothing: the user was told" and world.typed == [] and len(world.told) == 2
     assert roadmap_run.claim(roadmap, world=world)["done"] == "taken up again after a resume"  # as step 1 says
     assert woken(world)["action"] == "nothing: the holder is alive"
+
+
+@pytest.mark.parametrize("agent", ["codex", "claude"])
+def test_a_notice_names_the_tab_where_the_session_is_now(run, monkeypatch, agent):
+    """Resumed by hand somewhere else: the tab of the claim may hold another session by now."""
+    world, roadmap = run
+    world.panes["w1:p1"]["agent"] = agent
+    roadmap_run.claim(roadmap, world=world)
+    restart(world, pid=200, agent=agent, pane="w2:p7", tab_id="w2:t5", status="blocked")
+    world.pane("w1:p1", session=OTHER, pid=300)
+    monkeypatch.setattr(world, "tab_label", lambda tab_id: {"w2:t5": "somewhere else"}.get(tab_id, "0.run"))
+    said = woken(world)["message"]
+    assert "tab somewhere else (pane w2:p7)" in said and "0.run" not in said
 
 
 def test_a_screen_without_a_recognised_input_line_is_not_typed_into(run):

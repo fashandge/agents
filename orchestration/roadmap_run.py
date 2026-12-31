@@ -489,11 +489,20 @@ def wake_one(path: Path, world: World, *, dry_run: bool, notify: bool) -> dict[s
 
     agent = found[0]
     pane = agent["pane_id"]
+    # Where the session is now, which need not be the tab of the claim.
+    tab = f"{world.tab_label(agent.get('tab_id') or '') or agent.get('tab_id')} (pane {pane})"
     process = world.process_of(pane)
     if holder.get("agent") not in RESUME_COMMANDS:
         # Codex and others: neither their input line nor their transcript can be read here, so that a line was typed
-        # once, and into an empty line, could not be shown.  The user starts the turn.
-        if agent.get("agent_status") not in ("idle", "done", "blocked"):
+        # once, and into an empty line, could not be shown.  The user starts the turn; a dialog has a notice of its
+        # own, so that the one about the line still comes when the dialog is gone.
+        if agent.get("agent_status") == "blocked":
+            return tell(
+                f"blocked:{process['pid']}:{process['started_at']}",
+                f"Roadmap run {name}: its orchestrator was resumed after a restart and stands at a dialog. Answer it in tab "
+                f"{tab}; then type any line there, such as \"herdr was restarted, recover the run\".",
+            )
+        if agent.get("agent_status") not in ("idle", "done"):
             return done("nothing: the session works")
         return tell(
             f"not typed into:{process['pid']}:{process['started_at']}",
