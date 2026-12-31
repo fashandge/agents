@@ -4,7 +4,7 @@
 
 NEEDS: nothing
 
-**State (2026-12-30 19:15):** built on `reboot-recovery` in both worktrees; 1,089 tests pass. **The skill is approved by Astra (round 9, 18:16, `fd55a3c`)**, the plan's change D2 too (17:57). The code goes on round by round: 13 to 19, each a read of the whole module, were REVISE (six, six, five, five, five, four and four findings), none against the design; all fixed, round 20 is with Astra. Rehearsals passed: R1, R1b (the Mac restarts), R3 and R4 simulated (a worker on the box; the box's herdr and the Mac's side restart). Ready but not run: R2 (the cleanup on real folders, on the Mac and on the box, after the approval) and the real restart of the box, for which I wait for "you may write now". After the approval: the request for the write slot for "Going live" and the merge. Nothing is installed, and nothing live is changed.
+**State (2026-12-30 19:22):** built on `reboot-recovery` in both worktrees; 1,094 tests pass. **The skill is approved by Astra (round 9, 18:16, `fd55a3c`)**, the plan's change D2 too (17:57). The code goes on round by round: 13 to 20, each a read of the whole module, were REVISE (six, six, five, five, five, and three times four findings), none against the design; all fixed, round 21 is with Astra. Rehearsals passed: R1, R1b (the Mac restarts), R3 and R4 simulated (a worker on the box; the box's herdr and the Mac's side restart). Ready but not run: R2 (the cleanup on real folders, on the Mac and on the box, after the approval) and the real restart of the box, for which I wait for "you may write now". After the approval: the request for the write slot for "Going live" and the merge. Nothing is installed, and nothing live is changed.
 
 - **`NEEDS (5)`, answered (the orchestrator, 2026-12-30 evening): A.** One walk for every question of safety, one question for the type of a thing, and any error ends the look with nothing deleted. **The stop rule from now on counts only findings against the design:** the rule "whole or not at all", what counts as something to keep, and the records. A finding about a single wrong or hidden answer I repair in the one walk and send the next round without asking, as many as it takes (Q57). Near an approval Astra reads the module once as a whole, so that the approval is of all of it.
 - **`NEEDS (3)`, answered (the orchestrator's decision, 2026-12-30 evening; the user is told and has not seen it yet): A.** A recorded folder goes whole or stays whole; what must stay in it keeps it, listed with its size and the reason, until somebody moves that thing out, which is the item's worker's task before it reports that it is finished. The limit is accepted and goes into the documentation, the skill and the prompt to Astra. The stop rule stays: two rounds in a row with findings in code that the round before added, and I stop.
@@ -553,3 +553,12 @@ Commit `f9c689c`. **VERDICT: REVISE**, two blockers and two majors, all true, no
 2. [blocker] It was also missing for a clone inside a folder that goes. **FIXED:** one function (`another_store`) for all three places.
 3. [major] Recording a checkout again with a corrected `--repo` changed nothing and said so. **FIXED:** the repository is taken over.
 4. [major] The last look on the host did not notice that the record named another repository by then. **FIXED:** the guard carries repository and branch.
+
+## Code, round 20 — gpt-6.3-astra (high), 2026-12-30 19:18
+
+Commit `d064457`. **VERDICT: REVISE**, two blockers and two majors, all true, none against the design. Each has a test, and each repair was switched off once. Their common cause: the removal on a host had a small copy of its own of the cleanup's questions.
+
+1. [blocker] A checkout on the host whose store leads to another one's hid its own work. **FIXED:** the host's look asks the cleanup's own function.
+2. [blocker] On the host a file monitor of git could answer that nothing had changed. **FIXED:** git looks at the files itself there too.
+3. [major] A branch was handed over also when a stranger stood at the worktree's or at the repository's recorded place. **FIXED:** only the recorded folder itself, as a worktree of just that repository.
+4. [major] The Mac's repository was not asked again after the long deletion on the host. **FIXED in the deletion of the branch itself**, so for every caller.

@@ -946,6 +946,13 @@ def borrows(repo):
     return any(type_of(os.path.join(folder, name)) == "link" for folder, names in everything_in(objects) for name in names)
 
 
+def is_worktree_of(path, repo):
+    """Say whether a folder is a linked worktree of just this repository, by the store that its .git file leads to."""
+    if type_of(os.path.join(path, ".git")) != "file" or not is_repository(repo):
+        return False
+    return same_place(os.path.join(path, git(path, "rev-parse", "--git-common-dir").strip()), os.path.join(repo, ".git"))
+
+
 def merged(commit, refs):
     """Say whether one of the main branches has the commit."""
     for folder, ref in refs:
@@ -1199,7 +1206,7 @@ def worktree_faults(entry, main_branch, discard_ignored, refs):
     if not is_repository(repo):
         return ["its repository " + str(repo) + " is not there"]
     listed = git(repo, "worktree", "list", "--porcelain")
-    if "worktree " + path + "\n" not in listed + "\n":
+    if "worktree " + path + "\n" not in listed + "\n" or not is_worktree_of(path, repo):
         return ["it is not a worktree of " + repo]
     own_work_tree(path)
     on = git(path, "symbolic-ref", "--short", "--quiet", "HEAD", nothing=(1,)).strip()
@@ -1450,6 +1457,8 @@ def delete_merged_branch(repo, branch, main_branch):
     that only its upstream or the present HEAD has.
     """
     name = "refs/heads/" + branch
+    if not is_repository(repo):  # asked here again, because what came before may have taken its time
+        return repo + " is no repository of its own any more"
     if branch.lower() == main_branch.lower():  # one name where the file system ignores case
         return "it is the main branch"
     if git(repo, "symbolic-ref", "--quiet", name, nothing=(1,)).strip():
@@ -1469,7 +1478,10 @@ def hand_over(item, one, main_branch):
     """
     repo, branch, path = one.get("repo"), one.get("branch"), one["path"]
     try:
-        if not branch or not is_repository(repo) or type_of(os.path.join(path, ".git")) != "file":
+        mine = read_record(item)
+        its = [entry for entry in mine["paths"] if entry["kind"] == "worktree" and entry.get("branch") == branch and same_place(entry["path"], path)]
+        # Only the recorded folder itself, and only as a worktree of the recorded repository: not a stranger at either place.
+        if not branch or len(its) != 1 or state_of(its[0]) != "there" or not is_worktree_of(path, repo):
             return {}
         on = git(path, "symbolic-ref", "--short", "--quiet", "HEAD", nothing=(1,)).strip()
     except Unknown:
@@ -1482,8 +1494,7 @@ def hand_over(item, one, main_branch):
     why = delete_merged_branch(repo, branch, main_branch)
     if why:
         return {"branch_kept_because": why}
-    mine = read_record(item)
-    mine["paths"] = [entry for entry in mine["paths"] if not (entry["kind"] == "worktree" and entry.get("branch") == branch and same_place(entry["path"], path))]
+    mine["paths"] = [entry for entry in mine["paths"] if entry is not its[0]]
     write_record(mine)
     return {"branch_deleted": branch, "record_dropped": "the folder is on " + (on or "no branch") + " now and is other work's"}
 

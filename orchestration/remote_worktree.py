@@ -44,6 +44,7 @@ import json, os, shutil, subprocess, sys
 for name in [name for name in os.environ if name.startswith("GIT_")]:
     del os.environ[name]  # a caller's GIT_DIR or GIT_INDEX_FILE would make git answer for something else
 os.environ.update(GIT_NO_REPLACE_OBJECTS="1", GIT_GRAFT_FILE=os.devnull)  # history as it was made, not as somebody patched it
+os.environ.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.fsmonitor", GIT_CONFIG_VALUE_0="false")  # git looks at the files itself
 action, item, package = sys.argv[1:4]
 CACHES = ("__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache")
 home = os.path.realpath(os.path.expanduser("~"))
@@ -94,6 +95,9 @@ def inspect():
     seen["ignored"] = [{"path": name, "bytes": size(name)} for name in kept]
     if checks:  # for a removal: what git's status does not tell
         try:
+            other = checks["another_store"](path, os.path.join(path, ".git"))
+            if other:
+                raise Unknown("git answers for " + path + " from another store, " + other + ": what its own holds is not known")
             seen["not_judged"] = checks["not_judged"](path)
         except checks["Unknown"] as exc:
             raise Unknown(str(exc))

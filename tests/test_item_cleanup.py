@@ -1696,6 +1696,22 @@ def test_the_main_branch_and_a_branch_that_points_to_it_are_never_deleted(mac):
     assert git(mac.repo, "rev-parse", "--verify", "refs/heads/main")
 
 
+@pytest.mark.parametrize("stranger", ["another folder at the worktree's path", "another repository at the repository's path"])
+def test_nothing_is_handed_over_for_a_stranger_at_a_recorded_place(mac, stranger):
+    folder, worktree, scratch, trial, backup = mac.item()
+    git(worktree, "switch", "--quiet", "-c", "roadmap/other")
+    if stranger == "another folder at the worktree's path":
+        git(mac.repo, "worktree", "move", str(worktree), str(mac.home / "moved"))
+        git(mac.repo, "worktree", "add", "--quiet", "-b", "third", str(worktree), "main")
+    else:
+        mac.repo.rename(mac.repo.parent / "relocated")
+        git(mac.home, "clone", "--quiet", str(mac.repo.parent / "relocated"), str(mac.repo))
+        git(mac.repo, "branch", "roadmap/prices", "main")
+    result = clean()
+    assert "roadmap/prices" in git(mac.repo, "branch") and not any("record_dropped" in entry for entry in result["kept"])
+    assert "worktree" in [entry["kind"] for entry in call("list", "prices")["items"][0]["paths"]]
+
+
 def test_a_branch_that_a_worktree_rebases_is_not_deleted(mac):
     folder, worktree, scratch, trial, backup = mac.item()
     other = mac.home / "rebasing"
@@ -1959,12 +1975,32 @@ def test_a_file_written_into_the_checkout_while_its_removal_waits_for_the_lock_s
 
 
 @pytest.mark.parametrize("what, reason", [
+    ("a store that names another one", "from another store"), ("a monitor that reports nothing", "files that are not committed"),
     ("notes", "refs/notes/commits"), ("a stash without its list", "1 stash(es)"), ("a copy that the Mac has no more", "refs/remotes/mac/feature"),
     ("a hidden change", "git was told not to report changes"), ("a rebase", "a git operation in it is not finished"),
 ])
 def test_a_checkout_stays_for_work_that_its_branches_do_not_show(hosted, what, reason):
     repo, folder, checkout, scratch, trial, backup = hosted
-    if what == "notes":
+    if what == "a store that names another one":
+        copy = folder.parent / "copy"
+        git(folder.parent, "clone", "--quiet", str(checkout), str(copy))
+        for key in ("item", "package", "branch"):
+            git(copy, "config", "remoteworktree." + key, git(checkout, "config", "remoteworktree." + key))
+        git(copy, "remote", "remove", "origin")
+        commit(checkout, "only-here.txt")
+        git(checkout, "reset", "--quiet", "--hard", "HEAD~1")
+        (checkout / ".git" / "commondir").write_text(str(copy / ".git") + "\n")
+    elif what == "a monitor that reports nothing":
+        monitor = folder.parent / "monitor"
+        monitor.write_text("#!/bin/sh\nprintf 'token\\0'\n")
+        monitor.chmod(0o755)
+        git(checkout, "config", "core.fsmonitor", str(monitor))
+        git(checkout, "config", "core.fsmonitorHookVersion", "2")
+        git(checkout, "status")
+        git(checkout, "status")
+        (checkout / "one").write_text("an edit that the monitor does not report\n")
+        assert git(checkout, "status", "--porcelain") == ""
+    elif what == "notes":
         git(checkout, "notes", "add", "-m", "a thought")
     elif what == "a stash without its list":
         (checkout / "one").write_text("changed\n")
@@ -2132,6 +2168,24 @@ def test_a_repository_here_that_answers_for_another_one_removes_nothing(hosted, 
     result = clean("prices", "--remote-host", "oci-box")
     assert (checkout / "two").exists() and "no repository with branches and objects of its own" in kept(result)[str(checkout)]
     assert "roadmap/prices" in git(full, "branch")
+
+
+def test_a_repository_that_vanished_while_the_host_deleted_is_not_replaced_by_one_around_it(hosted, monkeypatch):
+    repo, folder, checkout, scratch, trial, backup = hosted
+    script = remote_worktree._host_script
+
+    def vanish_after(host, action, *arguments, **options):
+        result = script(host, action, *arguments, **options)
+        if action == "delete":
+            git(repo.parent, "init", "--quiet", "--initial-branch", "main")
+            git(repo.parent, "fetch", "--quiet", str(repo), "+main:main", "roadmap/prices:roadmap/prices", "--update-head-ok")
+            (repo / ".git").rename(repo.parent / "away")
+        return result
+
+    monkeypatch.setattr(remote_worktree, "_host_script", vanish_after)
+    result = clean("prices", "--remote-host", "oci-box")
+    assert "is no repository of its own any more" in [entry for entry in result["deleted"] if entry["kind"] == "checkout"][0]["branch_kept_because"]
+    assert "roadmap/prices" in git(repo.parent, "branch")
 
 
 def test_a_branch_that_moved_while_the_host_deleted_stays(hosted, monkeypatch):
