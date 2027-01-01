@@ -104,7 +104,10 @@ SSH workers use the same launcher with `--remote-host HOST --remote-cwd /absolut
 navigation state separately from launch files. Install or replace a previous
 link with `herdr plugin link ~/dotfiles/.config/herdr/tab-link`, then run
 `herdr server reload-config`. Ctrl+B then A toggles the
-last two panes. Ctrl+B then Shift+O focuses the worker's immediate parent.
+last two panes. Ctrl+B then Shift+O follows verified links from any worker
+or nested reviewer to the top-level orchestrator. A cycle or broken link
+stops the jump before focus changes. Adoption and detachment still apply
+only to a direct child. A reviewer can exit independently of its worker.
 `spawn_worker.sh` sets that shortcut automatically for local Herdr agents.
 If it returns `navigation_error`, the launch still stands. From the parent,
 use `scripts/worker_parent.sh adopt w1:p2` for an existing worker or to repair
@@ -113,7 +116,10 @@ a link, and `detach w1:p2` to remove it. Only explicit transfers use
 changing focus and `jump` follows it. Each server has its own locked file in
 `~/.local/state/herdr/plugins/local.tab-link/`. Links follow terminal IDs
 across pane moves and check the native session or foreground process group.
-After a restart, adopt restored workers again if their identities changed.
+After a restart, links can follow a unique native session with the same
+agent and folder once the former terminal is gone. The launcher may run
+before the session is known. Repeat adoption from the immediate parent
+once a verified reviewer is live to capture that identity.
 
 For a saved SSH worker, the Mac launcher attempts registration after remote
 delivery. To attach an existing agent, run `scripts/worker_parent.sh adopt
@@ -122,6 +128,11 @@ Use the same location for `detach`. The session defaults to `default`.
 The local socket, enabled machine profile ID, SSH target and session scope
 each mapping. The client asks `resolve-remote` to check the live worker over
 SSH and the local parent over its socket. No plugin runs on the remote host.
+If the selected reviewer has no direct Mac link, the helper reads the
+remote launcher's per-socket parent file over SSH. It verifies every hop
+against the selected server, stopping at the first registered remote
+worker. Only the Mac's own links can select a local destination. Neither a
+shared tab nor a shared folder establishes a relationship.
 After a restart, a unique native session in the same folder with the same
 agent can inherit the link when the original terminal is gone. The first
 successful online return can record a session ID published after spawn.
@@ -129,8 +140,9 @@ Roadmap recovery repeats adoption for verified workers, including those
 without a stable native session. It never transfers another parent's worker.
 
 On disconnect, the client passes the last visible pane and
-`HERDR_WORKER_VIEW` to `resolve-remote --offline`. Only the local parent
-is queried. The stored fingerprint covers the pane, tab, label, folder and
+`HERDR_WORKER_VIEW` to `resolve-remote --offline`. It checks the local chain
+without SSH. Reviewers need one successful online jump to cache their view.
+The stored fingerprint covers the pane, tab, label, folder and
 agent. The boot ID must match the last verified view. Before the first
 online shortcut, the server start time must precede registration, which
 assumes synchronized clocks. SSH timeout or connection failure before a

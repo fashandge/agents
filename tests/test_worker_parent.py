@@ -153,11 +153,20 @@ def saved_machines(server, monkeypatch):
 
     def ssh(host, argv, *, stdin, timeout):
         assert not stdin and timeout == 5
+        if argv == ["realpath", "/test/remote.sock"]:
+            return SimpleNamespace(stdout="/resolved/remote.sock\n")
+        if argv[:2] == ["sh", "-c"]:
+            assert argv[-1] == worker_parent._state_name("/resolved/remote.sock")
+            calls.append((host, "links", argv[-1]))
+            return SimpleNamespace(stdout=json.dumps(remote.get("links", {})))
         assert argv[:2] == ["herdr", "--session"]
         calls.append((host, argv[2], argv[3:]))
+        if argv[3:] == ["status", "--json"]:
+            return SimpleNamespace(stdout=json.dumps({"server": {"socket": "/test/remote.sock"}}))
         if argv[3:] == ["api", "snapshot"]:
-            return {"snapshot": {"panes": [remote, *remote.get("others", [])],
-                                 "tabs": [{"tab_id": remote["tab_id"], "label": remote["label"]}]}}
+            panes = [remote, *remote.get("others", [])]
+            return {"snapshot": {"panes": panes, "tabs": [
+                {"tab_id": p["tab_id"], "label": p["label"]} for p in panes]}}
         assert argv[3:] == ["pane", "process-info", "--pane", "w1:pA"]
         return {"process_info": dict(shell_pid=42, foreground_process_group_id=remote["group"])}
 
@@ -418,8 +427,8 @@ def test_late_lookup_does_not_undo_concurrent_transfer(saved_machines, monkeypat
     navigate("adopt", "w1:pA", remote_host="test-box")
     snapshot = worker_parent._remote_snapshot
 
-    def delayed(*args):
-        result = snapshot(*args)
+    def delayed(*args, **kwargs):
+        result = snapshot(*args, **kwargs)
         monkeypatch.setattr(worker_parent, "_remote_snapshot", snapshot)
         monkeypatch.setenv("HERDR_PANE_ID", "w2:pA")
         navigate("adopt", "w1:pA", remote_host="test-box", reassign=True)
@@ -429,3 +438,282 @@ def test_late_lookup_does_not_undo_concurrent_transfer(saved_machines, monkeypat
     with pytest.raises(worker_parent.NavigationError, match="changed during lookup"):
         navigate("resolve-remote", "w1:pA", profile="profile-0")
     assert navigate("resolve-remote", "w1:pA", profile="profile-0")["parent"] == "w2:pA"
+
+
+def test_nested_reviewers_follow_late_adoption_and_transfer(server, monkeypatch):
+    panes, focused = server
+    navigate = worker_parent.navigate
+    # A reviewer in the same split and its own reviewer in another tab.
+    panes["w3:pA"]["tab_id"] = panes["w2:pA"]["tab_id"]
+    monkeypatch.setenv("HERDR_PANE_ID", "w2:pA")
+    navigate("spawn", "w3:pA")
+    monkeypatch.setenv("HERDR_PANE_ID", "w3:pA")
+    navigate("spawn", "w4:pA")
+    assert navigate("show")["parent"] == "w2:pA"
+    for parent in ("w1:pA", "w5:pA"):
+        monkeypatch.setenv("HERDR_PANE_ID", parent)
+        navigate("adopt", "w2:pA", reassign=parent == "w5:pA")
+        for caller in ("w2:pA", "w3:pA", "w4:pA"):
+            monkeypatch.setenv("HERDR_PANE_ID", caller)
+            assert navigate("show")["parent"] == parent
+            navigate("jump")
+    assert focused == ["w1:pA"] * 3 + ["w5:pA"] * 3
+    monkeypatch.setenv("HERDR_PANE_ID", "w5:pA")
+    with pytest.raises(worker_parent.NavigationError, match="Another parent"):
+        navigate("detach", "w3:pA")
+    navigate("detach", "w2:pA")
+    monkeypatch.setenv("HERDR_PANE_ID", "w4:pA")
+    assert navigate("show")["parent"] == "w2:pA"
+
+
+def test_reviewer_closes_early_or_is_replaced(server, monkeypatch):
+    panes, focused = server
+    navigate = worker_parent.navigate
+    navigate("adopt", "w2:pA")
+    monkeypatch.setenv("HERDR_PANE_ID", "w2:pA")
+    navigate("spawn", "w3:pA")
+    panes["w3:pA"]["agent_session"] = {"value": "replacement"}
+    monkeypatch.setenv("HERDR_PANE_ID", "w3:pA")
+    with pytest.raises(worker_parent.NavigationError, match="No live parent"):
+        navigate("jump")
+    del panes["w3:pA"]
+    monkeypatch.setenv("HERDR_PANE_ID", "w2:pA")
+    navigate("jump")
+    assert focused == ["w1:pA"]
+
+
+@pytest.mark.parametrize("fault", ["stale-root", "cycle", "missing-worker"])
+def test_bad_chain_never_focuses_an_intermediate_worker(server, monkeypatch, fault):
+    panes, focused = server
+    navigate = worker_parent.navigate
+    navigate("adopt", "w2:pA")
+    monkeypatch.setenv("HERDR_PANE_ID", "w2:pA")
+    navigate("adopt", "w3:pA")
+    if fault == "cycle":
+        path = worker_parent._state_file()
+        links = json.loads(path.read_text())
+        links["term_1"] = dict(parent="term_2", source=links["term_2"]["target"],
+                               target=links["term_2"]["source"])
+        path.write_text(json.dumps(links))
+    elif fault == "missing-worker":
+        del panes["w2:pA"]
+    else:
+        panes["w1:pA"]["agent_session"] = {"value": "replacement"}
+    monkeypatch.setenv("HERDR_PANE_ID", "w3:pA")
+    with pytest.raises(worker_parent.NavigationError):
+        navigate("jump")
+    assert not focused
+
+
+@pytest.mark.parametrize("change", ["restore", "duplicate", "folder", "agent", "different-session"])
+def test_restart_rebinds_only_verified_local_sessions(server, monkeypatch, change):
+    panes, focused = server
+    navigate = worker_parent.navigate
+    for pane in panes.values():
+        pane["cwd"] = "/test/project"
+    navigate("adopt", "w2:pA")
+    monkeypatch.setenv("HERDR_PANE_ID", "w2:pA")
+    navigate("spawn", "w3:pA")
+    for i in range(1, 4):
+        pane = panes.pop(f"w{i}:pA")
+        pane.update(terminal_id=f"new_{i}", pane_id=f"w{i}:pB", tab_id=f"w{i}:tC")
+        panes[pane["pane_id"]] = pane
+    monkeypatch.setenv("HERDR_PANE_ID", "w3:pB")
+    if change == "restore":
+        assert navigate("jump") == {"parent": "w1:pB", "tab_id": "w1:tC"}
+        assert focused == ["w1:pB"]
+        monkeypatch.setenv("HERDR_PANE_ID", "w2:pB")
+        navigate("detach", "w3:pB")
+        monkeypatch.setenv("HERDR_PANE_ID", "w3:pB")
+    elif change == "duplicate":
+        panes["w4:pA"]["agent_session"] = panes["w2:pB"]["agent_session"]
+    elif change == "folder":
+        panes["w3:pB"]["cwd"] = "/different"
+    elif change == "agent":
+        panes["w1:pB"]["agent"] = "claude"
+    else:
+        panes["w2:pB"]["agent_session"] = {"value": "different"}
+    with pytest.raises(worker_parent.NavigationError):
+        navigate("jump")
+    assert len(focused) == (1 if change == "restore" else 0)
+
+
+def test_remote_reviewers_cross_remote_and_local_chains(server, saved_machines, monkeypatch):
+    local, focused = server
+    _, worker, calls = saved_machines
+    navigate = worker_parent.navigate
+    for pane in local.values():
+        pane["cwd"] = "/local"
+    navigate("adopt", "w2:pA")
+    monkeypatch.setenv("HERDR_PANE_ID", "w2:pA")
+    navigate("adopt", "w1:pA", remote_host="test-box", remote_session="build")
+    reviewer = dict(worker, terminal_id="term_2", pane_id="w1:pB", agent_session={"value": "review"})
+    nested = dict(reviewer, terminal_id="term_3", pane_id="w1:pC", agent_session={"value": "nested"})
+    worker["others"] = [reviewer, nested]
+    worker["links"] = {
+        "term_2": dict(parent="term_1", source=worker_parent._session(reviewer),
+                       target=worker_parent._session(worker)),
+        "term_3": dict(parent="term_2", source=worker_parent._session(nested),
+                       target=worker_parent._session(reviewer)),
+    }
+    monkeypatch.delenv("HERDR_PANE_ID")
+    monkeypatch.delenv("HERDR_ENV")
+    for pane in [worker, reviewer, nested]:
+        set_worker_view(monkeypatch, pane)
+        assert navigate("resolve-remote", pane["pane_id"], profile="profile-1")["parent"] == "w1:pA"
+    assert any(call[1:] == ("build", ["status", "--json"]) for call in calls)
+    calls.clear()
+    for pane in [worker, reviewer, nested]:
+        set_worker_view(monkeypatch, pane)
+        assert navigate("resolve-remote", pane["pane_id"], profile="profile-1",
+                        offline=True)["parent"] == "w1:pA"
+    assert not calls and not focused
+    # An early reviewer exit cannot damage the worker's own route.
+    worker["others"] = []
+    set_worker_view(monkeypatch, worker)
+    assert navigate("resolve-remote", "w1:pA", profile="profile-1")["parent"] == "w1:pA"
+    set_worker_view(monkeypatch, reviewer)
+    with pytest.raises(worker_parent.NavigationError):
+        navigate("resolve-remote", reviewer["pane_id"], profile="profile-1", offline=True)
+
+
+def test_remote_reviewers_never_inherit_by_tab_or_directory(saved_machines, monkeypatch):
+    _, worker, _ = saved_machines
+    navigate = worker_parent.navigate
+    navigate("adopt", "w1:pA", remote_host="test-box")
+    reviewer = dict(worker, terminal_id="term_2", pane_id="w1:pB", agent_session={"value": "review"})
+    worker["others"] = [reviewer]
+    set_worker_view(monkeypatch, reviewer)
+    for links in [{}, {"term_2": dict(parent="term_1", source="session:stale",
+                                      target=worker_parent._session(worker))}]:
+        worker["links"] = links
+        with pytest.raises(worker_parent.NavigationError):
+            navigate("resolve-remote", "w1:pB", profile="profile-0")
+
+
+def test_remote_review_chain_recovers_across_both_server_restarts(server, saved_machines, monkeypatch):
+    local, _ = server
+    _, worker, _ = saved_machines
+    navigate = worker_parent.navigate
+    for pane in local.values():
+        pane["cwd"] = "/local"
+    navigate("adopt", "w2:pA")
+    monkeypatch.setenv("HERDR_PANE_ID", "w2:pA")
+    navigate("adopt", "w1:pA", remote_host="test-box")
+    reviewer = dict(worker, terminal_id="term_2", pane_id="w1:pB", agent_session={"value": "review"})
+    worker["links"] = {"term_2": dict(parent="term_1", source=worker_parent._session(reviewer),
+                                     target=worker_parent._session(worker),
+                                     source_resume=worker_parent._resume_key(reviewer),
+                                     target_resume=worker_parent._resume_key(worker))}
+    worker["others"] = [reviewer]
+    set_worker_view(monkeypatch, reviewer)
+    assert navigate("resolve-remote", "w1:pB", profile="profile-0")["parent"] == "w1:pA"
+    reviewer.update(terminal_id="new-review", pane_id="w4:pC", tab_id="w4:tD")
+    worker.update(terminal_id="new-worker", pane_id="w4:pA", tab_id="w4:tD")
+    for pane in local.values():
+        pane["terminal_id"] = "new-" + pane["terminal_id"]
+    set_worker_view(monkeypatch, reviewer, boot="99-888")
+    with pytest.raises(worker_parent.NavigationError):
+        navigate("resolve-remote", "w4:pC", profile="profile-0", offline=True)
+    assert navigate("resolve-remote", "w4:pC", profile="profile-0")["parent"] == "w1:pA"
+    assert navigate("resolve-remote", "w4:pC", profile="profile-0", offline=True)["parent"] == "w1:pA"
+    navigate("detach", "w4:pA", remote_host="test-box")
+    for offline in (True, False):
+        with pytest.raises(worker_parent.NavigationError):
+            navigate("resolve-remote", "w4:pC", profile="profile-0", offline=offline)
+
+
+@pytest.mark.parametrize("action", ["detach", "transfer", "adopt", "adopt-then-detach"])
+def test_local_management_before_restored_worker_reports_session(server, monkeypatch, action):
+    panes, _ = server
+    for pane in panes.values():
+        pane["cwd"] = "/test"
+    navigate = worker_parent.navigate
+    navigate("adopt", "w2:pA")
+    child = panes["w2:pA"]
+    native = child.pop("agent_session")
+    child.update(terminal_id="second", group=19)
+    if action == "transfer":
+        monkeypatch.setenv("HERDR_PANE_ID", "w3:pA")
+        for verb in ("adopt", "detach"):
+            with pytest.raises(worker_parent.NavigationError, match="Another parent"):
+                navigate(verb, "w2:pA")
+        navigate("adopt", "w2:pA", reassign=True)
+    elif action == "detach":
+        navigate("detach", "w2:pA")
+    else:
+        navigate("adopt", "w2:pA")
+    child["agent_session"] = native
+    monkeypatch.setenv("HERDR_PANE_ID", "w2:pA")
+    destination = "w3:pA" if action == "transfer" else "w1:pA"
+    if action != "detach":
+        assert navigate("show")["parent"] == destination
+    if action == "adopt-then-detach":
+        monkeypatch.setenv("HERDR_PANE_ID", "w1:pA")
+        navigate("detach", "w2:pA")
+        monkeypatch.setenv("HERDR_PANE_ID", "w2:pA")
+    child.update(terminal_id="third", group=20)
+    if "detach" in action:
+        with pytest.raises(worker_parent.NavigationError, match="No live parent"):
+            navigate("show")
+    else:
+        assert navigate("show")["parent"] == destination
+
+
+@pytest.mark.parametrize("new_terminal", [True, False])
+def test_reviewer_recovery_before_orchestrator_reports_session(server, monkeypatch, new_terminal):
+    panes, focused = server
+    for pane in panes.values():
+        pane["cwd"] = "/test"
+    navigate = worker_parent.navigate
+    navigate("adopt", "w2:pA")
+    monkeypatch.setenv("HERDR_PANE_ID", "w2:pA")
+    navigate("adopt", "w3:pA")
+    if new_terminal:
+        for pane in panes.values():
+            pane["terminal_id"] = "new-" + pane["terminal_id"]
+    session = panes["w1:pA"].pop("agent_session")
+    navigate("adopt", "w3:pA")
+    monkeypatch.setenv("HERDR_PANE_ID", "w3:pA")
+    with pytest.raises(worker_parent.NavigationError):
+        navigate("jump")
+    assert not focused
+    panes["w1:pA"]["agent_session"] = session
+    assert navigate("jump")["parent"] == "w1:pA"
+    assert focused == ["w1:pA"]
+
+
+def test_closed_ancestor_does_not_block_new_orchestration(server, monkeypatch):
+    panes, _ = server
+    for pane in panes.values():
+        pane["cwd"] = "/test"
+    navigate = worker_parent.navigate
+    navigate("adopt", "w2:pA")
+    del panes["w1:pA"]
+    monkeypatch.setenv("HERDR_PANE_ID", "w2:pA")
+    navigate("spawn", "w3:pA")
+    monkeypatch.setenv("HERDR_PANE_ID", "w3:pA")
+    assert navigate("show")["parent"] == "w2:pA"
+
+
+def test_no_intermediate_jump_when_all_sessions_are_pending(server, monkeypatch):
+    panes, focused = server
+    for pane in panes.values():
+        pane["cwd"] = "/test"
+    navigate = worker_parent.navigate
+    navigate("adopt", "w2:pA")
+    monkeypatch.setenv("HERDR_PANE_ID", "w2:pA")
+    navigate("adopt", "w3:pA")
+    sessions = {}
+    for handle, pane in panes.items():
+        sessions[handle] = pane.pop("agent_session")
+        pane["terminal_id"] = "new-" + pane["terminal_id"]
+    navigate("adopt", "w3:pA")
+    monkeypatch.setenv("HERDR_PANE_ID", "w3:pA")
+    with pytest.raises(worker_parent.NavigationError, match="until the worker session"):
+        navigate("jump")
+    assert not focused
+    for handle, pane in panes.items():
+        pane["agent_session"] = sessions[handle]
+    assert navigate("jump")["parent"] == "w1:pA"
+    assert focused == ["w1:pA"]
