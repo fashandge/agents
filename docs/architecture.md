@@ -100,6 +100,50 @@ SSH workers use the same launcher with `--remote-host HOST --remote-cwd /absolut
 
 `orchestration/spawn_worker.py`, invoked by `scripts/spawn_worker.sh`, is the lightweight counterpart to that launcher and the default way to put another agent on a task. It borrows the launcher's terminal adapters, backend autoselection, `AGENT_DEFAULTS`, `_agent_argv`, folder-trust rescue, and SSH transport, and drops everything the protocol adds: no run directory, no credentials, no lease, no registry entry, no watcher, no readiness gate, no review loop. Nothing is written under `~/.local/state/agents/handoff`; the only state is a mode-`0700` directory under `~/.local/state/agents/spawn/` holding the wrapper and config, both unlinked by the wrapper once argv is built. A caller-supplied prompt file is used where it already lives rather than copied, so that directory is then empty and is removed too; only a prompt piped on stdin, which has no other home, keeps it. It keeps the launcher's safe-exec boundary — the terminal receives only `exec <quoted-wrapper> <quoted-config>` — but its wrapper is a separate entry point, `spawn_worker.exec_from_config`, precisely so `HANDOFF_RUN_DIR` and `HANDOFF_WORKER_TOKEN_FILE` never reach the worker: a lightweight worker must not believe it is inside a handoff run, and the two configs are mutually invalid so neither wrapper can read the other's. It **removes** those two variables rather than merely declining to set them, because `env.build_env()` starts from `os.environ` and nested delegation is ordinary — a lightweight worker spawned from inside a handoff worker would otherwise inherit that run's pointers and act on someone else's protocol state. The lightweight-only `--agent dsh` defaults to DeepSeek-V41-Flash/high and reports `profile: dsh-tui`. It launches `dsh --profile dsh-tui --patch <private-overlay>` with a literal positional startup prompt, protecting flag-shaped prompts from the profile's argument filter. The model display name maps to `deepseek-official/deepseek-flash`; model IDs and provider/model routes are also accepted. Efforts use the native names off/low/high/max (`effective_effort` matches the requested value). Before creating a tab, it reads the profile via the boot-free `--dump-config` and uses PyYAML nodes to preserve the TUI's other configuration and unevaluated `!!js` expressions. Each worker gets a mode-0600 `dsh.patch.yml` retained alongside its launch files for profile reloads; shared profile/preferences are untouched. Missing executables or an unpatchable profile fail before creating a tab. Omit permission overrides: profile permissions remain in effect. The lightweight-only `--agent muse` launches `muse --model <m> --reasoning-effort <e> <trust-flag> <prompt>` (default `muse-wonder-full-1.0`/`xhigh`; efforts validated against `none|minimal|low|medium|high|xhigh|max|ultra` before any tab opens). The trust flag is `--yolo` under bypassPermissions and `--trust-workspace` otherwise — Muse's TUI blocks on an undecided workspace-trust dialog, and neither flag persists a decision. Muse honours `--help` even after `--`, so a dash-led prompt gets a leading space to stay positional. Kimi is still pointed at the prompt file rather than typed the body, and all four gated agents (claude, codex, kimi, and gemini — Antigravity's `agy`) still get their folder-trust dialog cleared, since a spawn nobody is monitoring would otherwise sit dead. Claude's current dialog preselects "No, exit", so the rescue moves the selection and presses Enter only after it has seen "Yes" selected twice; keys pressed before the dialog takes input are lost, so they are repeated. A dialog that no matcher knows (a new wording, say) is reported as `startup_unconfirmed` with a `rescue_command` when herdr sees the agent blocked. pi, dsh and Muse need no rescue: their launch flags settle trust or they don't ask. Remote spawns are herdr-only — the heavy path's tmux fallback exists to be reconciled against a record this mode does not keep — and land in the host's `REMOTE_WORKERS` workspace resolved by label; a host whose checkout lacks the module gets an error naming `scripts/update_agents.sh`. The same label resolution serves local placement: `--workspace-label` (herdr-only; exclusive with `--workspace`, `--split`, and `--remote-host`) parks the worker in the named workspace, creating it rooted at the worker cwd on first use — this is how the orchestrate-workers skill routes each task to the workspace of the project that owns it. The `spawn-worker` skill owns the prompt contract: the worker is briefed as a plain task with no role, no protocol vocabulary, and no awareness that an orchestrator exists.
 
+**Returning to a local Herdr parent.** The Mac's `local.tab-link` plugin keeps
+navigation state separately from launch files. Install or replace a previous
+link with `herdr plugin link ~/dotfiles/.config/herdr/tab-link`, then run
+`herdr server reload-config`. Ctrl+B then A toggles the
+last two panes. Ctrl+B then Shift+O focuses the worker's immediate parent.
+`spawn_worker.sh` sets that shortcut automatically for local Herdr agents.
+If it returns `navigation_error`, the launch still stands. From the parent,
+use `scripts/worker_parent.sh adopt w1:p2` for an existing worker or to repair
+a link, and `detach w1:p2` to remove it. Only explicit transfers use
+`adopt w1:p2 --reassign`. From the worker, `show` checks the link without
+changing focus and `jump` follows it. Each server has its own locked file in
+`~/.local/state/herdr/plugins/local.tab-link/`. Links follow terminal IDs
+across pane moves and check the native session or foreground process group.
+After a restart, adopt restored workers again if their identities changed.
+
+For a saved SSH worker, the Mac launcher attempts registration after remote
+delivery. To attach an existing agent, run `scripts/worker_parent.sh adopt
+w1:p2 --remote-host test-box --remote-session build` from its local parent.
+Use the same location for `detach`. The session defaults to `default`.
+The local socket, enabled machine profile ID, SSH target and session scope
+each mapping. The client asks `resolve-remote` to check the live worker over
+SSH and the local parent over its socket. No plugin runs on the remote host.
+After a restart, a unique native session in the same folder with the same
+agent can inherit the link when the original terminal is gone. The first
+successful online return can record a session ID published after spawn.
+Roadmap recovery repeats adoption for verified workers, including those
+without a stable native session. It never transfers another parent's worker.
+
+On disconnect, the client passes the last visible pane and
+`HERDR_WORKER_VIEW` to `resolve-remote --offline`. Only the local parent
+is queried. The stored fingerprint covers the pane, tab, label, folder and
+agent. The boot ID must match the last verified view. Before the first
+online shortcut, the server start time must precede registration, which
+assumes synchronized clocks. SSH timeout or connection failure before a
+snapshot can use this same cache. A missing or ambiguous match leaves focus
+unchanged. Older links need an online jump or adoption to populate the cache.
+
+Use `herdr-parent` outside Herdr to attach to a running stock 0.9.0 server.
+Ctrl+B then Shift+O on a saved machine switches the client back to Local
+and selects the parent pane. The stock client still supports local returns.
+The Mac's `build-herdr-parent` applies the version-pinned patch in
+`~/dotfiles/.config/herdr/remote-parent.patch`. Recheck protocol compatibility
+and rebuild the patch before using it with another release.
+
 **Interactive Codex orchestration.** `scripts/codex_wake.sh` runs on the Mac in the
 orchestrator's Herdr pane. See `--help` and each action's help for usage. The helper
 detaches a process for a timer, a Status watch, or an existing worker wait. Remote

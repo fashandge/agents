@@ -40,6 +40,7 @@ import yaml
 from agents import env
 from agents.orchestration import handoff
 from agents.orchestration import handoff_launcher
+from agents.orchestration import worker_parent
 
 
 SPAWN_STATE_DIRNAME = ".local/state/agents/spawn"
@@ -274,6 +275,7 @@ def spawn(
     cmux_binary: str = handoff_launcher.CMUX_DEFAULT,
     herdr_binary: str = handoff_launcher.HERDR_DEFAULT,
     split: str | None = None, ratio: float | None = None,
+    link_parent: bool = True,
 ) -> dict[str, Any]:
     """Open a tab, start ``agent`` on ``prompt``, and return without waiting.
 
@@ -368,6 +370,12 @@ def spawn(
         adapter.split_into_current(handle, direction=split, ratio=ratio)
         result["split"] = split
     _deliver(result, adapter=adapter, handle=handle, agent=agent, cwd=cwd, prompt=prompt)
+    if link_parent and backend == "herdr" and os.environ.get("HERDR_ENV") == "1":
+        # Delivery already succeeded. A shortcut failure must never trigger a second spawn.
+        try:
+            result["navigation"] = worker_parent.navigate("spawn", handle, binary=herdr_binary)
+        except Exception as exc:
+            result["navigation_error"] = str(exc)
     return result
 
 
@@ -479,6 +487,14 @@ def spawn_remote(
         raise handoff_launcher.AdapterError("remote spawn returned no handle")
     remote_result["host"] = host
     remote_result["backend"] = f"ssh_{remote_result.get('backend', 'herdr')}"
+    if remote_result["backend"] == "ssh_herdr" and os.environ.get("HERDR_ENV") == "1":
+        # Only the caller has the parent identity and local machine catalog.
+        try:
+            remote_result["navigation"] = worker_parent.navigate(
+                "spawn", remote_result["handle"], remote_host=host, expected_agent=agent,
+            )
+        except Exception as exc:
+            remote_result["navigation_error"] = str(exc)
     return remote_result
 
 
@@ -521,7 +537,7 @@ def receive_spawn_request(request: dict[str, Any]) -> dict[str, Any]:
         agent=request.get("agent") or "claude", backend="herdr",
         model=request.get("model"), effort=request.get("effort"),
         pmode=request.get("pmode") or "bypassPermissions",
-        workspace=workspace, private_dir=private_dir,
+        workspace=workspace, private_dir=private_dir, link_parent=False,
     )
 
 
@@ -529,7 +545,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Spawn a coding agent in a new terminal tab and return immediately. "
-            "No handoff protocol, no run directory, no monitoring, no bookkeeping."
+            "From a local Herdr agent, link local and saved SSH workers to the caller. "
+            "Remote return requires the herdr-parent client. No handoff protocol or monitoring."
         ),
     )
     parser.add_argument("label", help="tab label; also names the private spawn directory")

@@ -743,6 +743,9 @@ def test_remote_spawn_rejects_an_oversized_prompt(tmp_path, monkeypatch):
 
 
 def test_receive_spawn_request_places_the_worker_by_workspace_label(tmp_path, adapter, monkeypatch):
+    monkeypatch.setenv("HERDR_ENV", "1")
+    monkeypatch.setattr(spawn_worker.worker_parent, "navigate",
+                        lambda *args, **kwargs: pytest.fail("remote spawn linked a local caller"))
     monkeypatch.setattr(
         handoff_launcher, "_herdr_workspace_by_label",
         lambda label, cwd, binary=handoff_launcher.HERDR_DEFAULT: "w7" if label == "REMOTE_WORKERS" else "w9",
@@ -836,3 +839,65 @@ def test_codex_trusts_only_the_folder_of_the_launch_and_only_for_the_run(tmp_pat
     override = argv[argv.index("-c") + 1]
     assert tomllib.loads(override) == {"projects": {str(folder): {"trust_level": "trusted"}}}
     assert argv[-1] == "the task" and "--dangerously-bypass-approvals-and-sandbox" in argv
+
+
+def test_local_herdr_spawn_returns_parent_navigation(tmp_path, monkeypatch, adapter, no_trust_gate):
+    monkeypatch.setenv("HERDR_ENV", "1")
+    navigation = {"worker": adapter.handle, "parent": "w7:p1", "tab_id": "w1:tB"}
+    monkeypatch.setattr(spawn_worker.worker_parent, "navigate", lambda *a, **kw: navigation)
+    result = spawn_worker.spawn(
+        label="worker", prompt=write_prompt(tmp_path), cwd=tmp_path, agent="pi", backend="herdr",
+    )
+    assert result["navigation"] == navigation
+
+
+@pytest.mark.parametrize("backend", ["herdr", "tmux", "cmux"])
+def test_local_parent_shortcut_is_optional(tmp_path, monkeypatch, adapter, no_trust_gate, backend):
+    monkeypatch.setenv("HERDR_ENV", "1")
+    calls = []
+
+    def register(action, handle, *, binary):
+        calls.append((action, handle, binary))
+        raise OSError("unwritable plugin state")
+
+    monkeypatch.setattr(spawn_worker.worker_parent, "navigate", register)
+    result = spawn_worker.spawn(
+        label="worker", prompt=write_prompt(tmp_path), cwd=tmp_path, agent="pi",
+        backend=backend, herdr_binary="test-herdr",
+    )
+    assert result["prompt_sent"] and len(adapter.launched) == 1
+    if backend == "herdr":
+        assert calls == [("spawn", adapter.handle, "test-herdr")]
+        assert result["navigation_error"] == "unwritable plugin state"
+    else:
+        assert not calls and "navigation_error" not in result
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_remote_parent_registration_after_delivery(tmp_path, monkeypatch, available):
+    monkeypatch.setenv("HERDR_ENV", "1")
+    events = []
+
+    def launch(host, argv, **kwargs):
+        events.append("delivered")
+        return Completed(stdout=json.dumps({"handle": "w7:p4", "backend": "herdr"}))
+
+    def register(action, worker, *, remote_host, expected_agent):
+        assert expected_agent == "pi"
+        events.append((action, worker, remote_host))
+        if not available:
+            raise spawn_worker.worker_parent.NavigationError("profile missing")
+        return {"parent": "w1:p1"}
+
+    monkeypatch.setattr(handoff_launcher, "_run_ssh", launch)
+    monkeypatch.setattr(spawn_worker.worker_parent, "navigate", register)
+    result = spawn_worker.spawn_remote(
+        host="test-box", remote_python="/opt/py", label="r", prompt=write_prompt(tmp_path),
+        remote_cwd=Path("/tmp"), agent="pi",
+    )
+    assert events == ["delivered", ("spawn", "w7:p4", "test-box")]
+    assert result["handle"] == "w7:p4"
+    if available:
+        assert result["navigation"]["parent"] == "w1:p1"
+    else:
+        assert result["navigation_error"] == "profile missing"
