@@ -76,6 +76,7 @@ A start must fit exactly one line of the roadmap: make it longer until it does. 
 HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(\S.*)$")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 TABLE_RULE = re.compile(r"^\|\s*:?-{3,}")
+UNESCAPED_PIPE = re.compile(r"(?<!\\)\|")
 OPEN_WORD = re.compile(r"\bopen\b", re.IGNORECASE)
 
 
@@ -185,6 +186,14 @@ def one_line(lines: list[str], start: Any, what: str, errors: list[str], gone: l
     listed = "; ".join(f"line {index + 1}: {shown(lines[index])}" for index in found[:5])
     errors.append(f"{what}: {len(found)} lines start with {json.dumps(start, ensure_ascii=False)}, make it longer ({listed})")
     return None
+
+
+def cells(line: str) -> list[str] | None:
+    """Return the raw cells of a table row, or None if the line is not one."""
+    pieces = UNESCAPED_PIPE.split(line)
+    if len(pieces) < 3 or pieces[0].strip() or pieces[-1].strip():
+        return None
+    return pieces[1:-1]
 
 
 def table_head(lines: list[str], start: int) -> list[str]:

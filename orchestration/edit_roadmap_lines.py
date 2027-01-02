@@ -51,6 +51,7 @@ from typing import Any
 from agents.orchestration import archive_roadmap_parts
 from agents.orchestration import context_size
 from agents.orchestration import handoff
+from agents.orchestration import roadmap_closures
 
 
 NOTHING = "nothing was changed"
@@ -73,7 +74,7 @@ FUTURE_LINE = re.compile(r"^- F\d+: \S")  # a future item has a number of its ow
 ITEM_WITHOUT_NAME = re.compile(r"\bitem (\d+[a-z]?)\b(?! \()")
 NO_ITEMS = re.compile(r"^nothing\b", re.IGNORECASE)
 ITEM_FORM = '"- 8 (one-table): step 2 in review"'
-UNESCAPED_PIPE = re.compile(r"(?<!\\)\|")
+UNESCAPED_PIPE = archive_roadmap_parts.UNESCAPED_PIPE
 TITLE_START = 60
 BELOW_SHOWN = 60
 TITLE_WHEN = re.compile(r" on \d{4}-\d{2}-\d{2} at \d{2}:\d{2}:")
@@ -202,12 +203,7 @@ def entry_end(lines: list[str], heads: dict[int, tuple[int, str]], code: dict[in
     return end
 
 
-def cells(line: str) -> list[str] | None:
-    """Return the raw cells of a table row, or None if the line is not one. A pipe inside a cell is written ``\\|``."""
-    pieces = UNESCAPED_PIPE.split(line)
-    if len(pieces) < 3 or pieces[0].strip() or pieces[-1].strip():
-        return None
-    return pieces[1:-1]
+cells = archive_roadmap_parts.cells
 
 
 def columns(lines: list[str], row: int) -> list[str] | None:
@@ -417,9 +413,14 @@ def plan(roadmap_text: str, archive_text: str | None, action: dict[str, Any], ro
     archive_lines, archive_newline, _ = (
         archive_roadmap_parts.split_lines(archive_text, "archive", NOTHING) if archive_text else ([], newline, True)
     )
+    do, under = action["do"], action.get("under")
+    if do in ("close", "undo-close"):
+        return roadmap_closures.plan(lines, newline, ended, archive_text, archive_lines, archive_newline,
+                                     action, roadmap_name, when)
+    if do in ("list-closed", "show-closed", "search-archive"):
+        return {"result": roadmap_closures.lookup(archive_lines, action, roadmap_name, lines)}
     heads = archive_roadmap_parts.headings(lines)
     code = code_ends(lines)
-    do, under = action["do"], action.get("under")
     result: dict[str, Any] = {"action": do, "changed": True}
     # Each change is a half-open range of lines and what takes its place; `taken` is what leaves, for the archive.
     changes: list[tuple[int, int, list[str]]] = []
@@ -590,6 +591,9 @@ def plan(roadmap_text: str, archive_text: str | None, action: dict[str, Any], ro
     if archive_text and not (new_archive or "").startswith(archive_text):
         raise handoff.HandoffError(f"{NOTHING}: the archive would lose text that it has", 1)
 
+    if do == "glance":
+        if message := roadmap_closures.reminder(kept, set(roadmap_closures.records(archive_lines, roadmap_name)[0])):
+            result["archive_reminder"] = message
     if do == "glance" and action.get("shown"):
         new_heads = archive_roadmap_parts.headings(kept)
         result["block"] = "\n".join(glance_block(kept, new_heads, *glance(kept, new_heads)))
@@ -771,6 +775,20 @@ def exclude_from_git(
 
 def as_text(result: dict[str, Any]) -> str:
     do = result["action"]
+    if do in ("close", "undo-close"):
+        if not result["changed"]:
+            return f"unchanged: {do} {result['number']} already done"
+        dry = " (dry run: nothing written)" if result["dry_run"] else ""
+        return f"{do} {result['number']}{dry}\n{result['finished']}"
+    if do == "list-closed":
+        return "\n".join(f"{r['number']} {r['name']} — {r['result']} ({r['proof']})" for r in result["items"])
+    if do == "show-closed":
+        return f"{result['number']} {result['name']} — {result['result']} ({result['proof']})\n{result['text']}"
+    if do == "search-archive":
+        matches = [f"{r['line']}: {r['text']}" for r in result["matches"]]
+        if result["total"] > len(matches):
+            matches.append(f"First 50 of {result['total']} matches. Narrow the search.")
+        return "\n".join(matches)
     if do == "exclude-from-git":
         if result["repository"] is None:
             return "unchanged: the roadmap is in no working tree of a git repository, so nothing shows its files as changed"
@@ -841,7 +859,7 @@ def as_text(result: dict[str, Any]) -> str:
     if result["dry_run"] and result["changed"]:
         line += " (dry run: nothing written)"
     # The block comes last and whole: it is shown to the user word for word, and the reminder is not for them.
-    return "\n".join([line, *(result[key] for key in ("context_reminder", "block") if result.get(key))])
+    return "\n".join([line, *(result[key] for key in ("context_reminder", "archive_reminder", "block") if result.get(key))])
 
 
 ENTRY_HELP = (
@@ -909,6 +927,38 @@ def build_parser() -> argparse.ArgumentParser:
             epilog="example:\n" + "\n".join("  " + line for line in example.split("\n")),
         )
 
+    read_archive = argparse.ArgumentParser(add_help=False)
+    read_archive.set_defaults(dry_run=False)
+    read_archive.add_argument("--archive", type=Path, help="default: archive.md beside the roadmap")
+    close = action(
+        "close", "Archive a finished item or light job and update Finished.",
+        "Moves the status row (# | Item | Status), worker rows and optional ## N. section verbatim.\n"
+        "Keep session IDs, folders and logs in those rows. Use one line each for the result and proof.\n"
+        "Resolve the reported questions, timers, owed steps, watches and unfinished follow-ups first.\n"
+        "After an interruption repeat the same call. Use undo-close to restore it.", [writes],
+        "edit_roadmap_lines.sh plan.md close 4b --name export --result 'Report delivered' --proof answers/report.md",
+    )
+    close.add_argument("--name", help="short name for Finished, up to 60 characters (default: item's name cell)")
+    close.add_argument("--result", required=True, help="short outcome")
+    close.add_argument("--proof", required=True, help="log, commit or answer file")
+    undo = action(
+        "undo-close", "Put a closed item back at its original place.",
+        "Uses table and heading neighbours. Refuses conflicting edits. Leaves the archive intact.", [writes],
+        "edit_roadmap_lines.sh plan.md undo-close 4b --dry-run",
+    )
+    show_closed = action(
+        "show-closed", "Read one closed item from the archive.", "Includes the result, proof and moved text.",
+        [read_archive], "edit_roadmap_lines.sh plan.md show-closed 4b --text",
+    )
+    for command in (close, undo, show_closed):
+        command.add_argument("number", help="exact item number, optionally ending in one lowercase letter")
+    action("list-closed", "List all closed items in closing order.", "Undone moves are omitted.", [read_archive],
+           "edit_roadmap_lines.sh plan.md list-closed --text")
+    search = action("search-archive", "Find literal text in the archive, ignoring case.",
+                    "Returns up to 50 matching lines with line numbers. Narrow the query for more.", [read_archive],
+                    "edit_roadmap_lines.sh plan.md search-archive report --text")
+    search.add_argument("query", help="text to find, such as a session ID or folder")
+    search.add_argument("--history", action="store_true", help="also search replaced and dropped wording")
     add = action(
         "add", "Add new lines from standard input.",
         "With --under alone the place follows from the text: a row goes below the last row of the section's first\n"
@@ -1016,7 +1066,8 @@ def main(argv: list[str] | None = None) -> int:
                 raise refuse("this action needs the new text on standard input, such as a here-document")
             action = {
                 "do": args.do, "text": sys.stdin.read() if needs_text else None,
-                **{key: getattr(args, key) for key in ("under", "after", "entry", "row", "column", "set", "as_of", "shown") if hasattr(args, key)},
+                **{key: getattr(args, key) for key in ("under", "after", "entry", "row", "column", "set", "as_of", "shown",
+                                                       "number", "name", "result", "proof", "query", "history") if hasattr(args, key)},
             }
             archive = args.archive or args.roadmap.with_name(archive_roadmap_parts.ARCHIVE_NAME)
             result = edit(args.roadmap, archive, action, dry_run=args.dry_run)

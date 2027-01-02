@@ -45,6 +45,7 @@ from agents.orchestration import compact_session
 from agents.orchestration import context_size
 from agents.orchestration import handoff
 from agents.orchestration import handoff_launcher
+from agents.orchestration import roadmap_closures
 from agents.orchestration import handoff_watcher
 from agents.orchestration import item_cleanup_host
 from agents.orchestration import wait_worker
@@ -680,6 +681,8 @@ def as_text(result: dict[str, Any]) -> str:
         lines += [f"{key}: {result[key]}" for key in ("tab", "pane", "session", "process", "claimed_at") if result.get(key)]
         if result.get("context_reminder"):
             lines.append(result["context_reminder"])
+        if result.get("archive_reminder"):
+            lines.append(result["archive_reminder"])
         return "\n".join(lines)
     lines = [f"{result['done']}: {result['roadmap']}"]
     if result.get("herdr_server"):
@@ -773,6 +776,8 @@ def main(argv: list[str] | None = None) -> int:
             result = claim(resolved(args.roadmap), take_over=args.take_over, world=world)
         elif args.do == "check":
             result = check(resolved(args.roadmap), world=world)
+            if result["holder"] == "you" and (message := roadmap_closures.check_reminder(Path(result["roadmap"]))):
+                result["archive_reminder"] = message
             if reminder := context_size.reminder(args.herdr_binary):
                 result["context_reminder"] = reminder
         else:

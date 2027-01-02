@@ -572,6 +572,8 @@ def test_the_command_prints_one_line_with_text_and_one_json_object_without(files
     code, out, _ = run_main(monkeypatch, capsys, files, ["glance", "--shown", "--text"])
     first, rest = out.split("\n", 1)
     assert first.startswith("glance: As of 2026-01-01 10:00, Last shown 2026-01-02 03:04; old form: In flight: set that list again")
+    reminder, rest = rest.split("\n", 1)
+    assert reminder == "archive: closed items still in roadmap: 1 (use close)"
     assert rest.startswith("As of 2026-01-01 10:00. Last shown: 2026-01-02 03:04.\n\n- **Finished:**")
 
     code, out, _ = run_main(monkeypatch, capsys, files, ["show", "--under", "## Rules", "--text"])
