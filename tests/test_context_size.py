@@ -30,6 +30,8 @@ def session(monkeypatch, tmp_path):
     }}
 
     def herdr(argv):
+        if argv == ["herdr", "agent", "list"]:
+            return {"agents": list(agents.values()), "type": "agent_list"}
         assert argv[:3] == ["herdr", "agent", "get"]
         if argv[3] not in agents:
             raise handoff_launcher.AdapterError(f"agent target {argv[3]} not found")
@@ -194,6 +196,14 @@ def test_above_the_limit_both_commands_say_so_and_what_to_do(calling, command):
         assert out.split(reminder + "\n")[1].startswith("As of 2026-01-01 10:00.")
 
 
+def test_other_sessions_in_other_panes_do_not_keep_the_reminder_away(calling):
+    agents, transcript = calling
+    transcript.write_text(of_size(700_000))
+    agents["w1:p2"] = {"agent": "codex", "pane_id": "w1:p2", "agent_session": None}
+    agents["w1:p3"] = {"agent": "claude", "pane_id": "w1:p3", "agent_session": {"value": "another"}}
+    assert context_size.reminder().startswith("context: about 700k")
+
+
 def test_the_reminder_begins_above_the_limit_not_at_it(calling):
     _, transcript = calling
     transcript.write_text(of_size(context_size.LIMIT))
@@ -226,6 +236,14 @@ def another_session_in_the_pane(agents, transcript, monkeypatch):
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "00000000-0000-4000-8000-000000000002")
 
 
+def the_same_conversation_in_a_second_pane(agents, transcript, monkeypatch):
+    agents["w1:p2"] = {**agents["w1:p1"], "pane_id": "w1:p2"}  # the last answer may be that pane's
+
+
+def the_session_in_another_pane_only(agents, transcript, monkeypatch):
+    agents["w1:p2"] = {**agents.pop("w1:p1"), "pane_id": "w1:p2"}
+
+
 def unknown_pane(agents, transcript, monkeypatch):
     agents.clear()
 
@@ -244,7 +262,8 @@ def below_the_limit(agents, transcript, monkeypatch):
 
 @pytest.mark.parametrize("case", [
     below_the_limit, right_after_a_compaction, no_transcript, not_in_herdr, not_claude_code,
-    codex_with_an_inherited_session, another_session_in_the_pane, unknown_pane, record_without_its_fields,
+    codex_with_an_inherited_session, another_session_in_the_pane,
+    the_same_conversation_in_a_second_pane, the_session_in_another_pane_only, unknown_pane, record_without_its_fields,
 ])
 def test_below_the_limit_or_without_a_size_both_commands_print_what_they_always_did(calling, command, monkeypatch, case):
     agents, transcript = calling

@@ -158,8 +158,9 @@ def reminder(binary: str = handoff_launcher.HERDR_DEFAULT) -> str | None:
     """Return a line for the calling session if its context is above the limit, else None.
 
     The calling session is the one that Claude Code names in the command's environment.  Both
-    that and the pane can be inherited from another session, so the size counts only if herdr
-    has this very session in this very pane.
+    that and the pane can be inherited from another session, and a conversation that was resumed
+    in a second pane writes into the same transcript, where the last answer may be the other
+    pane's.  So the size counts only if herdr has this very session in this pane and in no other.
 
     The command that asks has done its own work by now: whatever keeps the size from being
     read, also a fault of this module, must not make that work look failed.
@@ -168,13 +169,16 @@ def reminder(binary: str = handoff_launcher.HERDR_DEFAULT) -> str | None:
     if not handle or not session:
         return None
     try:
-        size = context_size(binary, handle)
+        agents = handoff_launcher._herdr_result([binary, "agent", "list"])["agents"]  # noqa: SLF001
+        if [a["pane_id"] for a in agents if (a.get("agent_session") or {}).get("value") == session] != [handle]:
+            return None
+        tokens = context_size(binary, handle)["context_tokens"]
     except Exception:  # noqa: BLE001  (see above)
         return None
-    if size["session"] != session or size["context_tokens"] <= LIMIT:
+    if tokens <= LIMIT:
         return None
     return (
-        f"context: about {size['context_tokens'] // 1000:,}k tokens in use, above the limit of {LIMIT // 1000:,}k: "
+        f"context: about {tokens // 1000:,}k tokens in use, above the limit of {LIMIT // 1000:,}k: "
         "compact this session at the next natural break. First write down what only this conversation has; then start "
         "compact_session.sh in the background, as the last command of the turn (its --help has the form)"
     )
