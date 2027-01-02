@@ -426,8 +426,15 @@ def plan(roadmap_text: str, archive_text: str | None, action: dict[str, Any], ro
     changes: list[tuple[int, int, list[str]]] = []
     taken: list[dict[str, Any]] = []
     restamped: list[str] = []
+    omitted: list[str] = []
 
     def take(start: int, end: int, note: str) -> None:
+        if end == start + 1 and lines[start].startswith("|"):
+            page = roadmap_closures.Roadmap(lines)
+            if any(r.index == start and r.light for group in page.rows.values() for r in group):
+                omitted.append(lines[start])
+                result["light_job"] = True
+                return
         taken.append({
             "place": place_of(heads, start), "note": note,
             "head": archive_roadmap_parts.table_head(lines, start), "block": lines[start:end], "first": lines[start],
@@ -582,6 +589,7 @@ def plan(roadmap_text: str, archive_text: str | None, action: dict[str, Any], ro
 
     need = Counter(line.rstrip() for line in lines if line.strip())
     need.subtract(line.rstrip() for line in restamped)  # the two times are the clock's, and are not kept
+    need.subtract(line.rstrip() for line in omitted)
     in_archive = [line for part in taken for line in part["block"]]  # added now, or there from a run that stopped
     have = Counter(line.rstrip() for line in [*kept, *in_archive] if line.strip())
     lost = [line for line, count in need.items() if have[line] < count]
@@ -856,6 +864,8 @@ def as_text(result: dict[str, Any]) -> str:
         line = f"dropped: {where}, {result['chars_before']:,} characters{before}"
     if result.get("long"):
         line += f"; long: {result['long']}"
+    if result.get("light_job"):
+        line += "; light job: old wording not retained"
     if result["dry_run"] and result["changed"]:
         line += " (dry run: nothing written)"
     # The block comes last and whole: it is shown to the user word for word, and the reminder is not for them.
@@ -873,8 +883,8 @@ NEW_TEXT_HELP = (
     f"A result says `long` when the new text of one entry has more than {LONG_ENTRY} characters."
 )
 KEPT_HELP = (
-    "The wording that an edit takes out of the roadmap is added at the end of the archive beside it, word for\n"
-    "word, so nothing is lost; the result names the archive's entry as `archived`."
+    "The editor appends replaced or dropped wording to the archive and reports its entry as `archived`.\n"
+    "Exception: it discards prior versions of status rows whose Item starts with 'Light job'."
 )
 
 
@@ -933,17 +943,21 @@ def build_parser() -> argparse.ArgumentParser:
     close = action(
         "close", "Archive a finished item or light job and update Finished.",
         "Moves the status row (# | Item | Status), worker rows and optional ## N. section verbatim.\n"
-        "Keep session IDs, folders and logs in those rows. Use one line each for the result and proof.\n"
+        "Keep session IDs, folders and logs in those rows. Supply --result and --proof.\n"
+        "For an open row whose Item starts with 'Light job', supply --name, --session (repeat per worker)\n"
+        "and --proof instead. Only a dated short row survives, including on undo. Already closed rows move as is.\n"
         "Resolve the reported questions, timers, owed steps, watches and unfinished follow-ups first.\n"
         "After an interruption repeat the same call. Use undo-close to restore it.", [writes],
         "edit_roadmap_lines.sh plan.md close 4b --name export --result 'Report delivered' --proof answers/report.md",
     )
     close.add_argument("--name", help="short name for Finished, up to 60 characters (default: item's name cell)")
-    close.add_argument("--result", required=True, help="short outcome")
+    close.add_argument("--result", help="short outcome (omitted for new light jobs)")
+    close.add_argument("--session", action="append", help="one worker session ID for a new light job, repeatable")
     close.add_argument("--proof", required=True, help="log, commit or answer file")
     undo = action(
         "undo-close", "Put a closed item back at its original place.",
-        "Uses table and heading neighbours. Refuses conflicting edits. Leaves the archive intact.", [writes],
+        "Uses table and heading neighbours. Refuses conflicting edits. Leaves the archive intact.\n"
+        "For a light job only the archived short row can be restored.", [writes],
         "edit_roadmap_lines.sh plan.md undo-close 4b --dry-run",
     )
     show_closed = action(
@@ -1067,7 +1081,7 @@ def main(argv: list[str] | None = None) -> int:
             action = {
                 "do": args.do, "text": sys.stdin.read() if needs_text else None,
                 **{key: getattr(args, key) for key in ("under", "after", "entry", "row", "column", "set", "as_of", "shown",
-                                                       "number", "name", "result", "proof", "query", "history") if hasattr(args, key)},
+                                                       "number", "name", "result", "proof", "session", "query", "history") if hasattr(args, key)},
             }
             archive = args.archive or args.roadmap.with_name(archive_roadmap_parts.ARCHIVE_NAME)
             result = edit(args.roadmap, archive, action, dry_run=args.dry_run)

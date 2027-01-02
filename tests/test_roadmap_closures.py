@@ -23,7 +23,7 @@ As of 2026-01-01 10:00. Last shown: 2026-01-01 09:00.
 |---|---|---|
 | 2 | Paint | Ready |
 | 2b | Tiles | **Closed.** |
-| 12 | Light job, kiln | session-test in /demo, session-extra |
+| 12 | Light job, kiln | Closed. session-test in /demo, session-extra |
 | 42 | Show | Active |
 
 ## 2. Paint
@@ -93,6 +93,30 @@ def test_light_job_list_and_read_from_cli(files, capsys):
     assert "session-extra" in run("show-closed", "12")["text"]
     assert "session-test" in run("search-archive", "/DEMO")["matches"][0]["text"]
     assert "log-12" in log.read_text()
+
+
+def test_new_light_job_keeps_only_one_short_row_on_close_and_undo(files, capsys, monkeypatch):
+    road, log = files
+    road.write_text(PAGE.replace("Closed. session-test in /demo, session-extra", "working draft")
+                    .replace("Light job, kiln", "Light job, kiln: lengthy request"))
+    monkeypatch.setattr(archive, "now_text", lambda: "2026-01-02 at 12:00")
+    editor.edit(*files, dict(do="set-cell", row="| 12 |", column="Status", text="draft two"))
+    editor.edit(*files, dict(do="replace", entry="| 12 |", text="| 12 | Light job, kiln: lengthy request | delivered |"))
+    assert not log.exists()
+    with pytest.raises(handoff.HandoffError, match="--session"):
+        close(files, "12")
+    args = [str(road), "close", "12", "--name", "kiln", "--session", "test-one", "--session", "test-two",
+            "--proof", "answers/kiln.md"]
+    assert editor.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["light_job"]
+    short = "| 12 | Light job, kiln | Closed 2026-01-02. Sessions test-one, test-two. answers/kiln.md |"
+    assert short not in road.read_text()
+    assert log.read_text().splitlines().count(short) == 1
+    assert all(s not in log.read_text() for s in ("draft", "lengthy request", "delivered"))
+    assert editor.main(args) == 0 and not json.loads(capsys.readouterr().out)["changed"]
+    assert editor.edit(*files, {"do": "show-closed", "number": "12"})["text"] == short
+    undo(files, "12")
+    assert short in road.read_text() and "lengthy request" not in road.read_text()
 
 
 @pytest.mark.parametrize("heading,entry", [
@@ -219,8 +243,9 @@ def test_reminders_are_outside_the_block_and_for_the_owner(files, monkeypatch, c
     assert editor.main([str(road), "glance", "--shown", "--text"]) == 0
     output = capsys.readouterr().out
     assert output.count("archive:") == 1 and output.index("archive:") < output.index("\nAs of 2026")
-    assert "2b (use close)" in output and "2, 2b" not in output
+    assert "2b, 12 (use close)" in output and "2, 2b" not in output
     close(files, "2b")
+    close(files, "12")
     assert "archive_reminder" not in editor.edit(*files, dict(do="glance", shown=True))
     road.write_text(road.read_text() + "\n## 2b. Stray section\n")
     for holder in ("you", "another process"):

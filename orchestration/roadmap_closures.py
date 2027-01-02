@@ -45,6 +45,10 @@ class Row:
     status: str
     table: int
 
+    @property
+    def light(self) -> bool:
+        return bool(re.match(r"^light job\b", plain(self.name)))
+
 
 class Roadmap:
     """Index the status and worker tables separately from references to their items."""
@@ -262,7 +266,29 @@ def row_key(line: str) -> str:
     return cells[0] if cells else ""
 
 
-def capture(page: Roadmap, number: str, event: dict) -> list[str]:
+def light_row(page: Roadmap, row: Row, event: dict, sessions: list[str], date: str) -> str:
+    """Only this short row survives a light job. Undo restores this same row."""
+    if not event.get("name") or not sessions:
+        raise refuse("a light job needs --name and --session for each worker, plus --proof")
+    if any(not archive.one_line_of_text(s) or not s.strip() for s in sessions):
+        raise refuse("each --session needs a worker session ID")
+    number = event["number"]
+    if number in page.sections or number in page.workers:
+        raise refuse("a light job has only one row; resolve its separate section or worker rows first")
+    headers = page.tables[row.table]
+    cells = [""] * len(headers)
+    cells[0] = number
+    cells[next(i for i, h in enumerate(headers) if i and h in ("name", "item", "job", "task"))] = "Light job, " + event["name"]
+    status = headers.index("status" if "status" in headers else "state")
+    cells[status] = f"Closed {date}. Sessions {', '.join(sessions)}. {event['proof']}"
+    line = "| " + " | ".join(cells) + " |"
+    if len(fields(line)) != len(headers):
+        raise refuse("escape pipes in the name, sessions and proof with a backslash")
+    event.update(sessions=sessions, result="Light job", date=date)
+    return line
+
+
+def capture(page: Roadmap, number: str, event: dict, sessions: list[str], date: str) -> list[str]:
     rows = page.rows.get(number, [])
     sections = page.sections.get(number, [])
     if len(rows) != 1 or len(sections) > 1:
@@ -270,6 +296,13 @@ def capture(page: Roadmap, number: str, event: dict) -> list[str]:
                      f"{[r.index + 1 for r in rows]} and sections {[i + 1 for i in sections]}")
     lines = page.lines
     row = rows[0]
+    compact = None
+    if row.light and not CLOSED.match(plain(row.status)):
+        compact = light_row(page, row, event, sessions, date)
+    elif sessions:
+        raise refuse("--session is only for an unfinished 'Light job' row; closed legacy rows move verbatim")
+    elif not event.get("result"):
+        raise refuse("give the short outcome with --result")
     event["name"] = event.get("name") or row.name
     if not event["name"] or event["name"] == number:
         raise refuse("give the item's short name with --name")
@@ -279,10 +312,11 @@ def capture(page: Roadmap, number: str, event: dict) -> list[str]:
     body = []
 
     def save(start: int, end: int, **anchors: Any) -> None:
-        block = lines[start:end]
-        body.extend(["", f"> **From lines {start + 1}–{end}.**", ""])
-        if "table" in anchors:
-            body.extend(anchors["table"])
+        block = [compact] if compact else lines[start:end]
+        if not compact:
+            body.extend(["", f"> **From lines {start + 1}–{end}.**", ""])
+            if "table" in anchors:
+                body.extend(anchors["table"])
         parts.append(dict(start=start, count=len(block), offset=len(body) + 1, digest=digest(block), **anchors))
         body.extend(block)
 
@@ -353,21 +387,24 @@ def plan(lines: list[str], newline: str, ended: bool, archive_text: str | None, 
     if do == "close":
         for key in ("name", "result", "proof"):
             value = action.get(key)
-            if key == "name" and value is None:
+            if key in ("name", "result") and value is None:
                 continue
             if not archive.one_line_of_text(value) or not value.strip():
                 raise refuse(f"--{key} must be a nonempty line")
             event[key] = value.strip()
         if faults := page.blockers(number):
             raise refuse(f"item {number} still has work:\n" + "\n".join(faults))
-        body = capture(page, number, event)
-        if retry and any(prior[k] != event[k] for k in ("name", "result", "proof")):
-            raise refuse("repeat the interrupted close with the original name, result and proof")
+        body = capture(page, number, event, action.get("session") or [], (prior if retry else {}).get("date", when[:10]))
+        if retry and any(prior.get(k) != event.get(k) for k in ("name", "result", "proof", "sessions")):
+            raise refuse("repeat the interrupted close with the original name, result, sessions and proof")
         closed[number] = event
         for part in event["parts"]:
             changes.append((part["start"], part["count"], []))
         note = f"{event['result']} — {event['proof']}"
         title = f"Closed item {number}: {event['name']}"
+        if "sessions" in event:
+            note, title = "", f"Closed light job {number}"
+            result["light_job"] = True
     else:
         original = prior["original"] if retry else closed.get(number)
         if not original or present:
@@ -392,9 +429,12 @@ def plan(lines: list[str], newline: str, ended: bool, archive_text: str | None, 
                                                 when, "", ["", lines[at]])])
         new_archive = archive.archive_with(archive_text, added, roadmap_name, archive_newline)
     new_history = archive.split_lines(new_archive, "archive")[0]
-    if not new_archive.startswith(archive_text or "") or Counter(lines) - Counter(kept + new_history):
+    required = Counter(lines)
+    if result.get("light_job"):
+        required.subtract([lines[page.rows[number][0].index]])
+    if not new_archive.startswith(archive_text or "") or required - Counter(kept + new_history):
         raise handoff.HandoffError("the archive or roadmap would lose lines", 1)
     if do == "close" and not retry:
         records(new_history, roadmap_name)
-    result.update(changed=True, every_line_kept=True, finished=finished, finished_earlier_move=bool(retry))
+    result.update(changed=True, every_line_kept=not result.get("light_job"), finished=finished, finished_earlier_move=bool(retry))
     return {"roadmap": newline.join(kept) + (newline if ended else ""), "archive": new_archive, "result": result}
