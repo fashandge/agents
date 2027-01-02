@@ -29,6 +29,9 @@ a file that git does not track, so each edit here would still put the roadmap's 
 new line and the archive's new entry on the screen.  It leaves out what git ignores, as
 the rules stand when a session starts: ``exclude-from-git`` adds the roadmap's files to
 the local exclude list of their repository.
+
+``glance`` also reminds a session whose context is above the limit of ``context_size`` to
+compact itself: an orchestrator runs it at every event.
 """
 
 from __future__ import annotations
@@ -46,6 +49,7 @@ from pathlib import Path
 from typing import Any
 
 from agents.orchestration import archive_roadmap_parts
+from agents.orchestration import context_size
 from agents.orchestration import handoff
 
 
@@ -836,7 +840,8 @@ def as_text(result: dict[str, Any]) -> str:
         line += f"; long: {result['long']}"
     if result["dry_run"] and result["changed"]:
         line += " (dry run: nothing written)"
-    return line + ("\n" + result["block"] if result.get("block") else "")
+    # The block comes last and whole: it is shown to the user word for word, and the reminder is not for them.
+    return "\n".join([line, *(result[key] for key in ("context_reminder", "block") if result.get(key))])
 
 
 ENTRY_HELP = (
@@ -869,7 +874,9 @@ def build_parser() -> argparse.ArgumentParser:
             "changes nothing), dry_run, lines,\n"
             "under (the heading above), chars_before, chars, archived, long, roadmap, archive, roadmap_bytes_before,\n"
             "roadmap_bytes; add: after (the line above the new one); set-cell: column; glance: as_of, last_shown, set,\n"
-            "block (with --shown); show: text, or chars and headings (line, heading, chars, longest_line);\n"
+            "block (with --shown), context_reminder (only if the context of the Claude Code session that runs this is above\n"
+            f"{context_size.LIMIT:,} tokens: what to do about it; with --text a line of its own, above the block);\n"
+            "show: text, or chars and headings (line, heading, chars, longest_line);\n"
             "exclude-from-git: repository, exclude_file, added, already_excluded, tracked, outside; with --undo: removed,\n"
             "still_ignored.\n"
             "\nexit status: 0 changed, or nothing to change; 2 for a call that does not fit the file, with every fault\n"
@@ -1013,6 +1020,8 @@ def main(argv: list[str] | None = None) -> int:
             }
             archive = args.archive or args.roadmap.with_name(archive_roadmap_parts.ARCHIVE_NAME)
             result = edit(args.roadmap, archive, action, dry_run=args.dry_run)
+            if args.do == "glance" and (reminder := context_size.reminder()):
+                result["context_reminder"] = reminder
     except handoff.HandoffError as exc:
         print(f"edit_roadmap_lines: {exc}", file=sys.stderr)
         return exc.exit_code

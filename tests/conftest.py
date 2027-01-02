@@ -5,6 +5,12 @@ import pytest
 from agents.orchestration import handoff_launcher
 
 
+@pytest.fixture(autouse=True)
+def no_calling_session(monkeypatch):
+    """The tests may run inside a Claude Code session: its own context size must not show up in their results."""
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+
+
 @pytest.fixture
 def box(monkeypatch, tmp_path):
     """A remote host named oci-box: a stand-in for ssh, first in PATH, that runs the command in another home folder.

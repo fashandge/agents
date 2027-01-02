@@ -16,6 +16,9 @@ pane that the caller runs in.  Only Claude Code sessions are read: other agents 
 their transcripts elsewhere and in other forms.  The size of the model's window is
 not in the transcript, so only the tokens in use are given.
 
+``reminder`` is for other commands that an orchestrator runs anyway: above ``LIMIT`` it
+gives them one line that says so, because nobody looks up a size that nobody mentions.
+
 Read-only.
 """
 
@@ -33,6 +36,7 @@ from agents.orchestration import handoff_launcher
 
 
 PROJECTS_DIR = Path.home() / ".claude/projects"
+LIMIT = 500_000  # above this many tokens a session is reminded to compact itself
 INPUT_FIELDS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 
 
@@ -147,6 +151,32 @@ def as_text(result: dict[str, Any]) -> str:
     return (
         f"context: about {round(result['context_tokens'] / 1000)}k tokens in use"
         f" ({result['model'] or 'model unknown'}; {result['handle']} {result['title'] or ''})".replace(" )", ")")
+    )
+
+
+def reminder(binary: str = handoff_launcher.HERDR_DEFAULT) -> str | None:
+    """Return a line for the calling session if its context is above the limit, else None.
+
+    The calling session is the one that Claude Code names in the command's environment.  Both
+    that and the pane can be inherited from another session, so the size counts only if herdr
+    has this very session in this very pane.
+
+    The command that asks has done its own work by now: whatever keeps the size from being
+    read, also a fault of this module, must not make that work look failed.
+    """
+    handle, session = os.environ.get("HERDR_PANE_ID"), os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if not handle or not session:
+        return None
+    try:
+        size = context_size(binary, handle)
+    except Exception:  # noqa: BLE001  (see above)
+        return None
+    if size["session"] != session or size["context_tokens"] <= LIMIT:
+        return None
+    return (
+        f"context: about {size['context_tokens'] // 1000:,}k tokens in use, above the limit of {LIMIT // 1000:,}k: "
+        "compact this session at the next natural break. First write down what only this conversation has; then start "
+        "compact_session.sh in the background, as the last command of the turn (its --help has the form)"
     )
 
 

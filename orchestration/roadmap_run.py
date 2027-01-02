@@ -678,6 +678,8 @@ def as_text(result: dict[str, Any]) -> str:
     if "holder" in result and "done" not in result:
         lines = [f"holder: {result['holder']} ({result['meaning']})"]
         lines += [f"{key}: {result[key]}" for key in ("tab", "pane", "session", "process", "claimed_at") if result.get(key)]
+        if result.get("context_reminder"):
+            lines.append(result["context_reminder"])
         return "\n".join(lines)
     lines = [f"{result['done']}: {result['roadmap']}"]
     if result.get("herdr_server"):
@@ -740,7 +742,9 @@ def build_parser() -> argparse.ArgumentParser:
     action(
         "check",
         "Say whether the session that runs this holds the run. Changes nothing.\n"
-        "fields: holder, meaning, roadmap; with a record also tab, pane, session, process (alive | dead | unknown), claimed_at",
+        "fields: holder, meaning, roadmap; with a record also tab, pane, session, process (alive | dead | unknown), claimed_at;\n"
+        f"context_reminder only if the context of the Claude Code session that runs this is above {context_size.LIMIT:,} tokens:\n"
+        "what to do about it",
     )
     action("release", "The run has ended: remove its record. Only the holder may.\nfields: done, roadmap")
     woken = action(
@@ -769,6 +773,8 @@ def main(argv: list[str] | None = None) -> int:
             result = claim(resolved(args.roadmap), take_over=args.take_over, world=world)
         elif args.do == "check":
             result = check(resolved(args.roadmap), world=world)
+            if reminder := context_size.reminder(args.herdr_binary):
+                result["context_reminder"] = reminder
         else:
             result = release(resolved(args.roadmap), world=world)
     except handoff.HandoffError as exc:
