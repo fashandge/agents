@@ -196,6 +196,27 @@ def test_above_the_limit_both_commands_say_so_and_what_to_do(calling, command):
         assert out.split(reminder + "\n")[1].startswith("As of 2026-01-01 10:00.")
 
 
+def test_the_size_is_the_callers_also_when_its_pane_changes_the_session_meanwhile(calling, command, monkeypatch):
+    agents, transcript = calling
+    other = "00000000-0000-4000-8000-000000000002"
+    mine, herdr = dict(agents["w1:p1"]), handoff_launcher._herdr_result
+
+    def then_another_session(argv):
+        result = herdr(argv)
+        agents["w1:p1"] = {**mine, "agent_session": {"value": other}}
+        return result
+
+    monkeypatch.setattr(handoff_launcher, "_herdr_result", then_another_session)
+    for own, others, reminded in ((110_000, 750_000, False), (750_000, 110_000, True)):
+        transcript.write_text(of_size(own))
+        transcript.with_name(f"{other}.jsonl").write_text(of_size(others))
+        agents["w1:p1"] = dict(mine)
+        code, out, err = command()
+        reminder = json.loads(out).get("context_reminder", "")
+        assert (code, err, bool(reminder)) == (0, "", reminded)
+        assert not reminded or reminder.startswith("context: about 750k")
+
+
 def test_other_sessions_in_other_panes_do_not_keep_the_reminder_away(calling):
     agents, transcript = calling
     transcript.write_text(of_size(700_000))
